@@ -1,0 +1,133 @@
+# Direct HTTP/1 server
+
+For parallel Vela handlers, native TLS, HTTP/2 or HTTP/3 see
+[Concurrent HTTP servers](CONCURRENT.md). Both APIs use the same request
+accessors and response functions.
+
+Use `import http` to handle HTTP/1 requests directly in a Vela program. The
+example serves an echo endpoint for up to 100 requests. It stops after 30
+seconds without a complete request. All server calls return a text `Result`.
+
+```vela
+import http
+
+fn reply(req: string) -> Result {
+    if http.target(req)? != "/echo" {
+        return http.respond(req, 404, "", "Unknown endpoint")
+    }
+    if http.method(req)? != "POST" {
+        return http.respond(req, 405, "Allow: POST", "")
+    }
+    body = http.body(req)
+    if !body.ok {
+        return http.respond(req, 400, "", "Expected UTF-8 text")
+    }
+    return http.respond(req, 200, "Content-Type: text/plain; charset=utf-8", body.value)
+}
+
+fn main() {
+    server = http.listen("", 8080)?
+    remaining = 100
+    while remaining > 0 {
+        req = http.acceptFor(server, 30000)?
+        if req == "" {
+            remaining = 0
+        } else {
+            sent = reply(req)
+            if !sent.ok { print(sent.error) }
+            remaining = remaining - 1
+        }
+    }
+    http.shutdown(server)?
+}
+```
+
+Save as `echo.vel`, run `./vela run echo.vel`, then use a second terminal.
+
+```sh
+curl -i --data 'São Miguel' http://127.0.0.1:8080/echo
+```
+
+## Listen and read
+
+- `http.listen(address, port)?` returns an opaque server ID. An empty address
+  or `localhost` selects IPv4 loopback. Use a numeric IPv4 or IPv6 address
+  for a specific interface. IPv6 listeners accept IPv6 only. Port `0`
+  requests an available port. Use `http.port(server)?` for its decimal text.
+- `http.accept(server)?` waits for a complete request and returns its ID.
+  `http.acceptFor(server, milliseconds)?` returns `""` on timeout and keeps
+  partially read requests for the next call. Use `0` for one nonblocking
+  poll or a timeout up to 2,147,483,647 ms.
+- `http.protocol(req)?` reports `HTTP/1.0` or `HTTP/1.1` on this listener.
+- `http.method(req)?` gives the original method. `http.target(req)?` gives
+  the raw path with its query string, or `*` for `OPTIONS *`. No URL decoding,
+  routing, filesystem access or form parsing happens automatically.
+- `http.header(req, name)?` looks up the first matching field, ignoring name
+  case. An absent field gives `""`. Use `http.headers(req)?` for all fields
+  in order, including duplicates. They are separated by CRLF and have outer
+  whitespace trimmed. `http.trailers(req)?` returns a separate list of trailer
+  fields. Use `http.findHeader(list, name)` to distinguish absent and empty.
+- `http.body(req)?` returns NUL-free UTF-8 text. `http.body64(req)?` accepts
+  arbitrary bytes and returns standard padded base64. The request body is
+  buffered before delivery. Content encodings remain intact.
+
+## Respond and release
+
+- `http.respond(req, status, headers, text)?` sends a complete reply.
+  `http.respond64(req, status, headers, base64)?` sends decoded binary bytes.
+  Use `""` for no extra fields. Build dynamic fields with
+  `http.addHeader(list, name, value)?` so untrusted values cannot introduce
+  extra fields. The server owns connection and framing headers.
+- Final statuses range from 200 through 599. For HEAD supply the ordinary
+  response body. The server calculates its length and suppresses the bytes.
+  Status 204, 205 and 304 require empty bodies. The server omits Content-Length
+  for 204 and 304 and sends a zero length for 205.
+- For an HTTP/1.1 response with a body, call `http.start(req, status, headers)?`,
+  write text with `http.chunk(req, data)?` or binary with
+  `http.chunk64(req, base64)?`, then call `http.finish(req)?`. Empty chunks
+  have no effect. Streaming is unavailable for HEAD, 204, 205 and 304.
+- A completed reply or socket write failure invalidates the request ID.
+  Local validation errors leave it available to correct the reply. A
+  successful [WebSocket upgrade](WEBSOCKET.md) transfers the connection to
+  the new socket ID. Copying an ID does not duplicate its resource.
+- `http.shutdown(server)?` closes the listener and every HTTP connection it
+  owns, including unanswered requests. Finish pending replies first for a
+  graceful stop. Upgraded WebSockets have their own lifetime.
+
+## Operation and limits
+
+A poll loop reads concurrent clients, including clients waiting on different
+parts of a request. One connection can have one request with the application
+at a time. Pipelined requests are delivered in wire order after the previous
+response. Handlers and response writes run synchronously. A long handler or a
+slow reader can delay other clients. Call `accept` or `acceptFor` regularly
+to make progress and enforce receive deadlines.
+
+| Resource | Limit |
+| --- | --- |
+| Listeners per process | 8 |
+| Active connections per listener | 64 |
+| Requests per HTTP/1.1 connection | 100 |
+| Request line and headers together | 8192 bytes |
+| Request trailers, each chunk size line, custom reply headers | 8192 bytes each |
+| Request fields including trailers, custom reply fields | 100 per message |
+| Request body, fixed reply body, individual response chunk | 16 MiB each |
+| Total request body storage across listeners | 64 MiB of allocated capacity |
+| Request chunk count and framing overhead | 65,536 chunks and 1 MiB |
+| Read deadline, including idle time between requests | 5 seconds per request |
+| Write deadline | 5 seconds per reply or streaming call |
+
+HTTP/1.1 requires a single Host field. The server accepts Content-Length,
+chunked requests with extensions and trailers, and `Expect: 100-continue`.
+It validates and ignores chunk extensions. It rejects ambiguous framing,
+folded fields and trailers that would change framing, routing or credentials.
+A rejected request closes the connection and stays out of the application
+loop. HTTP/1.0 connections close after one response. Proxy requests and
+CONNECT tunnels are unsupported.
+
+`http.listen` accepts plaintext connections. To serve TLS directly, use
+[`http.listenTls` and `http.run`](CONCURRENT.md). Validate allowed hosts,
+browser origins and credentials in the application or a trusted proxy.
+
+Run `python3 packages/vela-http/tests/server.py` from the repository root
+for loopback integration tests.

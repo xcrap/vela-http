@@ -1,0 +1,17 @@
+import http
+
+fn handle(req: string) -> Result {
+    protocol = http.protocol(req)?
+    if http.target(req)? != "/" {
+        return http.respond(req, 404, "", "Unknown path\n")
+    }
+    if http.method(req)? != "GET" && http.method(req)? != "HEAD" {
+        return http.respond(req, 405, "Allow: GET, HEAD", "")
+    }
+    return http.respond(req, 200, "Content-Type: text/plain", "Hello over " + protocol + "\n")
+}
+
+fn main() {
+    server = http.listenTls("", 18443, arg(1), arg(2))?
+    http.run(server, 4, 0, handle)?
+}

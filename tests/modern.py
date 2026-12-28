@@ -1,0 +1,512 @@
+"""Loopback interop for concurrent Vela handlers over TCP, TLS and QUIC."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import socket
+import ssl
+import subprocess
+import tempfile
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parents[3]
+LOCAL = "127.0.0.1"
+PROGRAM = r'''
+import http
+import scan
+
+// The transport itself starts threads. A same-named Vela handler must
+// never intercept a call to the system's pthread_create.
+fn pthread_create(req: string) -> Result {
+    target = http.target(req)?
+    protocol = http.protocol(req)?
+    fields = http.addHeader("", "X-Protocol", protocol)?
+    if target == "/error" {
+        return failure("private handler details")
+    }
+    if target == "/binary" {
+        invalid = http.body(req)
+        if invalid.ok { return failure("accepted binary data as text") }
+        return http.respond64(req, 201, fields, http.body64(req)?)
+    }
+    if target == "/trailers" {
+        if http.header(req, "X-End")? != "" { return failure("trailer in main fields") }
+        end = http.findHeader(http.trailers(req)?, "X-End")?
+        return http.respond(req, 200, fields, http.body(req)? + "-" + end)
+    }
+    if target == "/chunks" {
+        http.start(req, 200, fields)?
+        http.chunk(req, "São")?
+        http.chunk64(req, "AP8=")?
+        http.chunk(req, " Miguel")?
+        return http.finish(req)
+    }
+    if target == "/abort" || target == "/unfinished" {
+        http.start(req, 200, fields)?
+        http.chunk(req, "partial")?
+        // Wait until the test client has received the start of the response.
+        readFile(arg(1) + ".release")?
+        if target == "/abort" { return failure("private handler details") }
+        return success("")
+    }
+    if target == "/chat" {
+        ws = http.wsUpgrade(req, 5000)?
+        message = http.wsRead(ws)?
+        http.wsSend(ws, protocol + " " + message)?
+        return http.wsClose(ws, 1000, "done")
+    }
+    if target == "/first" {
+        writeFile(arg(1) + ".entered", "yes")?
+        // Reading the named pipe blocks until a second handler writes it.
+        if readFile(arg(1) + ".release")? != "yes" { return failure("missing signal") }
+        return http.respond(req, 200, fields, "first")
+    }
+    if target == "/second" {
+        writeFile(arg(1) + ".release", "yes")?
+        return http.respond(req, 200, fields, "second")
+    }
+    if target == "/nested" {
+        // Fill this invocation's session table, issue a client request to
+        // another worker, and leave the sessions for the handler cleanup.
+        q = http.request("GET", "http://127.0.0.1:" + readFile(arg(1))? + "/child")
+        q.session = http.session()?
+        for i in 0..31 { http.session()? }
+        q.headers = http.addHeader("", "X-Name", q.session)?
+        response = http.response(http.send(q)?)
+        if response.body != "isolated" { return failure("session escaped") }
+        return http.respond(req, 200, fields, response.body)
+    }
+    if target == "/child" {
+        foreign = http.clearCookies(http.header(req, "X-Name")?)
+        if foreign.ok { return failure("another handler owns that session") }
+        mine = http.session()?
+        http.closeSession(mine)?
+        return http.respond(req, 200, fields, "isolated")
+    }
+    if target == "/stop" {
+        http.shutdown(req)?
+        return http.respond(req, 200, fields, "stopped")
+    }
+    all = http.headers(req)?
+    header = http.header(req, "X-NAME")?
+    if header != http.findHeader(all, "x-name")? { return failure("header mismatch") }
+    data = http.method(req)? + " " + target + " " + header + " " + http.body(req)?
+    return http.respond(req, 200, fields, data)
+}
+
+fn listen() -> Result {
+    if arg(2) == "plain" { return http.listenConcurrent("", 0) }
+    return http.listenTls("", 0, arg(4), arg(5))
+}
+
+fn main() {
+    if arg(2) == "invalid" {
+        bad = listen()
+        if bad.ok { fail("unexpected TLS listener") }
+        print("rejected")
+        return
+    }
+    if arg(2) == "bounds" {
+        badPort = http.listenConcurrent("", 65536)
+        if badPort.ok { fail("accepted invalid port") }
+        idle = http.listenConcurrent("", 0)?
+        zero = http.run(idle, 0, 1, pthread_create)
+        tooMany = http.run(idle, 33, 1, pthread_create)
+        if zero.ok || tooMany.ok { fail("accepted invalid worker count") }
+        http.shutdown(idle)?
+        stale = http.port(idle)
+        retry = http.run(idle, 1, 1, pthread_create)
+        if stale.ok || retry.ok { fail("closed listener remained live") }
+        return
+    }
+    server = listen()?
+    limit = scan.integer(arg(3), 0)
+    writeFile(arg(1), http.port(server)?)?
+    http.run(server, 4, u64(limit.value), pthread_create)?
+    closed = http.port(server)
+    reused = http.run(server, 1, 1, pthread_create)
+    if closed.ok || reused.ok { fail("listener remained live after run") }
+}
+'''
+
+
+def tools(name):
+    for directory in (f"/opt/homebrew/opt/{name}/bin", f"/usr/local/opt/{name}/bin", None):
+        path = shutil.which(name, path=directory)
+        if path:
+            yield path
+
+
+def find_curl():
+    fallback = None
+    for curl in tools("curl"):
+        info = subprocess.check_output([curl, "--disable", "--version"], text=True, timeout=5)
+        features = next((line.split() for line in info.splitlines()
+                         if line.startswith("Features:")), [])
+        if "SSL" in features and "HTTP2" in features:
+            if "HTTP3" in features:
+                return curl, True
+            fallback = curl
+    return fallback, False
+
+
+def certificates(openssl, directory):
+    # The only extra trust anchor exists inside this test's temporary directory.
+    (directory / "tls.cnf").write_text("""
+[req]
+distinguished_name = dn
+[dn]
+[ca]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,keyCertSign,cRLSign
+[leaf]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:localhost,IP:127.0.0.1
+""")
+
+    def run(*args):
+        process = subprocess.run([openssl, *args], cwd=directory, capture_output=True, timeout=10)
+        if process.returncode:
+            raise RuntimeError(process.stderr.decode(errors="replace"))
+
+    common = ["req", "-config", "tls.cnf", "-new", "-newkey", "ec",
+              "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-sha256"]
+    run(*common, "-subj", "/CN=Vela test CA", "-keyout", "ca.key", "-out", "ca.pem",
+        "-x509", "-extensions", "ca", "-days", "1")
+    run(*common, "-subj", "/CN=localhost", "-keyout", "server.key", "-out", "server.csr")
+    run("x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
+        "-set_serial", "2", "-days", "1", "-sha256", "-extfile", "tls.cnf",
+        "-extensions", "leaf", "-out", "server.pem")
+
+
+class HandlerChecks(unittest.TestCase):
+    """Checking and inspecting a handler never requires Cargo or a listener."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.source = Path(temp.name) / "main.vel"
+
+    def test_handler_map(self):
+        self.source.with_name("routes.vel").write_text("""
+import http
+fn handle(req: string) -> Result { return http.respond(req, 200, "", "ok") }
+fn serve(s: string) -> Result { return http.run(s, 4, 1, handle) }
+""")
+        self.source.write_text("""
+import http
+import routes
+fn main() { http.run("", 4, 1, routes.handle)? }
+""")
+        index = json.loads(subprocess.check_output([ROOT / "vela", "map", self.source, "--json"],
+                                                   timeout=90))
+        symbols = {item["name"]: item for item in index["symbols"]}
+        self.assertEqual(symbols["routes.handle"]["callers"], ["main", "routes.serve"])
+        for owner in ("main", "routes.serve"):
+            self.assertIn("http.run", symbols[owner]["builtins"])
+            self.assertEqual(symbols[owner]["calls"], ["routes.handle"])
+
+        messages = [
+            {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
+            {"method": "notifications/initialized"},
+            {"id": 2, "method": "tools/call", "params": {"name": "vela_symbol",
+             "arguments": {"file": "main.vel", "symbol": "routes.handle"}}},
+        ]
+        lines = "".join(json.dumps({"jsonrpc": "2.0", **msg}) + "\n" for msg in messages)
+        response = subprocess.check_output([ROOT / "vela", "agent", "--root", self.source.parent],
+                                           input=lines, text=True, timeout=30)
+        lookup = json.loads(response.splitlines()[-1])["result"]["structuredContent"]
+        self.assertEqual(lookup["impact"], ["main", "routes.serve"])
+
+    def test_qualified_length_name(self):
+        # The parser normally interprets .len as a property read.
+        self.source.with_name("routes.vel").write_text("""
+fn len(req: string) -> Result { return success(req) }
+""")
+        self.source.write_text("""
+import http
+import routes
+fn main() { http.run("", 4, 1, routes.len)? }
+""")
+        index = json.loads(subprocess.check_output([ROOT / "vela", "map", self.source, "--json"],
+                                                   timeout=90))
+        route = next(item for item in index["symbols"] if item["name"] == "routes.len")
+        self.assertEqual(route["callers"], ["main"])
+
+    def test_invalid_handlers(self):
+        for declaration, handler in [
+            ("", "missing"),
+            ("", "captured"),
+            ("", '"handler"'),
+            ('fn f() -> Result { return success("") }', "f"),
+            ('fn f(req: string, context: string) -> Result { return success(context) }', "f"),
+            ('fn f(req: u64) -> Result { return success("") }', "f"),
+            ('fn f(req: string) -> string { return req }', "f"),
+            ('fn f(req: string) -> Result { return success(req) }', "f(captured)"),
+            ("extern fn f(req: string) -> Result", "f"),
+        ]:
+            with self.subTest(declaration=declaration, handler=handler):
+                prefix = '    http.run("São", 4, 1, '
+                line = prefix + handler + ')?'
+                self.source.write_text('import http\n' + declaration +
+                                       '\nfn main() {\n    captured = arg(1)\n' + line + '\n}\n')
+                check = subprocess.run([ROOT / "vela", "check", self.source, "--json"],
+                                       capture_output=True, timeout=90)
+                self.assertEqual(check.returncode, 1, check.stderr)
+                issue = json.loads(check.stdout)
+                self.assertEqual(issue["code"], "http_handler", issue)
+                self.assertEqual(Path(issue["file"]), self.source)
+                self.assertEqual((issue["line"], issue["column"]), (5, len(prefix) + 1))
+                self.assertIn("string", issue["message"])
+                self.assertIn("Result", issue["message"])
+
+
+class Modern(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not shutil.which("cargo") and not os.access(Path.home() / ".cargo/bin/cargo", os.X_OK):
+            raise unittest.SkipTest("optional native HTTP transport needs Cargo")
+        cls.curl, cls.http3 = find_curl()
+        if not cls.curl:
+            raise unittest.SkipTest("need a curl build with TLS and HTTP/2")
+        openssl = next(tools("openssl"), None)
+        if not openssl:
+            raise unittest.SkipTest("need openssl for temporary loopback certificates")
+        temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temp.cleanup)
+        cls.work = Path(temp.name)
+        certificates(openssl, cls.work)
+        cls.cert, cls.key = cls.work / "server.pem", cls.work / "server.key"
+        cls.ca = cls.work / "ca.pem"
+        source = cls.work / "main.vel"
+        source.write_text(PROGRAM)
+        cls.binary = cls.work / "modern"
+        subprocess.run([ROOT / "vela", "build", source, "-o", cls.binary],
+                       check=True, stdout=subprocess.PIPE, timeout=300)
+
+    def marker(self, path, process):
+        deadline = time.monotonic() + 8
+        while not path.exists() or not path.stat().st_size:
+            if process.poll() is not None:
+                self.fail(f"server exited before {path.name}: {process.stderr.read()!r}")
+            if time.monotonic() > deadline:
+                self.fail(f"server never reached {path.name}")
+            time.sleep(.01)
+        return path.read_text()
+
+    @contextmanager
+    def server(self, limit, tls=True):
+        with tempfile.TemporaryDirectory(dir=self.work) as temp:
+            self.port_file = Path(temp) / "port"
+            self.tls = tls
+            cmd = [self.binary, self.port_file, "tls" if tls else "plain", str(limit),
+                   self.cert, self.key]
+            with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                try:
+                    self.port = int(self.marker(self.port_file, proc))
+                    self.assertGreater(self.port, 0)
+                    yield proc
+                    output, err = proc.communicate(timeout=15)
+                    self.assertEqual((proc.returncode, output), (0, b""), err)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+
+    def curl_args(self, version, path):
+        flag = {"1.1": "--http1.1", "2": "--http2", "3": "--http3-only"}[version]
+        if not self.tls and version == "2":
+            flag = "--http2-prior-knowledge"
+        scheme = "https" if self.tls else "http"
+        cmd = [self.curl, "--disable", "--noproxy", "*", "--silent", "--show-error",
+               "--max-time", "8", flag, "--header", "X-Name: Pico",
+               "--write-out", "\n%{http_version} %{http_code}", f"{scheme}://{LOCAL}:{self.port}{path}"]
+        if self.tls:
+            cmd.extend(["--cacert", self.ca])
+        return cmd
+
+    def request(self, version, path, data=None, status=200, tls_version=None):
+        with tempfile.TemporaryDirectory(dir=self.work) as temp:
+            headers = Path(temp) / "headers"
+            cmd = self.curl_args(version, path) + ["--dump-header", headers]
+            if tls_version:
+                cmd.extend(["--tlsv" + tls_version, "--tls-max", tls_version])
+            if data is not None:
+                cmd.extend(["--request", "PATCH", "--data-binary", "@-"])
+            result = subprocess.run(cmd, input=data, capture_output=True, timeout=12)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            body, _, report = result.stdout.rpartition(b"\n")
+            # Catch silent negotiation fallback on either side of the connection.
+            self.assertEqual(report, f"{version} {status}".encode(), body[:200])
+            if status < 500:
+                fields = headers.read_bytes().lower().splitlines()
+                self.assertIn(f"x-protocol: http/{version}".encode(), fields)
+                if self.tls and version != "3":
+                    alt = f'alt-svc: h3=":{self.port}"'.encode()
+                    self.assertTrue(any(line.startswith(alt) for line in fields), fields)
+            return body
+
+    def test_bad_credentials(self):
+        for cert, key in [(self.ca, self.key), (self.cert, self.work / "ca.key"),
+                          (self.work / "tls.cnf", self.key), (self.cert, self.work / "missing")]:
+            with self.subTest(cert=cert.name, key=key.name):
+                result = subprocess.run([self.binary, "-", "invalid", "0", cert, key],
+                                        capture_output=True, timeout=5)
+                self.assertEqual((result.returncode, result.stdout), (0, b"rejected\n"), result.stderr)
+
+    def test_listener_bounds_and_close(self):
+        subprocess.run([self.binary, "-", "bounds"], check=True, timeout=5)
+
+    def test_tls_versions_and_hostname(self):
+        # TCP and QUIC share the same port and one handler admission limit.
+        with self.server(3 if self.http3 else 2):
+            # Connect only to loopback, but ask for a name missing from the SAN.
+            with socket.create_connection((LOCAL, self.port), timeout=5) as conn:
+                ctx = ssl.create_default_context(cafile=self.ca)
+                with self.assertRaises(ssl.SSLCertVerificationError):
+                    ctx.wrap_socket(conn, server_hostname="wrong.invalid")
+            self.assertEqual(self.request("1.1", "/tls", tls_version="1.2"), b"GET /tls Pico ")
+            self.assertEqual(self.request("2", "/tls", tls_version="1.3"), b"GET /tls Pico ")
+            if self.http3:
+                self.assertEqual(self.request("3", "/tls"), b"GET /tls Pico ")
+
+    def exercise(self, version):
+        with self.server(4):
+            path = "/hello?place=S%C3%A3o"
+            data = "Açores 🌊".encode()
+            self.assertEqual(self.request(version, path, data), f"PATCH {path} Pico ".encode() + data)
+            self.assertEqual(self.request(version, "/chunks"), "São".encode() + b"\0\xff Miguel")
+            error = self.request(version, "/error", status=500)
+            self.assertNotIn(b"private handler details", error)
+            binary = bytes(range(256)) * 300 + b"!"
+            self.assertTrue(self.request(version, "/binary", binary, 201) == binary)
+
+    def test_http11(self):
+        self.exercise("1.1")
+
+    def test_http2(self):
+        self.exercise("2")
+
+    def test_http3(self):
+        if not self.http3:
+            self.skipTest("curl lacks HTTP/3")
+        self.exercise("3")
+
+    def test_parallel_handlers(self):
+        cases = [(False, "1.1"), (False, "2"), (True, "2")]
+        if self.http3:
+            cases.append((True, "3"))
+        for tls, version in cases:
+            with self.subTest(tls=tls, protocol=version), self.server(2, tls) as server:
+                os.mkfifo(self.port_file.with_suffix(".release"), 0o600)
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    first = pool.submit(self.request, version, "/first")
+                    self.marker(self.port_file.with_suffix(".entered"), server)
+                    self.assertEqual(self.request(version, "/second"), b"second")
+                    self.assertEqual(first.result(), b"first")
+
+    def test_multiplexed_handlers(self):
+        help_text = subprocess.check_output([self.curl, "--disable", "--help", "all"], timeout=5)
+        if b"--parallel-max-host" not in help_text:
+            self.skipTest("curl cannot cap parallel transfers at one connection per host")
+        for version in (["2", "3"] if self.http3 else ["2"]):
+            with self.subTest(protocol=version), self.server(2):
+                os.mkfifo(self.port_file.with_suffix(".release"), 0o600)
+                # The two sides of the FIFO must run at once on a single
+                # TLS connection. Check the client's connection ID as well.
+                url = f"https://{LOCAL}:{self.port}"
+                flag = "--http2" if version == "2" else "--http3-only"
+                cmd = [self.curl, "--disable", "--noproxy", "*", "--silent", "--show-error",
+                       "--parallel", "--parallel-max-host", "1", "--max-time", "8",
+                       "--cacert", self.ca, flag, "--write-out", "%{conn_id} %{http_version} %{http_code}\n"]
+                for name in ("first", "second"):
+                    cmd.extend(["--output", self.work / name, f"{url}/{name}"])
+                result = subprocess.run(cmd, capture_output=True, timeout=12)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                lines = result.stdout.decode().splitlines()
+                self.assertEqual(len(lines), 2)
+                self.assertEqual(lines[0], lines[1])
+                self.assertRegex(lines[0], rf"^\d+ {version} 200$")
+                for name in ("first", "second"):
+                    self.assertEqual((self.work / name).read_text(), name)
+
+    def test_worker_client_isolation_and_cleanup(self):
+        # Repetition beyond the worker count forces reuse of a thread
+        # whose previous request left all its cookie handles open.
+        with self.server(12, tls=False):
+            for _ in range(6):
+                self.assertEqual(self.request("2", "/nested"), b"isolated")
+
+    def test_handler_shutdown_without_limit(self):
+        with self.server(0):
+            self.assertEqual(self.request("2", "/stop"), b"stopped")
+
+    def test_incomplete_streams_fail_the_transfer(self):
+        versions = ("1.1", "2", "3") if self.http3 else ("1.1", "2")
+        for version in versions:
+            for path in ("/abort", "/unfinished"):
+                with self.subTest(protocol=version, path=path), self.server(3):
+                    os.mkfifo(self.port_file.with_suffix(".release"), 0o600)
+                    partial = self.port_file.with_suffix(".partial")
+                    cmd = self.curl_args(version, path) + ["--no-buffer", "--output", partial]
+                    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as client:
+                        try:
+                            self.assertEqual(self.marker(partial, client), "partial")
+                            self.assertEqual(self.request(version, "/second"), b"second")
+                            report, err = client.communicate(timeout=10)
+                        finally:
+                            if client.poll() is None:
+                                client.kill()
+                    self.assertEqual(report.strip(), f"{version} 200".encode(), err)
+                    # Incomplete body, receive error, HTTP/2 or HTTP/3 stream reset.
+                    # Curl timeouts and connection failures must never satisfy this test.
+                    self.assertIn(client.returncode, {16, 18, 56, 92, 95}, err)
+                    self.assertEqual(partial.read_bytes(), b"partial")
+                    self.assertEqual(self.request(version, "/ok"), b"GET /ok Pico ")
+
+    def test_bad_request_does_not_consume_handler_limit(self):
+        with self.server(1, tls=False):
+            for fields, code in [(b"", 400), (b"Host: localhost\r\nBad Header: x\r\n", 400),
+                                 (b"Host: localhost\r\nExpect: other\r\n", 417),
+                                 (b"Host: localhost\r\nContent-Length: 16777217\r\n", 413)]:
+                with socket.create_connection((LOCAL, self.port), timeout=5) as conn:
+                    conn.sendall(b"POST / HTTP/1.1\r\n" + fields + b"\r\n")
+                    with conn.makefile("rb") as stream:
+                        self.assertEqual(stream.readline().split()[:2], [b"HTTP/1.1", str(code).encode()])
+            self.assertEqual(self.request("1.1", "/ok"), b"GET /ok Pico ")
+
+    def test_request_trailers(self):
+        with self.server(1, tls=False), socket.create_connection((LOCAL, self.port), timeout=5) as conn:
+            conn.sendall(b"POST /trailers HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+                         b"Transfer-Encoding: chunked\r\nTrailer: X-End\r\n\r\n"
+                         b"2\r\nhi\r\n0\r\nX-End: yes\r\n\r\n")
+            with conn.makefile("rb") as stream:
+                reply = runpy.run_path(str(Path(__file__).with_name("server.py")))["reply"]
+                status, fields, body = reply(stream)
+                self.assertEqual((status, fields[b"x-protocol"], body), (200, b"HTTP/1.1", b"hi-yes"))
+
+    def test_secure_websocket(self):
+        wire = runpy.run_path(str(Path(__file__).with_name("websocket.py")))
+        ctx = ssl.create_default_context(cafile=self.ca)
+        ctx.set_alpn_protocols(["http/1.1"])
+        with self.server(1), socket.create_connection((LOCAL, self.port), timeout=5) as conn:
+            with ctx.wrap_socket(conn, server_hostname="localhost") as tls, tls.makefile("rb") as stream:
+                self.assertEqual(tls.selected_alpn_protocol(), "http/1.1")
+                tls.sendall(b"GET /chat HTTP/1.1\r\nHost: localhost:" + str(self.port).encode() +
+                            b"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: "
+                            + wire["KEY"] + b"\r\nSec-WebSocket-Version: 13\r\n\r\n")
+                line, headers = wire["headers"](stream)
+                self.assertEqual(line.split()[:2], [b"HTTP/1.1", b"101"])
+                self.assertEqual(headers[b"sec-websocket-accept"], wire["ACCEPT"])
+                tls.sendall(wire["frame"](1, b"hello", masked=True))
+                self.assertEqual(wire["receive"](stream, masked=False), (1, b"HTTP/1.1 hello"))
+                self.assertEqual(wire["receive"](stream, masked=False), (8, b"\x03\xe8done"))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

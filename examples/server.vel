@@ -1,0 +1,34 @@
+import http
+import json
+
+fn reply(req: string) -> Result {
+    if http.target(req)? != "/island" {
+        return http.respond(req, 404, "", "")
+    }
+    if http.method(req)? != "PATCH" {
+        return http.respond(req, 405, "Allow: PATCH", "")
+    }
+    headers = "Content-Type: application/json"
+    body = http.body(req)
+    if body.ok {
+        name = json.getString(body.value, "name")
+        if name.ok && name.value != "" {
+            data = "{\"message\":" + json.quote("Hello, " + name.value) + "}"
+            return http.respond(req, 200, headers, data)
+        }
+    }
+    return http.respond(req, 422, headers, "{\"error\":\"Expected a name\"}")
+}
+
+fn main() {
+    // The test harness requests an ephemeral port and supplies a rendezvous file.
+    port = 8080
+    if arg(1) != "" { port = 0 }
+    server = http.listen("", port)?
+    address = "http://127.0.0.1:" + http.port(server)? + "/island"
+    print(address)
+    if arg(1) != "" { writeFile(arg(1), address)? }
+    req = http.acceptFor(server, 30000)?
+    if req != "" { reply(req)? }
+    http.shutdown(server)?
+}

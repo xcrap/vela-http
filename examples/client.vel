@@ -1,0 +1,14 @@
+import http
+import json
+
+fn main() {
+    url = arg(1)
+    if url == "" { url = "http://127.0.0.1:8080/island" }
+    q = http.request("PATCH", url)
+    q.headers = http.addHeader("", "Accept", "application/json")?
+    q.kind = "json"
+    q.body = "{\"name\":" + json.quote("São Miguel") + "}"
+    r = http.response(http.send(q)?)
+    if r.status != 200 { fail("HTTP " + text(r.status) + " " + r.body) }
+    print(json.getString(r.body, "message")?)
+}

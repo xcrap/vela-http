@@ -1,0 +1,64 @@
+// Request is a value. Preparing one, including copying and editing it,
+// performs no I/O. Only submit, send or stream starts a transfer.
+struct Request {
+    method: string
+    url: string
+    headers: string
+    body: string
+    kind: string
+    options: string
+    session: string
+    output: string
+}
+
+struct Response {
+    status: u64
+    headers: string
+    body: string
+}
+
+fn request(method: string, url: string) -> Request {
+    return Request(method, url, "", "", "text", "", "", "")
+}
+
+fn options(connectMs: u64, timeoutMs: u64, redirects: u64, retries: u64, backoffMs: u64) -> string {
+    return text(connectMs) + "," + text(timeoutMs) + "," + text(redirects) + "," +
+        text(retries) + "," + text(backoffMs)
+}
+
+fn basic(headers: string, username: string, password: string) -> Result {
+    if contains(username, ":") { return failure("Basic username cannot contain a colon") }
+    return addHeader(headers, "Authorization", "Basic " + encode(username + ":" + password)?)
+}
+
+fn bearer(headers: string, token: string) -> Result {
+    if token == "" { return failure("empty bearer token") }
+    return addHeader(headers, "Authorization", "Bearer " + token)
+}
+
+fn submit(q: Request) -> Result {
+    return queue(q.method, q.url, q.headers, q.body, q.kind, q.options, q.session, q.output)
+}
+
+fn send(q: Request) -> Result {
+    return wait(submit(q)?)
+}
+
+fn sendBinary(q: Request) -> Result {
+    return wait(queue(q.method, q.url, q.headers, q.body, q.kind, "binary " + q.options, q.session, q.output)?)
+}
+
+fn stream(q: Request) -> Result {
+    return queue(q.method, q.url, q.headers, q.body, q.kind, "stream " + q.options, q.session, q.output)
+}
+
+fn response(raw: string) -> Response {
+    return Response(statusCode(raw), responseHeaders(raw), responseBody(raw))
+}
+
+fn postJson(url: string, document: string) -> Result {
+    q = request("POST", url)
+    q.kind = "json"
+    q.body = document
+    return send(q)
+}
