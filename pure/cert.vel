@@ -1,0 +1,119 @@
+// A pinned identity is exactly one DER leaf certificate. This parser locates
+// the Ed25519 or P-256 public key for CertificateVerify. Trust comes separately from
+// comparing the complete leaf's SHA-256 digest with a caller-provided pin.
+import sock
+import linuxsys
+
+// Trust decisions require wall time. Timeouts use the monotonic clock.
+// Values outside the supported certificate calendar fail validation.
+fn utcNow() -> u64 {
+    clock = bytes(16)
+    if linuxsys.osRealtime(mut clock) != 0 { return ~0 }
+    return sock.unpack(clock, 0)
+}
+
+struct Field {
+    data: u64
+    end: u64
+}
+
+// Definite, minimally encoded lengths only. Reject the tag before decoding
+// a length and never scan for a key pattern inside arbitrary certificate data.
+fn field(der: u8[], start: u64, limit: u64, tag: u64) -> Field {
+    bad = Field(0, 0)
+    if limit > der.len || start >= limit || limit - start < 2 || der[start] != tag { return bad }
+    pos = start + 2
+    count = der[start + 1]
+    if count > 127 {
+        width = count - 128
+        if width == 0 || width > 3 || width > limit - pos || der[pos] == 0 { return bad }
+        count = 0
+        for i in 0..width { count = count * 256 + der[pos + i] }
+        if count < 128 { return bad }
+        pos = pos + width
+    }
+    if count > limit - pos { return bad }
+    return Field(pos, pos + count)
+}
+
+fn publicKey(der: u8[], n: u64, mut key: u8[]) -> bool {
+    return extract(der, n, false, mut key)
+}
+
+fn p256Key(der: u8[], n: u64, mut key: u8[]) -> bool {
+    return extract(der, n, true, mut key)
+}
+
+fn extract(der: u8[], n: u64, ec: bool, mut key: u8[]) -> bool {
+    if n == 0 || n > der.len || key.len < 32 { return false }
+    cert = field(der, 0, n, 48)
+    if cert.end != n { return false }
+    tbs = field(der, cert.data, n, 48)
+    if tbs.end == 0 || tbs.data >= tbs.end { return false }
+    algorithm = field(der, tbs.end, n, 48)
+    if algorithm.end == 0 { return false }
+    signature = field(der, algorithm.end, n, 3)
+    if signature.end != n || signature.end - signature.data < 2 { return false }
+    pos = tbs.data
+    if der[pos] == 160 {
+        version = field(der, pos, tbs.end, 160)
+        if version.end == 0 { return false }
+        pos = version.end
+    }
+    serial = field(der, pos, tbs.end, 2)
+    if serial.end == 0 || serial.data == serial.end { return false }
+    pos = serial.end
+    // TBSCertificate.signature, issuer, validity and subject
+    for i in 0..4 {
+        part = field(der, pos, tbs.end, 48)
+        if part.end == 0 { return false }
+        pos = part.end
+    }
+    spki = field(der, pos, tbs.end, 48)
+    if ec {
+        // id-ecPublicKey, prime256v1, zero unused bits, uncompressed point.
+        hdr = [48,19,6,7,42,134,72,206,61,2,1,6,8,42,134,72,206,61,3,1,7,3,66,0]
+        if spki.end == 0 || spki.end - spki.data != 89 || key.len < 65 { return false }
+        for i in 0..hdr.len { if der[spki.data + i] != hdr[i] { return false } }
+        if der[spki.data + hdr.len] != 4 { return false }
+        for i in 0..65 { key[i] = der[spki.data + hdr.len + i] }
+        return true
+    }
+    if spki.end == 0 || spki.end - spki.data != 42 { return false }
+    // id-Ed25519 (1.3.101.112), absent parameters, 32 octets in a BIT STRING
+    prefix = [48, 5, 6, 3, 43, 101, 112, 3, 33, 0]
+    for i in 0..prefix.len {
+        if der[spki.data + i] != prefix[i] { return false }
+    }
+    for i in 0..32 { key[i] = der[spki.data + 10 + i] }
+    return true
+}
+
+fn readExact(mut data: u8[], n: u64) -> bool {
+    if n > data.len { return false }
+    pos = 0
+    deadline = sock.now() + 5000
+    while pos < n {
+        now = sock.now()
+        if now >= deadline { return false }
+        got = sock.read(0, mut data, pos, n - pos, deadline - now)
+        if got == 0 || got > n - pos { return false }
+        pos = pos + got
+    }
+    return true
+}
+
+// The example programs receive binary credentials on stdin, never argv.
+fn readPin(mut pin: u8[]) -> bool {
+    return pin.len == 32 && readExact(mut pin, 32)
+}
+
+fn readIdentity(mut seed: u8[], mut der: u8[]) -> u64 {
+    size = bytes(2)
+    if seed.len != 32 || !readExact(mut seed, 32) || !readExact(mut size, 2) { return 0 }
+    n = size[0] * 256 + size[1]
+    if n == 0 || n > 16384 || !readExact(mut der, n) { return 0 }
+    key = bytes(32)
+    if !publicKey(der, n, mut key) { return 0 }
+    return n
+}

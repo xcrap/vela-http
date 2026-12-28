@@ -1,0 +1,76 @@
+// Socket addresses use the same layout as sock.address and sock.address6.
+// Parse numeric addresses only. The listener must never trigger DNS.
+fn hsIPv4(host: string, start: u64, mut out: u8[], offset: u64) -> bool {
+    return certnames.ipv4(host, start, mut out, offset)
+}
+
+fn hsIPv6(host: string, mut out: u8[]) -> bool {
+    return out.len == 28 && certnames.ipv6(host, mut out, 8)
+}
+
+fn hsLocalhost(host: string) -> bool {
+    name = "localhost"
+    if host.len != name.len { return false }
+    for i in 0..name.len {
+        if lowerByte(host[i]) != name[i] { return false }
+    }
+    return true
+}
+
+fn hsAddress(host: string, number: u64, mut out: u8[]) -> bool {
+    if number > 65535 || (out.len != 16 && out.len != 28) { return false }
+    for i in 0..out.len { out[i] = 0 }
+    out[2] = number / 256
+    out[3] = number % 256
+    if out.len == 28 {
+        out[0] = 10
+        return hsIPv6(host, mut out)
+    }
+    out[0] = 2
+    if host == "" || hsLocalhost(host) {
+        out[4] = 127
+        out[7] = 1
+        return true
+    }
+    return hsIPv4(host, 0, mut out, 4)
+}
+
+fn hsPeerName(addr: u8[]) -> string {
+    if addr[0] == 2 {
+        return text(addr[4]) + "." + text(addr[5]) + "." + text(addr[6]) + "." + text(addr[7])
+    }
+    if addr[0] != 10 { return "" }
+    groups = array(8)
+    longest = 1
+    gap = 8
+    zeros = 0
+    for i in 0..8 {
+        groups[i] = addr[8 + 2 * i] * 256 + addr[9 + 2 * i]
+        if groups[i] == 0 {
+            zeros = zeros + 1
+            if zeros > longest {
+                longest = zeros
+                gap = i + 1 - zeros
+            }
+        } else { zeros = 0 }
+    }
+    buf = bytes(40)
+    at = 0
+    i = 0
+    while i < 8 {
+        if i == gap {
+            at = wireLiteral(mut buf, at, "::")
+            i = i + longest
+        } else {
+            if at != 0 && buf[at - 1] != ':' { at = wireLiteral(mut buf, at, ":") }
+            at = wireNumber(mut buf, at, groups[i], 16)
+            i = i + 1
+        }
+    }
+    result = snapshot(buf, 0, at)
+    if result.ok {
+        name = bytesText(result.value)
+        if name.ok { return name.value }
+    }
+    return ""
+}

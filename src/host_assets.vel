@@ -1,0 +1,138 @@
+// An open descriptor pins the representation between metadata and range
+// reads. Only the Vela caller chooses the file. No request path resolution.
+// Handles are slots of kind 6. Scalar field 0 holds the descriptor. Fields
+// 1..7 hold one fstat in validator order: device, inode, size, mtime
+// seconds/nanoseconds and ctime seconds/nanoseconds, as raw u64 bit patterns.
+
+// At most sixteen assets stay open at once.
+fn hAssetOpenCount() -> u64 {
+    held = 0
+    i = 0
+    while i < 4096 && held < 16 {
+        if slotAt(i, 6) != 0 { held = held + 1 }
+        i = i + 1
+    }
+    return held
+}
+
+// Read exactly count bytes at a pinned file offset into data[0..count].
+// An early EOF means the representation was truncated and is never a success.
+fn hAssetRead(fd: u64, first: u64, mut data: u8[], count: u64) -> bool {
+    if count > data.len { return false }
+    if count == 0 { return true }
+    got = linuxsys.osFileRead(fd, first, mut data, count)
+    while got == 0 - 4 { got = linuxsys.osFileRead(fd, first, mut data, count) }
+    if got == 0 || got > count { return false }
+    if got == count { return true }
+    // The kernel call fills from index zero. Gather the tail separately.
+    done = got
+    spare = heap(count - done)
+    while done < count {
+        n = linuxsys.osFileRead(fd, first + done, mut spare, count - done)
+        if n != 0 - 4 {
+            if n == 0 || n > count - done || !copyBytes(mut data, done, spare, 0, n) { return false }
+            done = done + n
+        }
+    }
+    return true
+}
+
+fn openAsset(path: string) -> Result {
+    if hAssetOpenCount() >= 16 { return failure("too many HTTP assets") }
+    // No file has an empty name or one containing a NUL byte.
+    if path.len == 0 { return failure("asset not found") }
+    i = 0
+    while i < path.len {
+        if path[i] == 0 { return failure("asset not found") }
+        i = i + 1
+    }
+    fd = linuxsys.osOpen(path, 0)
+    if fd > 2147483647 {
+        cause = 0 - fd
+        // ENOENT, ELOOP and ENOTDIR
+        if cause == 2 || cause == 40 || cause == 20 { return failure("asset not found") }
+        return failure("cannot open HTTP asset")
+    }
+    // The freestanding ABI reserves descriptors 1 and 2 for plain output.
+    if fd == 1 || fd == 2 {
+        linuxsys.osClose(fd)
+        return failure("cannot open HTTP asset")
+    }
+    info = bytes(64)
+    if linuxsys.osFileInfo(fd, mut info) != 0 {
+        linuxsys.osClose(fd)
+        return failure("asset not found")
+    }
+    size = sock.unpack(info, 0)
+    mode = sock.unpack(info, 16)
+    // Only a regular file with a nonnegative size is a representation.
+    if (mode & 61440) != 32768 || size > 9_223_372_036_854_775_807 {
+        linuxsys.osClose(fd)
+        return failure("asset not found")
+    }
+    id = slotNew(6)
+    if id == 0 {
+        linuxsys.osClose(fd)
+        return failure("too many HTTP assets")
+    }
+    slotSet(id, 0, fd)
+    slotSet(id, 1, sock.unpack(info, 24))
+    slotSet(id, 2, sock.unpack(info, 32))
+    slotSet(id, 3, size)
+    slotSet(id, 4, sock.unpack(info, 8))
+    slotSet(id, 5, sock.unpack(info, 40))
+    slotSet(id, 6, sock.unpack(info, 48))
+    slotSet(id, 7, sock.unpack(info, 56))
+    return success(text(id))
+}
+
+// A handle is released before its descriptor closes. A repeated close
+// reports an unknown asset, as does any later read through the handle.
+fn closeAsset(key: string) -> Result {
+    id = slotID(key, "", 6)
+    if id == 0 { return failure("unknown HTTP asset") }
+    fd = slotGet(id, 0)
+    slotFree(id)
+    linuxsys.osClose(fd)
+    return success("")
+}
+
+// Supply the seven raw fstat fields in validator order. The caller handles
+// formatting and the HTTP calendar, including pre-epoch timestamps.
+fn assetInfo(key: string, mut out: u64[]) -> Result {
+    id = slotID(key, "", 6)
+    if id == 0 { return failure("unknown HTTP asset") }
+    if out.len != 7 { return failure("invalid HTTP asset fields") }
+    for k in 0..7 { out[k] = slotGet(id, k + 1) }
+    return success("")
+}
+
+// File offsets are relative to the pinned descriptor and its recorded size.
+fn readAssetInto(key: string, first: u64, mut data: u8[]) -> Result<u64> {
+    id = slotID(key, "", 6)
+    if id == 0 { return failure("unknown HTTP asset") }
+    size = slotGet(id, 3)
+    if first > size || data.len == 0 || data.len > 16_777_216 {
+        return failure("invalid HTTP asset range")
+    }
+    count = size - first
+    if data.len < count { count = data.len }
+    if !hAssetRead(slotGet(id, 0), first, mut data, count) {
+        return failure("asset changed or read failed")
+    }
+    return success(count)
+}
+
+fn readAsset(key: string, first: u64, count: u64) -> Result<Blob> {
+    id = slotID(key, "", 6)
+    if id == 0 { return failure("unknown HTTP asset") }
+    size = slotGet(id, 3)
+    if first > size || count > size - first || count > 16_777_216 {
+        return failure("invalid HTTP asset range")
+    }
+    data = heap(count)
+    if !hAssetRead(slotGet(id, 0), first, mut data, count) {
+        return failure("asset changed or read failed")
+    }
+    return success(freeze(data))
+}

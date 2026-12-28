@@ -1,0 +1,75 @@
+import qpath
+import sock
+
+fn main() {
+    io = array(3456)
+    ids = bytes(60)
+    pool = bytes(128)
+    if qpath.setup(mut io, mut ids, pool) { fail("duplicate local ID") }
+    for i in 0..16 { pool[i * 8] = 100 + i }
+    if !qpath.setup(mut io, mut ids, pool) { fail("connection ID pool") }
+    original = bytes(16)
+    sock.address(mut original, 2130706433, 9000)
+    if !qpath.bind(mut io, original) || !qpath.equal(io, 3217, 3221) { fail("peer address") }
+    wire = bytes(512)
+    wire[1] = 100
+    if qpath.local(io, wire) != 0 { fail("initial ID") }
+    wire[1] = 101
+    if qpath.local(io, wire) != ~0 { fail("unissued ID") }
+    if qpath.advertise(mut io, mut wire, 0) != 28 || wire[0] != 24 || wire[1] != 1 ||
+        wire[2] != 0 || wire[3] != 8 || wire[4] != 101 { fail("NEW_CONNECTION_ID") }
+    for i in 1..9 { wire[i] = 0 }
+    wire[1] = 101
+    if qpath.local(io, wire) != 1 { fail("active ID") }
+    seq = [0,1,2]
+    if qpath.frame(mut io, seq, 3, 0, 25) != 0 || qpath.frame(mut io, seq, 3, 2, 25) != 0 {
+        fail("current or unissued ID retired")
+    }
+    if qpath.frame(mut io, seq, 3, 1, 25) != 2 || qpath.local(io, wire) != ~0 ||
+        qpath.advertise(mut io, mut wire, 0) != 28 || wire[1] != 2 { fail("ID rotation") }
+
+    io[9] = 8
+    qpath.first(mut io, ids)
+    peer = bytes(27)
+    peer[0] = 1
+    peer[2] = 8
+    peer[3] = 90
+    if qpath.frame(mut io, peer, 26, 0, 24) != 0 { fail("short reset token") }
+    peer[1] = 2
+    if qpath.frame(mut io, peer, 27, 0, 24) != 0 { fail("invalid retire prior to") }
+    peer[1] = 0
+    for i in 0..2 {
+        if qpath.frame(mut io, peer, 27, 0, 24) != 27 || qpath.unused(io) != 1 || io[3433] != 2 {
+            fail("duplicate ID")
+        }
+    }
+    peer[26] = 1
+    if qpath.frame(mut io, peer, 27, 0, 24) != 0 { fail("conflicting reset token") }
+    peer[0] = 2
+    if qpath.frame(mut io, peer, 27, 0, 24) != 0 { fail("ID assigned two sequences") }
+    peer[3] = 91
+    peer[1] = 1
+    if qpath.frame(mut io, peer, 27, 0, 24) != 27 ||
+        qpath.advertise(mut io, mut wire, 0) != 2 || wire[0] != 25 || wire[1] != 0 {
+        fail("retire prior to")
+    }
+
+    challenge = [1,2,3,4,5,6,7,8]
+    io[3241] = 1
+    if qpath.frame(mut io, challenge, 7, 0, 26) != 0 ||
+        qpath.frame(mut io, challenge, 8, 0, 26) != 8 || io[3253] != sock.unpack(challenge, 0) {
+        fail("challenge length or data")
+    }
+    if qpath.frame(mut io, challenge, 8, 0, 27) != 8 || io[3251] != 0 { fail("wrong nonce") }
+    io[3245] = io[3253]
+    if qpath.frame(mut io, challenge, 8, 0, 27) != 8 || io[3251] != 1 { fail("address validation") }
+    io[3248] = 1
+    if qpath.frame(mut io, challenge, 8, 0, 27) != 8 || io[3251] != 2 { fail("MTU validation") }
+    io[3234] = 1
+    io[3235] = 2
+    io[3238] = 2
+    qpath.abandon(mut io)
+    if qpath.blocked(io) || io[3234] != 1 || io[3241] != 0 || qpath.unused(io) != ~0 {
+        fail("fallback reused a path ID")
+    }
+}

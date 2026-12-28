@@ -1,0 +1,38 @@
+// RSA signatures for general-purpose rsaEncryption keys, 2048..4096 bits.
+// This module signs and verifies messages only. The key buffer holds 520
+// bytes. The private key input is exactly one PKCS #1 or PKCS #8 DER object.
+// TLS signature scheme numbers select SHA-256, SHA-384 or SHA-512 with
+// either RSASSA-PKCS1-v1_5 (0x0401..0x0601) or PSS (0x0804..0x0806).
+import rsader
+import rsaops
+import rsapad
+
+fn publicKey(der: u8[], n: u64, mut key: u8[]) -> bool {
+    return rsader.certificate(der, n, mut key)
+}
+
+fn spki(der: u8[], first: u64, stop: u64, mut key: u8[]) -> bool {
+    return rsader.spki(der, first, stop, mut key)
+}
+
+fn privateKey(seed: u8[], mut key: u8[]) -> bool {
+    parts = array(12)
+    return rsader.privateParts(seed, mut key, mut parts) && rsaops.validate(key, seed, parts)
+}
+
+fn sign(seed: u8[], message: u8[], n: u64, scheme: u64, mut out: u8[]) -> u64 {
+    parts = array(12)
+    key = bytes(520)
+    em = bytes(512)
+    if !rsader.privateParts(seed, mut key, mut parts) { return 0 }
+    size = rsader.width(key)
+    if size > out.len || !rsapad.encode(message, n, scheme, size, key[8], mut em) ||
+        !rsaops.applyPrivate(key, seed, parts, em, mut out) { return 0 }
+    return size
+}
+
+fn verify(key: u8[], message: u8[], n: u64, signature: u8[], sn: u64, scheme: u64) -> bool {
+    em = bytes(512)
+    return n <= message.len && rsapad.hashSize(scheme) != 0 &&
+        rsaops.recover(key, signature, sn, mut em) && rsapad.check(message, n, scheme, sn, key[8], em)
+}

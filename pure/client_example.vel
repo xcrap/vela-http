@@ -1,0 +1,68 @@
+// PORT [METHOD [INCLUDE_HEAD [IP [TIMEOUT_MS [FIELD_BYTES]]]]]
+// GET (0), POST (1), HEAD (2), PUT (3), PATCH (4), DELETE (5), OPTIONS (6).
+// Read FIELD_BYTES of CRLF-terminated application headers from stdin.
+// INCLUDE_HEAD=1 writes the raw final head followed by the dechunked body.
+// INCLUDE_HEAD=2 writes just the status and Content-Type, one per line.
+// INCLUDE_HEAD=3 decodes a gzip response into a separate 16 KiB buffer.
+import sock
+import client
+
+fn decode(reply: client.Reply, head: u8[], wire: u8[]) {
+    dest = bytes(16384)
+    result = client.decodeGzip(reply, head, wire, mut dest)
+    if result.error != 0 {
+        sock.quit(result.error)
+        return
+    }
+    sock.output(dest, 0, result.bodyBytes)
+}
+
+fn run(mut data: u8[]) {
+    port = sock.argNumber(1, 0)
+    method = sock.argNumber(2, 0)
+    include = sock.argNumber(3, 0)
+    ip = sock.argNumber(4, 2130706433)
+    timeout = sock.argNumber(5, 3000)
+    head = bytes(8192)
+    body = [0, 255, 65, 13, 10]
+    count = 0
+    if client.sendsBody(method) { count = body.len }
+    fields = bytes(4096)
+    needed = sock.argNumber(6, 0)
+    used = 0
+    while used < needed {
+        n = sock.read(0, mut fields, used, needed - used, timeout)
+        if n == 0 || n > needed - used {
+            sock.quit(1)
+            return
+        }
+        used = used + n
+    }
+    reply = client.requestWithHeaders(ip, port, timeout, method, "", "/", include == 3,
+        fields, used, body, count, mut head, mut data)
+    if reply.error != 0 {
+        sock.quit(reply.error)
+        return
+    }
+    if include == 3 {
+        decode(reply, head, data)
+        return
+    }
+    if include == 2 {
+        line = bytes(4)
+        n = client.decimal(mut line, 0, reply.status)
+        line[n] = 10
+        sock.output(line, 0, n + 1)
+        media = client.header(reply, head, "content-type")
+        sock.output(head, media.start, media.stop - media.start)
+        sock.output(line, n, 1)
+        return
+    }
+    if include != 0 { sock.output(head, 0, reply.headBytes) }
+    sock.output(data, 0, reply.bodyBytes)
+}
+
+fn main() {
+    data = bytes(16384)
+    run(mut data)
+}

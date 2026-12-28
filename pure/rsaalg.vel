@@ -1,0 +1,46 @@
+// X.509 signatureAlgorithm. Restrict RSASSA-PSS to the same SHA-2 profile
+// as CertificateVerify, with matching MGF1, digest-sized salt and trailer 1.
+import cert
+
+fn prefix(der: u8[], start: u64, limit: u64, oid: u8[]) -> bool {
+    if start > limit || limit > der.len || oid.len > limit - start { return false }
+    for i in 0..oid.len { if der[start + i] != oid[i] { return false } }
+    return true
+}
+
+fn nullOrAbsent(der: u8[], at: u64, stop: u64) -> bool {
+    return at == stop || (at + 2 == stop && der[at] == 5 && der[at + 1] == 0)
+}
+
+fn digest(der: u8[], first: u64, stop: u64) -> u64 {
+    hash = cert.field(der, first, stop, 48)
+    base = [6,9,96,134,72,1,101,3,4,2]
+    if hash.end != stop || hash.end - hash.data < 11 ||
+        !prefix(der, hash.data, stop, base) || !nullOrAbsent(der, hash.data + 11, stop) { return 0 }
+    tag = der[hash.data + 10]
+    if tag < 1 || tag > 3 { return 0 }
+    return tag
+}
+
+fn algorithm(der: u8[], first: u64, stop: u64) -> u64 {
+    seq = cert.field(der, first, stop, 48)
+    pkcs = [6,9,42,134,72,134,247,13,1,1]
+    if seq.end != stop || seq.end - seq.data < 11 || !prefix(der, seq.data, stop, pkcs) { return 0 }
+    kind = der[seq.data + 10]
+    pos = seq.data + 11
+    if kind >= 11 && kind <= 13 && nullOrAbsent(der, pos, stop) { return 1025 + (kind - 11) * 256 }
+    if kind != 10 { return 0 }
+    params = cert.field(der, pos, stop, 48)
+    if params.end != stop { return 0 }
+    hash = cert.field(der, params.data, stop, 160)
+    id = digest(der, hash.data, hash.end)
+    if id == 0 { return 0 }
+    mask = cert.field(der, hash.end, stop, 161)
+    mgf = cert.field(der, mask.data, mask.end, 48)
+    if mgf.end != mask.end || mgf.end - mgf.data <= 11 || !prefix(der, mgf.data, mgf.end, pkcs) ||
+        der[mgf.data + 10] != 8 || digest(der, mgf.data + 11, mgf.end) != id { return 0 }
+    salt = cert.field(der, mask.end, stop, 162)
+    if salt.end != stop || salt.end - salt.data != 3 || der[salt.data] != 2 ||
+        der[salt.data + 1] != 1 || der[salt.data + 2] != 16 + 16 * id { return 0 }
+    return 2051 + id
+}

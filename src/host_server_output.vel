@@ -1,0 +1,149 @@
+fn hsDone(id: u64, sent: bool) -> Result {
+    s = slotGet(id, 1)
+    pending = slotBlob(id, 0)
+    if slotGet(s, 27) != 0 {
+        if sent && slotGet(id, 8) != 0 {
+            slotSave(s, 14, pending)
+            slotSet(s, 31, 1)
+        }
+        hsDrop(id, true)
+        if !sent { return failure("HTTP response write failed or timed out") }
+        return success("")
+    }
+    state = array(6)
+    if sent { state[0] = 1 }
+    state[1] = slotGet(id, 8)
+    state[2] = slotGet(id, 5)
+    state[3] = pending.len
+    state[4] = slotGet(s, 7)
+    state[5] = slotGet(s, 9)
+    delay = wireRestart(mut state)
+    if delay != 0 {
+        fresh = slotNew(2)
+        if fresh != 0 {
+            slotSave(fresh, 0, pending)
+            slotPut(fresh, 7, slotText(id, 7))
+            cert = slotBlob(id, 8)
+            slotSave(fresh, 8, cert)
+            slotPut(fresh, 13, slotText(id, 13))
+            slotPut(fresh, 14, slotText(id, 14))
+            hsAttach(s, fresh, slotGet(id, 0), state[2], delay, state[0])
+            hsDrop(id, false)
+            return success("")
+        }
+    }
+    hsDrop(id, true)
+    if !sent { return failure("HTTP response write failed or timed out") }
+    return success("")
+}
+
+fn hsReply(key: string, status: u64, fields: string, data: u8[], n: u64,
+    stream: u64, lengthOnly: u64) -> Result {
+    id = hsRequest(key)
+    if id == 0 { return failure(hsExpired()) }
+    s = slotGet(id, 1)
+    output = fields
+    if fields.len <= 8100 && hostIsTLS(s) && hostQuicFD(s) != sock.error() && slotText(id, 9) != "HTTP/3" {
+        advertised = findHeader(fields, "alt-svc")
+        if !advertised.ok && advertised.error == "missing HTTP header" {
+            output = addHeader(fields, "Alt-Svc", "h3=\":" + text(slotGet(s, 1)) + "\"; ma=300")?
+        }
+    }
+    raw = textBytes(output)?
+    words = array(9)
+    words[0] = status
+    words[1] = n
+    words[2] = stream
+    words[3] = slotGet(id, 7)
+    words[4] = slotGet(id, 6)
+    words[5] = lengthOnly
+    words[6] = slotGet(id, 8)
+    if slotGet(id, 12) == 6 { words[7] = 1 }
+    words[8] = slotGet(id, 9)
+    code = wireResponse(raw, mut words)
+    if code == 1 { return failure("HTTP reply already started") }
+    if code == 2 { return failure("expected final HTTP status in 200..599") }
+    if code == 3 { return failure("invalid or reserved HTTP response header") }
+    if code == 4 { return failure("expected a HEAD request") }
+    if code == 5 { return failure("HTTP response exceeds 16 MiB") }
+    if code == 6 { return failure("this HTTP status requires an empty body") }
+    if code == 7 { return failure("streaming needs HTTP/1.1 and a response body") }
+    if code != 0 { return failure("invalid HTTP response") }
+    if hhStream(id) { return hhReply(id, status, raw, data, n, stream != 0) }
+    if slotText(id, 9) == "HTTP/3" { return hostH3Reply(id, status, raw, data, n, stream != 0) }
+    out = bytes(8448)
+    state = array(6)
+    state[0] = status
+    state[1] = n
+    state[2] = words[0]
+    state[3] = words[1]
+    state[4] = words[4]
+    state[5] = words[6]
+    size = wireReply(raw, mut out, state)
+    if size == 0 || size > out.len { return failure("HTTP response headers too large") }
+    slotSet(id, 8, words[6])
+    if status >= 500 { hsCount(s, 16) }
+    deadline = sock.now() + slotGet(s, 8)
+    if !hsSend(id, out, 0, size, deadline) { return hsDone(id, false) }
+    if stream != 0 {
+        slotSet(id, 9, 1)
+        return success("")
+    }
+    return hsDone(id, words[3] != 0 || hsSend(id, data, 0, n, deadline))
+}
+
+fn respondBytes(key: string, status: u64, fields: string, data: u8[]) -> Result {
+    return hsReply(key, status, fields, data, data.len, 0, 0)
+}
+
+fn respond(key: string, status: u64, fields: string, content: string) -> Result {
+    data = textBytes(content)?
+    return respondBytes(key, status, fields, data)
+}
+
+fn headLength(key: string, status: u64, fields: string, length: u64) -> Result {
+    empty = heap(0)
+    return hsReply(key, status, fields, empty, length, 0, 1)
+}
+
+fn start(key: string, status: u64, fields: string) -> Result {
+    empty = heap(0)
+    return hsReply(key, status, fields, empty, 0, 1, 0)
+}
+
+fn hsChunk(key: string, data: u8[], done: bool) -> Result {
+    id = hsRequest(key)
+    if id == 0 { return failure(hsExpired()) }
+    if slotGet(id, 9) == 0 { return failure("start the HTTP stream first") }
+    n = data.len
+    if done { n = 0 }
+    else if n == 0 { return success("") }
+    if n > 16777216 { return failure("HTTP chunk exceeds 16 MiB") }
+    if hhStream(id) { return hhChunk(id, data, done) }
+    if slotText(id, 9) == "HTTP/3" { return hostH3Chunk(id, data, done) }
+    frame = bytes(32)
+    state = array(1)
+    state[0] = n
+    size = directWrite(data, mut frame, state, 2)
+    if size < 5 || size > frame.len { return hsDone(id, false) }
+    deadline = sock.now() + slotGet(slotGet(id, 1), 8)
+    if done { return hsDone(id, hsSend(id, frame, 0, size, deadline)) }
+    if !hsSend(id, frame, 0, size - 2, deadline) ||
+        !hsSend(id, data, 0, n, deadline) ||
+        !hsSend(id, frame, size - 2, 2, deadline) { return hsDone(id, false) }
+    return success("")
+}
+
+fn chunkBytes(key: string, data: u8[]) -> Result {
+    return hsChunk(key, data, false)
+}
+
+fn chunk(key: string, content: string) -> Result {
+    data = textBytes(content)?
+    return chunkBytes(key, data)
+}
+
+fn finish(key: string) -> Result {
+    empty = heap(0)
+    return hsChunk(key, empty, true)
+}

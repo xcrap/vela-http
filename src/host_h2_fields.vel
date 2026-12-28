@@ -1,0 +1,159 @@
+// The flattened representation used by HPACK and QPACK carries a one-byte
+// name length followed by a two-byte value length and the respective bytes.
+fn hhField(id: u64, index: u64, name: u8[], value: u8[]) -> bool {
+    prior = slotBlob(id, index)
+    marks = bytes(4)
+    wireLiteral(mut marks, 0, "\r\n: ")
+    return (prior.len == 0 || slotAppend(id, index, marks, 0, 2)) &&
+        slotAppend(id, index, name, 0, name.len) && slotAppend(id, index, marks, 2, 2) &&
+        slotAppend(id, index, value, 0, value.len)
+}
+
+// Build a standalone request for an already decoded HTTP/3 message. The
+// caller owns this slot until the handler has finished consuming the reply.
+fn hhRequest(s: u64, req: h2.Request, fields: u8[], data: u8[], size: u64, remote: string) -> u64 {
+    if req.fields > fields.len || size > data.len || size > slotGet(s, 4) { return 0 }
+    verb = hsString(fields, req.method, req.method + req.methodLen)
+    path = hsString(fields, req.target, req.target + req.targetLen)
+    if !verb.ok || !path.ok { return 0 }
+    id = slotNew(2)
+    if id == 0 { return 0 }
+    slotSet(id, 1, s)
+    slotSet(id, 2, 1)
+    slotSet(id, 6, 1)
+    if verb.value == "HEAD" { slotSet(id, 7, 1) }
+    slotSet(id, 12, 6)
+    slotSet(id, 21, slotGet(s, 3))
+    slotPut(id, 5, verb.value)
+    slotPut(id, 6, path.value)
+    slotPut(id, 7, remote)
+    slotPut(id, 9, "HTTP/3")
+    if !slotAppend(id, 2, data, 0, size) || hhFields(s, id, fields, req.fields, false, "https") != 0 {
+        slotFree(id)
+        return 0
+    }
+    slotSet(id, 30, 0)
+    return id
+}
+
+fn hhHeaders(s: u64, id: u64, data: u8[], n: u64, trailer: bool, scheme: string) -> Result<u64> {
+    state = array(9)
+    state[0] = 20
+    state[1] = slotGet(s, 4)
+    state[2] = slotGet(s, 5)
+    index = 3
+    if trailer {
+        index = 4
+        state[2] = slotGet(id, 19)
+        state[3] = slotGet(id, 27)
+    }
+    methodName = ""
+    targetName = ""
+    transport = ""
+    authority = ""
+    host = ""
+    regular = false
+    i = 0
+    while i < n {
+        key = i + 1
+        length = data[i]
+        start = key + length + 2
+        if length == 0 || start > n { return success(400) }
+        i = start + data[start - 2] * 256 + data[start - 1]
+        if i > n { return success(400) }
+        name = snapshot(data, key, length)?
+        value = snapshot(data, start, i - start)?
+        if data[key] == ':' {
+            if regular || trailer || i == start { return success(400) }
+            item = bytesText(value)?
+            if h2.matches(data, key, length, ":method") && methodName == "" {
+                if wireTokenEnd(value, 0, value.len) != value.len { return success(400) }
+                methodName = item
+            } else if h2.matches(data, key, length, ":path") && targetName == "" {
+                for c in value { if c < 33 || c > 126 || c == '#' { return success(400) } }
+                targetName = item
+            } else if h2.matches(data, key, length, ":authority") && authority == "" {
+                authority = item
+            } else if h2.matches(data, key, length, ":scheme") && transport == "" {
+                transport = item
+            } else { return success(400) }
+        } else {
+            regular = true
+            for c in name { if !h2.lowerToken(c) { return success(400) } }
+            status = streamField(name, value, mut state, trailer)
+            if status != 0 { return success(status) }
+            if h2.matches(data, key, length, "host") { host = bytesText(value)? }
+            if !hhField(id, index, name, value) { return success(503) }
+        }
+    }
+    if trailer { return success(0) }
+    if methodName == "" || transport != scheme || (host == "" && authority == "") { return success(400) }
+    verb = textBytes(methodName)?
+    target = textBytes(targetName)?
+    code = streamPolicy(verb, target, mut state, 0)
+    if code != 0 { return success(code) }
+    hostField = textBytes(host)?
+    origin = textBytes(authority)?
+    if streamAuthority(hostField, origin, 20) != 0 { return success(400) }
+    if host == "" {
+        key = textBytes("host")?
+        status = streamField(key, origin, mut state, false)
+        if status != 0 { return success(status) }
+        if !hhField(id, 3, key, origin) { return success(503) }
+    }
+    endpoint = authority
+    if endpoint == "" { endpoint = host }
+    raw = textBytes(endpoint)?
+    check = array(413)
+    if !wireHost(raw, WireField(0, 0, 0, raw.len), mut check) { return success(400) }
+    if check[8] != 0 {
+        local = bytes(28)
+        if !hsIPv6(slice(endpoint, check[8], check[9])?, mut local) { return success(400) }
+    }
+    slotPut(id, 5, methodName)
+    slotPut(id, 6, targetName)
+    slotSet(id, 6, 1)
+    if methodName == "HEAD" { slotSet(id, 7, 1) }
+    slotSet(id, 19, state[2])
+    slotSet(id, 27, state[3])
+    slotSet(id, 28, state[5])
+    slotSet(id, 29, state[6])
+    if state[7] != 0 && (state[5] == 0 || state[6] != 0) { slotSet(id, 30, 1) }
+    return success(0)
+}
+
+fn hhFields(s: u64, id: u64, data: u8[], n: u64, trailer: bool, scheme: string) -> u64 {
+    if n > data.len { return 400 }
+    status = hhHeaders(s, id, data, n, trailer, scheme)
+    if !status.ok { return 400 }
+    return status.value
+}
+
+fn hhFlat(status: u64, raw: u8[], length: u64, sized: bool, mut flat: u8[]) -> u64 {
+    used = h2.decimalField(mut flat, 0, ":status", status)
+    if sized { used = h2.decimalField(mut flat, used, "content-length", length) }
+    i = 0
+    while i < raw.len {
+        end = wireLine(raw, i)
+        field = wireField(raw, i, end)
+        width = field.colon - i
+        n = field.stop - field.value
+        if field.value == 0 || width > 255 || used + width + n + 3 > flat.len { return 0 }
+        flat[used] = width
+        for j in 0..width { flat[used + 1 + j] = lowerByte(raw[i + j]) }
+        used = used + 1 + width
+        flat[used] = n / 256
+        flat[used + 1] = n % 256
+        if !copyBytes(mut flat, used + 2, raw, field.value, n) { return 0 }
+        used = used + 2 + n
+        i = end + 2
+    }
+    return used
+}
+
+fn hhEncode(status: u64, raw: u8[], length: u64, sized: bool, mut block: u8[]) -> u64 {
+    flat = bytes(8704)
+    used = hhFlat(status, raw, length, sized, mut flat)
+    if used == 0 { return 0 }
+    return hpack.encode(flat, used, mut block)
+}

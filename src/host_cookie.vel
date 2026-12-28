@@ -1,0 +1,217 @@
+// A jar belongs to one worker session. Keep cookies on the issuing host
+// even when a Domain attribute asks to share them with subdomains. A
+// network response cannot grant a cookie to an unrelated origin.
+struct HcCookie {
+    host: string
+    path: string
+    name: string
+    value: string
+    secure: bool
+    expires: u64
+}
+
+fn hcClock() -> u64 {
+    stamp = bytes(16)
+    if linuxsys.osRealtime(mut stamp) != 0 { return 0 }
+    return sock.unpack(stamp, 0)
+}
+
+fn hcCookiePath(target: string, defaultPath: bool) -> string {
+    end = 0
+    slash = 0
+    while end < target.len && target[end] != '?' {
+        if target[end] == '/' { slash = end }
+        end = end + 1
+    }
+    if defaultPath { end = slash }
+    if end == 0 || target[0] != '/' { return "/" }
+    path = slice(target, 0, end)
+    return path.value
+}
+
+fn hcCookieMatches(path: string, prefix: string) -> bool {
+    if prefix.len == 0 || prefix.len > path.len { return false }
+    for i in 0..prefix.len { if path[i] != prefix[i] { return false } }
+    return path.len == prefix.len || prefix[prefix.len - 1] == '/' || path[prefix.len] == '/'
+}
+
+fn hcExpires(raw: string) -> u64 {
+    parsed = dateKey(raw)
+    if !parsed.ok { return 0 }
+    key = parsed.value
+    year = key / 10_000_000_000
+    if year < 1970 { return 1 }
+    month = key / 100_000_000 % 100
+    days = (year - 1970) * 365 + (year - 1) / 4 - (year - 1) / 100 + (year - 1) / 400 - 477
+    for m in 1..month { days = days + monthDays(year, m) }
+    days = days + key / 1_000_000 % 100 - 1
+    seconds = days * 86400 + key / 10000 % 100 * 3600 + key / 100 % 100 * 60 + key % 100
+    if seconds == 0 { return 1 }
+    return seconds
+}
+
+fn hcCookieParse(host: string, target: string, tls: bool, raw: string, now: u64) -> Result<HcCookie> {
+    invalid = "invalid HTTP cookie"
+    if raw.len > 4096 { return failure(invalid) }
+    split = 0
+    while split < raw.len && raw[split] != '=' { split = split + 1 }
+    name = trimField(raw, 0, split)?
+    if split == raw.len || !validName(name) { return failure(invalid) }
+    end = split + 1
+    while end < raw.len && raw[end] != ';' { end = end + 1 }
+    value = trimField(raw, split + 1, end)?
+    for c in value { if c < 32 || c >= 127 { return failure(invalid) } }
+    path = hcCookiePath(target, true)
+    explicit = false
+    secure = false
+    scoped = false
+    expires = 0
+    age = 0
+    while end < raw.len {
+        first = end + 1
+        end = first
+        while end < raw.len && raw[end] != ';' { end = end + 1 }
+        equal = first
+        while equal < end && raw[equal] != '=' { equal = equal + 1 }
+        key = trimField(raw, first, equal)?
+        attr = ""
+        if equal < end { attr = trimField(raw, equal + 1, end)? }
+        if fieldEquals(key, "secure") { secure = true }
+        if fieldEquals(key, "domain") {
+            scoped = true
+            start = 0
+            if attr.len > 0 && attr[0] == '.' { start = 1 }
+            if !clientNamed(attr, start, attr.len, host) { return failure(invalid) }
+        }
+        if fieldEquals(key, "path") && attr.len > 0 && attr[0] == '/' {
+            for c in attr { if c < 32 || c >= 127 { return failure(invalid) } }
+            path = attr
+            explicit = true
+        }
+        if fieldEquals(key, "expires") { expires = hcExpires(attr) }
+        if fieldEquals(key, "max-age") && attr.len > 0 {
+            begin = 0
+            if attr[0] == '-' { begin = 1 }
+            seconds = rangeNumber(attr, begin, attr.len)
+            if seconds.ok {
+                age = 1
+                if begin == 0 && seconds.value != 0 {
+                    age = now + 34_560_000
+                    if seconds.value < 34_560_000 { age = now + seconds.value }
+                }
+            }
+        }
+    }
+    if age != 0 { expires = age }
+    if secure && !tls { return failure(invalid) }
+    if clientNamed(name, 0, 9, "__secure-") && !secure { return failure(invalid) }
+    if clientNamed(name, 0, 7, "__host-") && (!secure || scoped || !explicit || path != "/") {
+        return failure(invalid)
+    }
+    return success(HcCookie(host, path, name, value, secure, expires))
+}
+
+// Tabs and newlines are excluded from every stored field. Rows are kept
+// in descending path-length order, stable for equal path lengths.
+fn hcCookieRow(cookie: HcCookie) -> string {
+    flag = "0"
+    if cookie.secure { flag = "1" }
+    return cookie.host + "\t" + cookie.path + "\t" + cookie.name + "\t" + cookie.value +
+        "\t" + flag + "\t" + text(cookie.expires) + "\n"
+}
+
+fn hcCookieLoad(rows: string, first: u64, end: u64) -> Result<HcCookie> {
+    tabs = array(5)
+    i = first
+    for k in 0..5 {
+        while i < end && rows[i] != 9 { i = i + 1 }
+        if i >= end { return failure("invalid HTTP cookie jar") }
+        tabs[k] = i
+        i = i + 1
+    }
+    host = slice(rows, first, tabs[0])?
+    path = slice(rows, tabs[0] + 1, tabs[1])?
+    name = slice(rows, tabs[1] + 1, tabs[2])?
+    value = slice(rows, tabs[2] + 1, tabs[3])?
+    secure = rows[tabs[3] + 1] == '1'
+    expires = rangeNumber(rows, i, end)?
+    return success(HcCookie(host, path, name, value, secure, expires))
+}
+
+fn hcCookieUpdate(rows: string, cookie: HcCookie, tls: bool, now: u64) -> string {
+    out = stringVector()
+    fresh = ""
+    if cookie.expires == 0 || cookie.expires > now { fresh = hcCookieRow(cookie) }
+    i = 0
+    while i < rows.len {
+        end = i
+        while end < rows.len && rows[end] != 10 { end = end + 1 }
+        parsed = hcCookieLoad(rows, i, end)
+        if parsed.ok {
+            item = parsed.value
+            if item.expires == 0 || item.expires > now {
+                same = item.host == cookie.host && item.name == cookie.name
+                if same && item.secure && !tls && hcCookieMatches(cookie.path, item.path) { return rows }
+                replace = same && item.path == cookie.path
+                oldPath = item.path
+                newPath = cookie.path
+                if fresh != "" && (replace || oldPath.len < newPath.len) {
+                    push(mut out, fresh)
+                    fresh = ""
+                }
+                if !replace { push(mut out, hcCookieRow(item)) }
+            }
+        }
+        i = end + 1
+    }
+    if fresh != "" { push(mut out, fresh) }
+    if out.len > 128 { return rows }
+    updated = joinText(out, "")
+    if updated.len > 65536 { return rows }
+    return updated
+}
+
+fn hostRemember(id: u64, host: string, path: string, secure: bool, headers: string) {
+    if slotKind(id) != 4 { return }
+    now = hcClock()
+    if now == 0 { return }
+    rows = slotText(id, 15)
+    i = 0
+    count = 0
+    while i < headers.len && count < 128 {
+        first = i
+        while i < headers.len && headers[i] != 13 { i = i + 1 }
+        if first + 11 <= i && clientNamed(headers, first, first + 11, "set-cookie:") {
+            raw = trimField(headers, first + 11, i)
+            parsed = hcCookieParse(host, path, secure, raw.value, now)
+            if parsed.ok { rows = hcCookieUpdate(rows, parsed.value, secure, now) }
+            count = count + 1
+        }
+        i = i + 2
+    }
+    if count > 0 { slotPut(id, 15, rows) }
+}
+
+fn hostCookies(id: u64, host: string, path: string, secure: bool) -> string {
+    if slotKind(id) != 4 { return "" }
+    rows = slotText(id, 15)
+    now = hcClock()
+    if now == 0 { return "" }
+    target = hcCookiePath(path, false)
+    values = stringVector()
+    i = 0
+    while i < rows.len {
+        end = i
+        while end < rows.len && rows[end] != 10 { end = end + 1 }
+        parsed = hcCookieLoad(rows, i, end)
+        if parsed.ok {
+            item = parsed.value
+            if item.host == host && (secure || !item.secure) &&
+                (item.expires == 0 || item.expires > now) && hcCookieMatches(target, item.path) {
+                push(mut values, item.name + "=" + item.value)
+            }
+        }
+        i = end + 1
+    }
+    return joinText(values, "; ")
+}

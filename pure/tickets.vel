@@ -1,0 +1,227 @@
+// TLS 1.3 single-use resumption tickets for QUIC v1 and AES-128-GCM.
+// Cache records never cross the wire. The peer sees an opaque identity,
+// an age mask and a nonce. The PSK derives from the authenticated handshake.
+// Cache[0..2] identity size, [2..258] identity, [258..290] PSK,
+// [290..294] age_add, [294..302] lifetime in ms, [302..310] issue time,
+// [310..342] SNI digest. The transport records its limits in [342..494].
+// [494..502] full authentication time, [502] set while deriving a
+// ticket with a known authentication time.
+import linuxsys
+import hello
+import helloread
+import hkdf
+import sha256
+import sock
+
+fn read32(data: u8[], i: u64) -> u64 {
+    return helloread.be16(data, i) * 65536 + helloread.be16(data, i + 2)
+}
+
+fn valid(cache: u8[], now: u64) -> bool {
+    if cache.len != 512 || cache[511] != 1 { return false }
+    n = helloread.be16(cache, 0)
+    lifetime = sock.unpack(cache, 294)
+    issued = sock.unpack(cache, 302)
+    origin = sock.unpack(cache, 494)
+    return n > 0 && n <= 256 && origin <= issued && issued <= now &&
+        lifetime <= 60000 && now - issued < lifetime && now - origin < 60000
+}
+
+// Bound the entire chain of PSK handshakes, including a resumed handshake
+// that did not accept early data. The next full handshake starts a new age.
+fn authenticated(mut fresh: u8[]) {
+    sock.pack(mut fresh, 494, sock.now(), 8)
+    fresh[502] = 1
+}
+
+fn inherit(previous: u8[], mut fresh: u8[]) -> bool {
+    if previous.len != 512 || fresh.len != 512 || previous[511] != 1 { return false }
+    sock.pack(mut fresh, 494, sock.unpack(previous, 494), 8)
+    fresh[502] = 1
+    return true
+}
+
+fn remaining(cache: u8[], now: u64) -> u64 {
+    if cache.len != 512 { return 0 }
+    if cache[502] == 0 { return 60000 }
+    origin = sock.unpack(cache, 494)
+    if origin > now || now - origin >= 60000 { return 0 }
+    return 60000 - (now - origin)
+}
+
+fn setAge(mut cache: u8[], now: u64, lifetime: u64) {
+    if cache[502] == 0 { sock.pack(mut cache, 494, now, 8) }
+    cache[502] = 0
+    sock.pack(mut cache, 294, lifetime, 8)
+    sock.pack(mut cache, 302, now, 8)
+    cache[511] = 1
+}
+
+fn derive(secret: u8[], nonce: u8[], n: u64, mut cache: u8[]) -> bool {
+    psk = bytes(32)
+    return hkdf.label(secret, "resumption", nonce, n, mut psk, 32) &&
+        linuxsys.copy(mut cache, 258, psk, 0, 32)
+}
+
+fn nameHash(ch: u8[], n: u64, mut out: u8[]) -> bool {
+    offered = helloread.offered(ch, n)
+    name = bytes(255)
+    return offered.modes && linuxsys.copy(mut name, 0, ch, offered.name, offered.size) &&
+        sha256.hash(name, offered.size, mut out)
+}
+
+// NewSessionTicket, sent after client Finished. A fresh identity selects
+// a single record owned by the listener. No server-wide wrapping key.
+fn issue(secret: u8[], ch: u8[], n: u64, mut cache: u8[], mut out: u8[]) -> u64 {
+    now = sock.now()
+    seconds = remaining(cache, now) / 1000
+    if seconds == 0 { return 0 }
+    random = bytes(44)
+    nonce = bytes(8)
+    name = bytes(32)
+    if cache.len != 512 || out.len < 65 || !nameHash(ch, n, mut name) ||
+        linuxsys.osRandom(mut random, 0) != random.len ||
+        !linuxsys.copy(mut nonce, 0, random, 36, 8) ||
+        !derive(secret, nonce, 8, mut cache) ||
+        !linuxsys.copy(mut cache, 2, random, 0, 32) ||
+        !linuxsys.copy(mut cache, 290, random, 32, 4) ||
+        !linuxsys.copy(mut cache, 310, name, 0, 32) { return 0 }
+    hello.put16(mut cache, 0, 32)
+    setAge(mut cache, now, seconds * 1000)
+    out[0] = 4
+    hello.put24(mut out, 1, 61)
+    hello.put16(mut out, 4, 0)
+    hello.put16(mut out, 6, seconds)
+    if !linuxsys.copy(mut out, 8, random, 32, 4) ||
+        !linuxsys.copy(mut out, 13, nonce, 0, 8) ||
+        !linuxsys.copy(mut out, 23, random, 0, 32) { return 0 }
+    out[12] = 8
+    hello.put16(mut out, 21, 32)
+    hello.put16(mut out, 55, 8)
+    hello.put16(mut out, 57, 42)
+    hello.put16(mut out, 59, 4)
+    for i in 61..65 { out[i] = 255 }
+    return 65
+}
+
+// Check each complete NewSessionTicket at receipt. A nonzero result distinguishes
+// usable tickets (1) from valid tickets outside this early-data profile (2).
+fn validate(input: u8[], n: u64) -> u64 {
+    if n > input.len || n < 18 || input[0] != 4 ||
+        helloread.be24(input, 1) != n - 4 { return 0 }
+    lifetime = read32(input, 4)
+    if lifetime > 604800 { return 0 }
+    at = 13 + input[12]
+    if at + 2 > n { return 0 }
+    size = helloread.be16(input, at)
+    first = at + 2
+    pos = first + size
+    if size == 0 || pos + 2 > n || helloread.be16(input, pos) != n - pos - 2 { return 0 }
+    pos = pos + 2
+    early = false
+    seen = array(64)
+    count = 0
+    while pos < n {
+        if pos + 4 > n { return 0 }
+        id = helloread.be16(input, pos)
+        len = helloread.be16(input, pos + 2)
+        pos = pos + 4
+        if len > n - pos || !helloread.remember(mut seen, count, id) { return 0 }
+        count = count + 1
+        if id == 42 {
+            if len != 4 || read32(input, pos) != 4294967295 { return 0 }
+            early = true
+        }
+        pos = pos + len
+    }
+    if !early || lifetime == 0 || size > 256 { return 2 }
+    return 1
+}
+
+fn receive(secret: u8[], input: u8[], n: u64, mut cache: u8[]) -> u64 {
+    if cache.len != 512 { return 0 }
+    status = validate(input, n)
+    if status != 1 { return status }
+    lifetime = read32(input, 4)
+    nonce = bytes(255)
+    width = input[12]
+    first = 15 + width
+    size = helloread.be16(input, first - 2)
+    now = sock.now()
+    limit = remaining(cache, now)
+    if limit == 0 { return 2 }
+    if lifetime * 1000 < limit { limit = lifetime * 1000 }
+    if !linuxsys.copy(mut nonce, 0, input, 13, width) ||
+        !linuxsys.copy(mut cache, 2, input, first, size) ||
+        !linuxsys.copy(mut cache, 290, input, 8, 4) ||
+        !derive(secret, nonce, width, mut cache) { return 0 }
+    hello.put16(mut cache, 0, size)
+    setAge(mut cache, now, limit)
+    return 1
+}
+
+fn binder(psk: u8[], ch: u8[], truncated: u64, mut out: u8[]) -> bool {
+    zero = bytes(32)
+    early = bytes(32)
+    emptyHash = bytes(32)
+    binderKey = bytes(32)
+    finishedKey = bytes(32)
+    digest = bytes(32)
+    return hkdf.hmac(zero, 32, psk, 32, mut early) && sha256.hash(zero, 0, mut emptyHash) &&
+        hkdf.label(early, "res binder", emptyHash, 32, mut binderKey, 32) &&
+        hkdf.label(binderKey, "finished", zero, 0, mut finishedKey, 32) &&
+        sha256.hash(ch, truncated, mut digest) &&
+        hkdf.hmac(finishedKey, 32, digest, 32, mut out)
+}
+
+fn traffic(psk: u8[], ch: u8[], n: u64, mut secret: u8[]) -> bool {
+    zero = bytes(32)
+    early = bytes(32)
+    digest = bytes(32)
+    return hkdf.hmac(zero, 32, psk, 32, mut early) &&
+        sha256.hash(ch, n, mut digest) &&
+        hkdf.label(early, "c e traffic", digest, 32, mut secret, 32)
+}
+
+fn offer(cache: u8[], mut ch: u8[], n: u64, mut psk: u8[]) -> u64 {
+    return offerAt(cache, mut ch, n, mut psk, sock.now())
+}
+
+fn offerAt(cache: u8[], mut ch: u8[], n: u64, mut psk: u8[], now: u64) -> u64 {
+    if !valid(cache, now) || n == 0 { return 0 }
+    id = bytes(256)
+    width = helloread.be16(cache, 0)
+    if !linuxsys.copy(mut id, 0, cache, 2, width) ||
+        !linuxsys.copy(mut psk, 0, cache, 258, 32) { return 0 }
+    age = (read32(cache, 290) + now - sock.unpack(cache, 302)) & 4294967295
+    size = hello.pskOffer(mut ch, n, id, width, age)
+    tag = bytes(32)
+    if size < 35 || !binder(psk, ch, size - 35, mut tag) ||
+        !linuxsys.copy(mut ch, size - 32, tag, 0, 32) { return 0 }
+    return size
+}
+
+// Return 0 for an unknown / expired ticket, 1 for an authenticated PSK,
+// and 2 for an invalid binder on a selected identity. Only the latter
+// aborts the handshake. Check the entire name and tag before returning.
+fn check(cache: u8[], ch: u8[], n: u64, mut psk: u8[]) -> u64 {
+    now = sock.now()
+    if !valid(cache, now) || helloread.be16(cache, 0) != 32 { return 0 }
+    offer = helloread.offered(ch, n)
+    name = bytes(32)
+    if !offer.modes || !offer.early || offer.psk == 0 || offer.psk + 71 != n ||
+        !nameHash(ch, n, mut name) { return 0 }
+    diff = 0
+    for i in 0..32 {
+        diff = diff | (name[i] ^ cache[310 + i]) | (ch[offer.psk + i] ^ cache[2 + i])
+    }
+    if diff != 0 { return 0 }
+    reported = (read32(ch, offer.psk + 32) - read32(cache, 290)) & 4294967295
+    actual = now - sock.unpack(cache, 302)
+    if reported > actual + 10000 || actual > reported + 10000 { return 0 }
+    tag = bytes(32)
+    if !linuxsys.copy(mut psk, 0, cache, 258, 32) || !binder(psk, ch, n - 35, mut tag) { return 2 }
+    for i in 0..32 { diff = diff | (tag[i] ^ ch[n - 32 + i]) }
+    if diff != 0 { return 2 }
+    return 1
+}

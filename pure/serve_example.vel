@@ -1,0 +1,80 @@
+import serve
+import sock
+import multipart
+
+// Echo the first uploaded file only after validating every part and the
+// closing delimiter. No filename is ever opened on the server.
+fn upload(req: serve.Request, raw: u8[], body: u8[], mut out: u8[]) -> serve.Reply {
+    if !serve.method(req, raw, "POST") {
+        n = serve.put(mut out, 0, "Allow: POST\r\n")
+        return serve.Reply(405, n, 0)
+    }
+    media = serve.uniqueHeader(req, raw, "content-type")
+    boundary = bytes(70)
+    bn = multipart.formBoundary(raw, media.start, media.stop, mut boundary)
+    if bn == 0 { return serve.plain(mut out, 400, "Invalid form boundary\n") }
+    part = array(10)
+    pos = 0
+    first = 0
+    stop = 0
+    while pos < req.bodyLen {
+        result = multipart.scan(body, req.bodyLen, pos, boundary, bn, mut part)
+        if result == 3 {
+            end = part[9]
+            if end != req.bodyLen && end + 2 != req.bodyLen {
+                return serve.plain(mut out, 400, "Unexpected form suffix\n")
+            }
+            if first == 0 { return serve.plain(mut out, 400, "Missing file\n") }
+            fields = serve.put(mut out, 0, "Content-Type: application/octet-stream\r\n")
+            n = serve.copy(mut out, fields, body, first, stop)
+            return serve.Reply(200, fields, n - fields)
+        }
+        if result != 1 || part[9] <= pos { return serve.plain(mut out, 400, "Invalid form data\n") }
+        if first == 0 && part[4] != 0 && part[3] != 0 {
+            first = part[7]
+            stop = first + part[8]
+        }
+        pos = part[9]
+    }
+    return serve.plain(mut out, 400, "Incomplete form data\n")
+}
+
+fn routes(req: serve.Request, raw: u8[], body: u8[], mut out: u8[]) -> serve.Reply {
+    if serve.path(req, raw, "/upload") { return upload(req, raw, body, mut out) }
+    if serve.path(req, raw, "/gzip") {
+        if !serve.method(req, raw, "GET") && !serve.method(req, raw, "HEAD") {
+            n = serve.put(mut out, 0, "Allow: GET, HEAD\r\n")
+            return serve.Reply(405, n, 0)
+        }
+        data = bytes(2048)
+        n = 0
+        for i in 0..64 { n = serve.put(mut data, n, "Hello from Vela!\n") }
+        return serve.gzipReply(req, raw, data, n, mut out)
+    }
+    if serve.path(req, raw, "/echo") {
+        n = serve.copy(mut out, 0, body, 0, req.bodyLen)
+        return serve.Reply(200, 0, n)
+    }
+    if serve.path(req, raw, "/fields") {
+        name = serve.header(req, raw, "x-name")
+        last = serve.trailer(req, raw, "x-end")
+        n = serve.copy(mut out, 0, raw, name.start, name.stop)
+        n = serve.put(mut out, n, "/")
+        n = serve.copy(mut out, n, raw, last.start, last.stop)
+        return serve.Reply(200, 0, n)
+    }
+    if serve.path(req, raw, "/") {
+        if serve.method(req, raw, "GET") || serve.method(req, raw, "HEAD") {
+            return serve.plain(mut out, 200, "Hello from Vela!\n")
+        }
+        n = serve.put(mut out, 0, "Allow: GET, HEAD\r\n")
+        return serve.Reply(405, n, 0)
+    }
+    return serve.plain(mut out, 404, "Not found\n")
+}
+
+fn main() {
+    if serve.run(sock.argNumber(1, 8080), sock.argNumber(2, 0), routes) == sock.error() {
+        sock.quit(1)
+    }
+}

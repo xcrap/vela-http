@@ -1,0 +1,131 @@
+// Canonical RSA parameters for signing and verification. The key buffer holds
+// a two-byte modulus size, a four-byte public exponent, two reserved bytes
+// and 512 bytes of left-aligned, big-endian modulus. Unused bytes are zero.
+import cert
+
+fn exponent(key: u8[]) -> u64 {
+    return (key[2] << 24) | (key[3] << 16) | (key[4] << 8) | key[5]
+}
+
+fn width(key: u8[]) -> u64 {
+    if key.len < 520 { return 0 }
+    n = key[0] * 256 + key[1]
+    if n < 256 || n > 512 || key[8] == 0 || (n == 256 && key[8] < 128) ||
+        (key[7 + n] & 1) == 0 || key[6] != 0 || key[7] != 0 { return 0 }
+    e = exponent(key)
+    if e < 3 || (e & 1) == 0 { return 0 }
+    return n
+}
+
+// rsaEncryption with NULL parameters, for both PKCS #8 and RFC 3279 SPKI.
+// Restricted id-RSASSA-PSS keys must never be treated as general RSA keys.
+fn rsaEncryption(der: u8[], first: u64, limit: u64) -> u64 {
+    header = [48,13,6,9,42,134,72,134,247,13,1,1,1,5,0]
+    if limit > der.len || first > limit || header.len > limit - first { return 0 }
+    for i in 0..header.len { if der[first + i] != header[i] { return 0 } }
+    return first + header.len
+}
+
+// Return the first value octet, excluding the required DER sign byte.
+fn unsigned(der: u8[], first: u64, end: u64) -> u64 {
+    if first >= end || der[first] >= 128 { return 0 }
+    if der[first] != 0 { return first }
+    if end - first == 1 || der[first + 1] < 128 { return 0 }
+    return first + 1
+}
+
+fn publicPair(der: u8[], first: u64, limit: u64, mut key: u8[]) -> u64 {
+    if key.len < 520 { return 0 }
+    modulus = cert.field(der, first, limit, 2)
+    start = unsigned(der, modulus.data, modulus.end)
+    if start == 0 || modulus.end - start > 512 { return 0 }
+    e = cert.field(der, modulus.end, limit, 2)
+    pos = unsigned(der, e.data, e.end)
+    if pos == 0 || e.end - pos > 4 { return 0 }
+    for i in 0..520 { key[i] = 0 }
+    n = modulus.end - start
+    key[0] = n >> 8
+    key[1] = n & 255
+    for i in pos..e.end { key[6 - (e.end - i)] = der[i] }
+    for i in 0..n { key[8 + i] = der[start + i] }
+    if width(key) == 0 { return 0 }
+    return e.end
+}
+
+fn spki(der: u8[], first: u64, stop: u64, mut key: u8[]) -> bool {
+    info = cert.field(der, first, stop, 48)
+    if info.end == 0 || info.end != stop { return false }
+    pos = rsaEncryption(der, info.data, stop)
+    if pos == 0 { return false }
+    bits = cert.field(der, pos, stop, 3)
+    if bits.end != stop || bits.data >= stop || der[bits.data] != 0 { return false }
+    pair = cert.field(der, bits.data + 1, stop, 48)
+    return pair.end == stop && publicPair(der, pair.data, stop, mut key) == stop
+}
+
+// Extract only the subject key. Trust, names and validity are separate checks.
+fn certificate(der: u8[], n: u64, mut key: u8[]) -> bool {
+    envelope = cert.field(der, 0, n, 48)
+    if n == 0 || envelope.end != n { return false }
+    tbs = cert.field(der, envelope.data, n, 48)
+    if tbs.end == 0 || tbs.data >= tbs.end { return false }
+    alg = cert.field(der, tbs.end, n, 48)
+    if alg.end == 0 { return false }
+    sig = cert.field(der, alg.end, n, 3)
+    if sig.end != n || sig.end - sig.data < 2 || der[sig.data] != 0 { return false }
+    pos = tbs.data
+    if der[pos] == 160 {
+        version = cert.field(der, pos, tbs.end, 160)
+        if version.end == 0 { return false }
+        pos = version.end
+    }
+    serial = cert.field(der, pos, tbs.end, 2)
+    if serial.data == serial.end { return false }
+    pos = serial.end
+    for i in 0..4 {
+        field = cert.field(der, pos, tbs.end, 48)
+        if field.end == 0 { return false }
+        pos = field.end
+    }
+    info = cert.field(der, pos, tbs.end, 48)
+    return spki(der, pos, info.end, mut key)
+}
+
+fn versionZero(der: u8[], at: u64, stop: u64) -> bool {
+    return at <= stop && stop - at >= 3 && der[at] == 2 && der[at + 1] == 1 && der[at + 2] == 0
+}
+
+// Accept unencrypted PKCS #8 wrapping a two-prime PKCS #1 key, or PKCS #1
+// directly. Record offsets to d, p, q, dP, dQ and qInv in the original DER.
+fn privateParts(der: u8[], mut key: u8[], mut parts: u64[]) -> bool {
+    n = der.len
+    if n < 256 || n > 4096 || parts.len < 12 { return false }
+    outer = cert.field(der, 0, n, 48)
+    if outer.end != n || !versionZero(der, outer.data, n) { return false }
+    pos = outer.data + 3
+    if pos < n && der[pos] == 48 {
+        at = rsaEncryption(der, pos, n)
+        if at == 0 { return false }
+        wrapper = cert.field(der, at, n, 4)
+        if wrapper.end != n { return false }
+        inner = cert.field(der, wrapper.data, n, 48)
+        if inner.end != n || !versionZero(der, inner.data, n) { return false }
+        pos = inner.data + 3
+    }
+    pos = publicPair(der, pos, n, mut key)
+    if pos == 0 { return false }
+    size = width(key)
+    half = (size + 7) / 8 * 4
+    for i in 0..6 {
+        part = cert.field(der, pos, n, 2)
+        start = unsigned(der, part.data, part.end)
+        if start == 0 { return false }
+        len = part.end - start
+        if (i == 0 && (len > size || len < size / 2)) ||
+            (i != 0 && len > half) || ((i == 1 || i == 2) && len + 1 < size / 2) { return false }
+        parts[i * 2] = start
+        parts[i * 2 + 1] = len
+        pos = part.end
+    }
+    return pos == n
+}

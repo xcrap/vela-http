@@ -1,0 +1,250 @@
+import gzip
+
+// Each test returns 0 on success or the number of the failing check. A small
+// independent fixed/stored DEFLATE reader confirms that every stream decodes
+// back to the original bytes, in addition to the header and trailer fields.
+
+fn testBit(data: u8[], pos: u64) -> u64 {
+    return (data[pos >> 3] >> (pos & 7)) & 1
+}
+
+fn testBits(data: u8[], pos: u64, count: u64) -> u64 {
+    value = 0
+    k = 0
+    while k < count {
+        value = value | (testBit(data, pos + k) << k)
+        k = k + 1
+    }
+    return value
+}
+
+fn testWord(data: u8[], start: u64) -> u64 {
+    return data[start] | (data[start + 1] << 8) | (data[start + 2] << 16) | (data[start + 3] << 24)
+}
+
+// Decode the DEFLATE body in data[10..size - 8) and compare it with original.
+fn testInflate(data: u8[], size: u64, original: u8[], n: u64) -> bool {
+    if size < 20 || size > data.len || n > original.len { return false }
+    stop = (size - 8) * 8
+    pos = 80
+    out = 0
+    last = 0
+    while last == 0 {
+        if pos + 3 > stop { return false }
+        last = testBits(data, pos, 1)
+        kind = testBits(data, pos + 1, 2)
+        pos = pos + 3
+        if kind == 0 {
+            pos = (pos + 7) / 8 * 8
+            if pos + 32 > stop { return false }
+            count = testBits(data, pos, 16)
+            inverse = testBits(data, pos + 16, 16)
+            pos = pos + 32
+            if count + inverse != 65535 || pos + count * 8 > stop || out + count > n { return false }
+            first = pos / 8
+            for k in 0..count {
+                if data[first + k] != original[out + k] { return false }
+            }
+            pos = pos + count * 8
+            out = out + count
+        } else if kind == 1 {
+            done = false
+            while !done {
+                if pos + 7 > stop { return false }
+                code = 0
+                for k in 0..7 { code = (code << 1) | testBit(data, pos + k) }
+                pos = pos + 7
+                symbol = code + 256
+                if code > 23 {
+                    if pos + 1 > stop { return false }
+                    code = (code << 1) | testBit(data, pos)
+                    pos = pos + 1
+                    if code < 192 {
+                        symbol = code - 48
+                    } else if code < 200 {
+                        symbol = code + 88
+                    } else {
+                        if pos + 1 > stop { return false }
+                        code = (code << 1) | testBit(data, pos)
+                        pos = pos + 1
+                        symbol = code - 256
+                    }
+                }
+                if symbol < 256 {
+                    if out >= n || original[out] != symbol { return false }
+                    out = out + 1
+                } else if symbol == 256 {
+                    done = true
+                } else {
+                    if symbol > 285 { return false }
+                    rest = symbol - 257
+                    length = rest + 3
+                    extra = 0
+                    if rest == 28 {
+                        length = 258
+                    } else if rest >= 8 {
+                        extra = rest / 4 - 1
+                        length = ((4 + rest % 4) << extra) + 3
+                    }
+                    if pos + extra + 5 > stop { return false }
+                    length = length + testBits(data, pos, extra)
+                    pos = pos + extra
+                    dcode = 0
+                    for k in 0..5 { dcode = (dcode << 1) | testBit(data, pos + k) }
+                    pos = pos + 5
+                    if dcode > 29 { return false }
+                    distance = dcode + 1
+                    dextra = 0
+                    if dcode >= 4 {
+                        dextra = dcode / 2 - 1
+                        distance = ((2 + dcode % 2) << dextra) + 1
+                    }
+                    if pos + dextra > stop { return false }
+                    distance = distance + testBits(data, pos, dextra)
+                    pos = pos + dextra
+                    if distance > out || out + length > n { return false }
+                    for k in 0..length {
+                        if original[out + k] != original[out + k - distance] { return false }
+                    }
+                    out = out + length
+                }
+            }
+        } else {
+            return false
+        }
+    }
+    return out == n
+}
+
+// Fixed header, CRC32 and ISIZE trailer, then a full decode.
+fn testStream(data: u8[], size: u64, input: u8[], n: u64) -> bool {
+    if size < 20 || size > data.len { return false }
+    if data[0] != 31 || data[1] != 139 || data[2] != 8 || data[9] != 255 { return false }
+    for k in 3..9 {
+        if data[k] != 0 { return false }
+    }
+    if testWord(data, size - 8) != gzip.crc32(input, n) { return false }
+    if testWord(data, size - 4) != n % 4294967296 { return false }
+    return testInflate(data, size, input, n)
+}
+
+fn testCrc() -> u64 {
+    data = bytes(16)
+    digits = "123456789"
+    for k in 0..digits.len { data[k] = digits[k] }
+    // 0xCBF43926
+    if gzip.crc32(data, 9) != 3421780262 { return 1 }
+    if gzip.crc32(data, 0) != 0 { return 2 }
+    if gzip.crc32(data, 17) != 0 { return 3 }
+    return 0
+}
+
+fn testEmpty() -> u64 {
+    input = bytes(1)
+    out = bytes(32)
+    expected = [31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    size = gzip.encode(input, 0, mut out)
+    if size != 20 { return 1 }
+    for k in 0..20 {
+        if out[k] != expected[k] { return 2 }
+    }
+    if !testStream(out, size, input, 0) { return 3 }
+    exact = bytes(20)
+    if gzip.encode(input, 0, mut exact) != 20 { return 4 }
+    tight = bytes(19)
+    if gzip.encode(input, 0, mut tight) != 0 { return 5 }
+    return 0
+}
+
+fn testRepeat() -> u64 {
+    input = bytes(3000)
+    out = bytes(3100)
+    for k in 0..2000 { input[k] = 'a' }
+    size = gzip.encode(input, 2000, mut out)
+    if size == 0 || size > 100 { return 1 }
+    if !testStream(out, size, input, 2000) { return 2 }
+    // ISIZE 2000 = d0 07 00 00
+    if out[size - 4] != 208 || out[size - 3] != 7 || out[size - 2] != 0 || out[size - 1] != 0 { return 3 }
+    pattern = "abc"
+    for k in 0..3000 { input[k] = pattern[k % 3] }
+    size = gzip.encode(input, 3000, mut out)
+    if size == 0 || size > 100 { return 4 }
+    if !testStream(out, size, input, 3000) { return 5 }
+    tight = bytes(30)
+    if gzip.encode(input, 3000, mut tight) != 0 { return 6 }
+    return 0
+}
+
+fn testShort() -> u64 {
+    input = bytes(64)
+    out = bytes(64)
+    message = "Hello, gzip!"
+    for k in 0..message.len { input[k] = message[k] }
+    n = message.len
+    size = gzip.encode(input, n, mut out)
+    if size == 0 || size > n + 23 { return 1 }
+    if !testStream(out, size, input, n) { return 2 }
+    if out[size - 4] != 12 || out[size - 3] != 0 { return 3 }
+    // "abc": 3 header bits, three 8-bit literals and a 7-bit end code fill
+    // 5 bytes, so the member is exactly 23 bytes.
+    input[0] = 'a'
+    input[1] = 'b'
+    input[2] = 'c'
+    exact = bytes(23)
+    size = gzip.encode(input, 3, mut exact)
+    if size != 23 { return 4 }
+    if !testStream(exact, size, input, 3) { return 5 }
+    tight = bytes(22)
+    if gzip.encode(input, 3, mut tight) != 0 { return 6 }
+    if gzip.encode(input, 65, mut out) != 0 { return 7 }
+    return 0
+}
+
+// Pseudo-random bytes do not compress, so the encoder must fall back to a
+// single stored block: 10 + 5 + n + 8 bytes.
+fn testStored() -> u64 {
+    input = bytes(1000)
+    out = bytes(1100)
+    state = 12345
+    for k in 0..1000 {
+        state = state * 6364136223846793005 + 1442695040888963407
+        input[k] = (state >> 33) & 255
+    }
+    size = gzip.encode(input, 1000, mut out)
+    if size != 1023 { return 1 }
+    if out[10] != 1 || out[11] != 232 || out[12] != 3 { return 2 }
+    if !testStream(out, size, input, 1000) { return 3 }
+    tight = bytes(1022)
+    if gzip.encode(input, 1000, mut tight) != 0 { return 4 }
+    return 0
+}
+
+// Random literals (including 9-bit codes) followed by a mutated copy at
+// distance 5000, which needs long distance codes and many match lengths.
+fn testWindow() -> u64 {
+    input = bytes(7000)
+    out = bytes(7100)
+    state = 99
+    for k in 0..5000 {
+        state = state * 6364136223846793005 + 1442695040888963407
+        input[k] = (state >> 33) & 255
+    }
+    for k in 5000..7000 {
+        value = input[k - 5000]
+        if k % 397 == 0 { value = (value + 1) & 255 }
+        input[k] = value
+    }
+    size = gzip.encode(input, 7000, mut out)
+    if size == 0 || size >= 6000 { return 1 }
+    if !testStream(out, size, input, 7000) { return 2 }
+    return 0
+}
+
+fn main() {
+    if testCrc() != 0 { fail("gzip crc32 test failed") }
+    if testEmpty() != 0 { fail("gzip empty input test failed") }
+    if testRepeat() != 0 { fail("gzip repetitive input test failed") }
+    if testShort() != 0 { fail("gzip short input test failed") }
+    if testStored() != 0 { fail("gzip stored fallback test failed") }
+    if testWindow() != 0 { fail("gzip long distance test failed") }
+}

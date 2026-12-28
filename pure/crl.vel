@@ -1,0 +1,121 @@
+// Direct, complete CertificateLists (RFC 5280, section 5). A positive
+// result is only evidence after the caller verifies the exact signed bytes.
+import cert
+import certnames
+
+fn same(a: u8[], start: u64, end: u64, b: u8[], first: u64, last: u64) -> bool {
+    return end >= start && last >= first && end - start == last - first &&
+        end <= a.len && last <= b.len && certnames.equal(a, start, b, first, end - start, false)
+}
+
+fn extensions(data: u8[], start: u64, end: u64, entry: bool, mut layout: u64[]) -> bool {
+    list = cert.field(data, start, end, 48)
+    if list.end != end || list.data == end { return false }
+    seen = array(32)
+    count = 0
+    at = list.data
+    while at < end {
+        ext = cert.field(data, at, end, 48)
+        if ext.end == 0 { return false }
+        oid = cert.field(data, ext.data, ext.end, 6)
+        if !certnames.oid(data, oid) || !certnames.unique(data, ext.data, oid, mut seen, count) { return false }
+        count = count + 1
+        // All supported extensions are noncritical. Reject scoped, delta
+        // or indirect lists even when the producer omits criticality.
+        value = cert.field(data, oid.end, ext.end, 4)
+        if value.end != ext.end || value.data == value.end { return false }
+        if oid.end - oid.data == 3 && data[oid.data] == 85 && data[oid.data + 1] == 29 {
+            kind = data[oid.data + 2]
+            if kind == 27 || kind == 28 || kind == 29 { return false }
+            if kind == 35 && !entry {
+                layout[6] = value.data
+                layout[7] = value.end
+                layout[8] = 1
+            }
+            if kind == 21 && entry {
+                reason = cert.field(data, value.data, value.end, 10)
+                if reason.end != value.end || reason.end - reason.data != 1 ||
+                    data[reason.data] == 7 || data[reason.data] == 8 || data[reason.data] > 10 { return false }
+            }
+        }
+        at = ext.end
+    }
+    return true
+}
+
+fn dateEnd(data: u8[], at: u64, end: u64) -> u64 {
+    if at >= end || (data[at] != 23 && data[at] != 24) { return 0 }
+    t = cert.field(data, at, end, data[at])
+    if t.end - t.data != 13 + 2 * (data[at] - 23) || certnames.stamp(data, t.data, t.end) == ~0 { return 0 }
+    return t.end
+}
+
+// 0 malformed, 1 not listed, 2 revoked. Keep parsing after a match.
+fn revoked(data: u8[], at: u64, end: u64, leaf: u8[], lp: u64[], v2: bool, mut layout: u64[]) -> u64 {
+    pos = at
+    result = 1
+    if pos == end { return 0 }
+    while pos < end {
+        item = cert.field(data, pos, end, 48)
+        if item.end == 0 { return 0 }
+        id = cert.field(data, item.data, item.end, 2)
+        n = id.end - id.data
+        if n == 0 || n > 20 || data[id.data] >= 128 ||
+            (data[id.data] == 0 && (n == 1 || data[id.data + 1] < 128)) { return 0 }
+        if same(data, id.data, id.end, leaf, lp[2], lp[3]) { result = 2 }
+        next = dateEnd(data, id.end, item.end)
+        if next == 0 || (next < item.end && (!v2 || !extensions(data, next, item.end, true, mut layout))) { return 0 }
+        pos = item.end
+    }
+    return result
+}
+
+// Layout shares the signature slots with chain.hChainLayout. The authority
+// key identifier, if present, occupies extension slots 6..8.
+fn inspect(data: u8[], leaf: u8[], lp: u64[], now: u64, mut p: u64[]) -> u64 {
+    if p.len < 19 || lp.len < 19 || data.len < 16 || data.len > 1_048_576 { return 0 }
+    envelope = cert.field(data, 0, data.len, 48)
+    if envelope.end != data.len { return 0 }
+    tbs = cert.field(data, envelope.data, envelope.end, 48)
+    if tbs.end == 0 || tbs.end == tbs.data { return 0 }
+    pos = tbs.data
+    v2 = data[pos] == 2
+    if v2 {
+        version = cert.field(data, pos, tbs.end, 2)
+        if version.end - version.data != 1 || data[version.data] != 1 { return 0 }
+        pos = version.end
+    }
+    alg = cert.field(data, pos, tbs.end, 48)
+    if alg.end == 0 { return 0 }
+    issuer = cert.field(data, alg.end, tbs.end, 48)
+    if issuer.end == 0 || !same(data, alg.end, issuer.end, leaf, lp[6], lp[7]) { return 0 }
+    first = dateEnd(data, issuer.end, tbs.end)
+    if first == 0 { return 0 }
+    next = dateEnd(data, first, tbs.end)
+    if next == 0 || !certnames.period(data, issuer.end, next, now) ||
+        certnames.stamp(data, first + 2, next) <= now + 62135596800 { return 0 }
+    result = 1
+    if next < tbs.end && data[next] == 48 {
+        list = cert.field(data, next, tbs.end, 48)
+        if list.end == 0 { return 0 }
+        result = revoked(data, list.data, list.end, leaf, lp, v2, mut p)
+        next = list.end
+    }
+    if next < tbs.end {
+        wrapper = cert.field(data, next, tbs.end, 160)
+        if !v2 || wrapper.end != tbs.end || !extensions(data, wrapper.data, wrapper.end, false, mut p) { return 0 }
+    }
+    signer = cert.field(data, tbs.end, envelope.end, 48)
+    if signer.end == 0 || !same(data, pos, alg.end, data, tbs.end, signer.end) { return 0 }
+    sealed = cert.field(data, signer.end, envelope.end, 3)
+    if sealed.end != envelope.end || sealed.end <= sealed.data + 1 || data[sealed.data] != 0 { return 0 }
+    p[0] = envelope.data
+    p[1] = tbs.end
+    p[4] = pos
+    p[5] = alg.end
+    p[15] = tbs.end
+    p[16] = signer.end
+    p[17] = sealed.data
+    p[18] = sealed.end
+    return result
+}

@@ -1,0 +1,128 @@
+// A polled HTTP/2 or HTTP/3 attempt has its own process. It owns the
+// connection from handshake to the last frame. Only the caller applies
+// redirects, retries, cookies and file publication. Scalar 24 is the
+// worker PID, 25 the child's report descriptor + 1 and 26 the owner PID.
+fn hcReport(id: u64, fd: u64, status: u64, fields: string, data: u8[], n: u64) -> bool {
+    raw = textBytes(fields)
+    if !raw.ok || fields.len > 16384 || n > data.len || n > 16_777_216 { return false }
+    prefix = bytes(26)
+    jar = slotGet(id, 9)
+    ticket = slotBlob(jar, 5)
+    if status != 0 && hcMayResume(id, jar) {
+        if ticket.len == 512 { prefix[24] = 1 }
+        prefix[25] = slotGet(id, 29)
+    }
+    sock.pack(mut prefix, 0, status, 8)
+    sock.pack(mut prefix, 8, fields.len, 8)
+    sock.pack(mut prefix, 16, n, 8)
+    return sock.send(fd, prefix, 0, 26, 5000) == 26 &&
+        (prefix[24] == 0 || sock.send(fd, ticket, 0, 512, 5000) == 512) &&
+        sock.send(fd, raw.value, 0, fields.len, 5000) == fields.len &&
+        sock.send(fd, data, 0, n, 60000) == n
+}
+
+fn hcAttemptWorker(id: u64, fd: u64, parent: u64) {
+    if linuxsys.osParentSignal(1, 9, 0, 0, 0) != 0 || linuxsys.osParent() != parent {
+        sock.quit(1)
+        return
+    }
+    // Never hold a second job's channel open after the caller cancels it.
+    for i in 0..4096 {
+        job = slotAt(i, 3)
+        if job != 0 && job != id {
+            phase = slotGet(job, 10)
+            if phase == 1 || phase == 2 { sock.close(slotGet(job, 11)) }
+        }
+        jar = slotAt(i, 4)
+        if jar != 0 { sock.close(slotGet(jar, 1) - 1) }
+    }
+    slotSet(id, 25, fd + 1)
+    result = hcBegin(id)
+    if result.ok && slotGet(id, 1) == 20 { result = hcH2Read(id) }
+    if !result.ok {
+        hcDetach(id)
+        empty = bytes(1)
+        if !hcReport(id, fd, 0, result.error, empty, 0) { sock.quit(1) }
+    }
+    sock.close(fd)
+    sock.quit(0)
+}
+
+fn hcLaunch(id: u64) -> Result {
+    pair = bytes(8)
+    error = "cannot start HTTP transfer worker"
+    if linuxsys.osSocketPair(mut pair) != 0 { return failure(error) }
+    raw = sock.unpack(pair, 0)
+    local = sock.socketDescriptor(raw & 4294967295)
+    remote = sock.socketDescriptor(raw >> 32)
+    if local == ~0 || remote == ~0 {
+        sock.close(local)
+        sock.close(remote)
+        return failure(error)
+    }
+    owner = linuxsys.osPid()
+    pid = linuxsys.osFork()
+    if pid == 0 {
+        sock.close(local)
+        hcAttemptWorker(id, remote, owner)
+        return failure(error)
+    }
+    sock.close(remote)
+    if pid > 2147483647 {
+        sock.close(local)
+        return failure(error)
+    }
+    // Only the forked child may present this ticket. Erase the parent
+    // copy before scheduling another transfer in the same session.
+    jar = slotGet(id, 9)
+    if hcMayResume(id, jar) { hcForgetTicket(jar) }
+    slotSet(id, 11, local)
+    slotSet(id, 24, pid)
+    slotSet(id, 26, owner)
+    slotSet(id, 10, 1)
+    return success("")
+}
+
+fn hcReap(id: u64, complete: bool) -> bool {
+    pid = slotGet(id, 24)
+    slotSet(id, 24, 0)
+    slotSet(id, 10, 0)
+    sock.close(slotGet(id, 11))
+    if pid == 0 || pid > 2147483647 || slotGet(id, 26) != linuxsys.osPid() { return false }
+    if !complete { linuxsys.osKill(pid, 9) }
+    status = bytes(4)
+    result = linuxsys.osWait(pid, mut status)
+    while result == 0 - 4 { result = linuxsys.osWait(pid, mut status) }
+    return result == pid && status[0] == 0 && status[1] == 0
+}
+
+fn hcReadReport(id: u64) -> Result {
+    fd = slotGet(id, 11)
+    prefix = bytes(26)
+    invalid = "incomplete HTTP transfer worker report"
+    // A reply may be waiting in the socket even after its network deadline.
+    // Once the first byte is ready, only local copying remains.
+    if sock.kWait(fd, 0, 0) != 1 && !sock.waitUntil(fd, 0, slotGet(id, 4)) {
+        return failure("HTTP transfer timed out")
+    }
+    deadline = sock.now() + 5000
+    if !h2.exact(fd, mut prefix, 26, deadline) { return failure(invalid) }
+    status = sock.unpack(prefix, 0)
+    length = sock.unpack(prefix, 8)
+    size = sock.unpack(prefix, 16)
+    if length > 16384 || size > 16_777_216 { return failure(invalid) }
+    if prefix[24] > 1 || prefix[25] > 1 { return failure(invalid) }
+    ticket = heap(prefix[24] * 512)
+    if ticket.len > 0 && !h2.exact(fd, mut ticket, ticket.len, deadline) { return failure(invalid) }
+    raw = heap(length)
+    data = heap(size)
+    if !h2.exact(fd, mut raw, length, deadline) || !h2.exact(fd, mut data, size, deadline) ||
+        !hcReap(id, true) { return failure(invalid) }
+    fields = bytesText(raw)?
+    if status == 0 { return failure(fields) }
+    origin = hostURL(slotText(id, 1))?
+    slotSet(id, 29, prefix[25])
+    hcRememberTicket(id, origin, ticket, prefix[25])
+    head = HcHead(status, slotGet(id, 1), fields, 2, size, 0, 0)
+    return hcModern(id, origin, head, data, size)
+}

@@ -1,7 +1,6 @@
-"""Loopback tests for Vela's native server controls and streaming request API."""
+"""Loopback tests for Vela's server controls and streaming request API."""
 from contextlib import contextmanager
 import json
-import os
 from pathlib import Path
 import runpy
 import shutil
@@ -166,9 +165,6 @@ class ServerOps(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        if not (shutil.which("cargo") or os.access(Path.home() / ".cargo/bin/cargo", os.X_OK)
-                or (os.uname().sysname == "Linux" and "VELA_LINUX_HTTP_ARCHIVE" in os.environ)):
-            raise unittest.SkipTest("optional native HTTP transport needs Cargo")
         cls.curl, cls.http3 = TOOLS["find_curl"]()
         cls.openssl = next(TOOLS["tools"]("openssl"), None)
         temp = tempfile.TemporaryDirectory()

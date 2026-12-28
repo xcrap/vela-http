@@ -1,0 +1,252 @@
+// One prior-knowledge h2c exchange on stream 1. The caller owns the HPACK
+// flattened response fields and body. A zero status invalidates both buffers.
+// Static table only, no push or trailers. The small direct API retains its
+// 16 KiB limit. Hosted transfers track connection and stream windows.
+import sock
+import h2
+import hpack
+import client
+
+struct Reply {
+    status: u64
+    fieldBytes: u64
+    bodyBytes: u64
+}
+
+struct Head {
+    status: u64
+    declared: u64
+}
+
+// Use the authenticated server name and the actual origin port for both
+// encrypted protocols. A zero port denotes an already formatted h2c authority.
+fn authorityField(mut fields: u8[], at: u64, host: string, port: u64) -> u64 {
+    if host.len == 0 || host.len > 255 || port > 65535 { return 0 }
+    text = bytes(264)
+    size = client.put(mut text, 0, host)
+    if port != 0 && port != 443 {
+        size = client.put(mut text, size, ":")
+        size = client.decimal(mut text, size, port)
+    }
+    start = hpack.emitText(mut fields, at, 1, ":authority")
+    if start == 0 { return 0 }
+    return hpack.emit(mut fields, start, 2, text, 0, size)
+}
+
+fn blockFor(authority: string, port: u64, target: string, post: bool, count: u64,
+            scheme: string, mut out: u8[]) -> u64 {
+    if authority.len > 255 || target.len > 4096 || count > 16384 || (!post && count != 0) { return 0 }
+    fields = bytes(4608)
+    n = hpack.emitText(mut fields, 0, 1, ":method")
+    if post { n = hpack.emitText(mut fields, n, 2, "POST") }
+    else { n = hpack.emitText(mut fields, n, 2, "GET") }
+    n = hpack.emitText(mut fields, n, 1, ":scheme")
+    n = hpack.emitText(mut fields, n, 2, scheme)
+    n = hpack.emitText(mut fields, n, 1, ":path")
+    n = hpack.emitText(mut fields, n, 2, target)
+    n = authorityField(mut fields, n, authority, port)
+    if n == 0 { return 0 }
+    if post { n = h2.decimalField(mut fields, n, "content-length", count) }
+    req = h2.requestFor(fields, n, scheme)
+    if req.methodLen == 0 { return 0 }
+    return hpack.encode(fields, n, mut out)
+}
+
+fn response(fields: u8[], n: u64) -> Head {
+    return responseWithin(fields, n, 16384, false)
+}
+
+fn responseWithin(fields: u8[], n: u64, limit: u64, headOnly: bool) -> Head {
+    bad = Head(0, 0)
+    if n > fields.len || n > 8192 { return bad }
+    i = 0
+    status = 0
+    declared = ~0
+    cost = 0
+    while i < n {
+        key = i + 1
+        length = fields[i]
+        value = key + length + 2
+        if length == 0 || value > n { return bad }
+        size = (fields[value - 2] << 8) | fields[value - 1]
+        i = value + size
+        cost = cost + length + size + 32
+        if i > n || cost > 8192 { return bad }
+        if status == 0 {
+            if !h2.matches(fields, key, length, ":status") || size != 3 { return bad }
+            for j in value..i {
+                if fields[j] < '0' || fields[j] > '9' { return bad }
+                status = status * 10 + fields[j] - '0'
+            }
+            if status < 100 || status == 101 || status > 599 { return bad }
+        } else {
+            for j in key..key + length { if !h2.lowerToken(fields[j]) { return bad } }
+            if h2.matches(fields, key, length, "connection") || h2.matches(fields, key, length, "upgrade") ||
+                h2.matches(fields, key, length, "proxy-connection") || h2.matches(fields, key, length, "keep-alive") ||
+                h2.matches(fields, key, length, "transfer-encoding") || h2.matches(fields, key, length, "te") { return bad }
+            if size > 0 && (fields[value] <= 32 || fields[i - 1] <= 32) { return bad }
+            for j in value..i { if (fields[j] < 32 && fields[j] != 9) || fields[j] == 127 { return bad } }
+            if h2.matches(fields, key, length, "content-length") {
+                if declared != ~0 || size == 0 || status < 200 || status == 204 { return bad }
+                declared = 0
+                for j in value..i {
+                    if fields[j] < '0' || fields[j] > '9' { return bad }
+                    if status != 304 && !headOnly {
+                        declared = declared * 10 + fields[j] - '0'
+                        if declared > limit || declared > 1_073_741_824 { return bad }
+                    }
+                }
+            }
+        }
+    }
+    if status == 205 && declared != ~0 && declared != 0 { return bad }
+    if headOnly || status == 204 || status == 205 || status == 304 { declared = 0 }
+    return Head(status, declared)
+}
+
+fn receive(fd: u64, sent: u64, deadline: u64, mut fields: u8[], mut out: u8[]) -> Reply {
+    empty = bytes(1)
+    return exchangeBody(fd, sent, deadline, empty, 0, 16384, false, mut fields, mut out)
+}
+
+// DATA can be fragmented differently on each side. The first request
+// fragment may be sent with HEADERS. Every subsequent fragment consumes
+// both peer-advertised windows, including changes to the initial window.
+fn exchangeBody(fd: u64, firstSent: u64, deadline: u64, body: u8[], count: u64, limit: u64,
+                headOnly: bool, mut fields: u8[], mut out: u8[]) -> Reply {
+    bad = Reply(0, 0, 0)
+    if firstSent > 16384 || count > body.len || (count != 0 && firstSent > count) { return bad }
+    sent = firstSent
+    payload = heap(16384)
+    credit = bytes(4)
+    head = Head(0, 0)
+    used = 0
+    size = 0
+    flow = 0
+    acked = false
+    initial = 65535
+    stream = 0
+    connection = 65535 - sent
+    for sequence in 0..65536 {
+        frame = h2.receiveUntil(fd, mut payload, deadline)
+        kind = frame.kind
+        id = frame.id
+        n = frame.size
+        last = (frame.flags & 1) != 0
+        if kind > 255 || (sequence == 0 && (kind != 4 || last)) { return bad }
+        if kind == 4 {
+            if id != 0 || n % 6 != 0 { return bad }
+            if last {
+                if n != 0 || acked { return bad }
+                acked = true
+            } else {
+                initial = h2.settings(payload, n, initial)
+                if initial > 2147483647 || initial + stream > 2147483647 + sent { return bad }
+                if !h2.sendUntil(fd, h2.Frame(4, 1, 0, 0), payload, 0, deadline) { return bad }
+            }
+        } else if kind == 6 {
+            if id != 0 || n != 8 { return bad }
+            if !last && !h2.sendUntil(fd, h2.Frame(6, 1, 0, 8), payload, 0, deadline) { return bad }
+        } else if kind == 8 {
+            if id > 1 || n != 4 { return bad }
+            delta = h2.word(payload, 0) & 2147483647
+            if delta == 0 { return bad }
+            if id == 0 { connection = connection + delta }
+            else { stream = stream + delta }
+            if connection > 2147483647 || initial + stream > 2147483647 + sent { return bad }
+        } else if kind == 2 {
+            if id == 0 || n != 5 || (h2.word(payload, 0) & 2147483647) == id { return bad }
+        } else if kind == 7 {
+            if id != 0 || n < 8 || (h2.word(payload, 0) & 2147483647) == 0 ||
+                h2.word(payload, 4) != 0 { return bad }
+        } else if kind == 1 || kind == 0 {
+            if id != 1 { return bad }
+            if kind == 1 {
+                if head.status != 0 { return bad }
+                decoded = h2.headersUntil(fd, frame, mut payload, mut fields, deadline)
+                if decoded <= 16 { return bad }
+                used = decoded - 16
+                head = responseWithin(fields, used, limit, headOnly)
+                if head.status == 0 { return bad }
+                if head.status < 200 {
+                    if last { return bad }
+                    head = Head(0, 0)
+                }
+            } else {
+                flow = flow + n
+                if head.status == 0 || flow > 65535 { return bad }
+                first = 0
+                stop = n
+                if (frame.flags & 8) != 0 {
+                    if n == 0 || payload[0] >= n { return bad }
+                    first = 1
+                    stop = stop - payload[0]
+                }
+                total = size + stop - first
+                if total > out.len || total > limit || total > head.declared { return bad }
+                for j in first..stop {
+                    out[size] = payload[j]
+                    size = size + 1
+                }
+                if flow >= 32768 && !last {
+                    h2.store(mut credit, 0, flow)
+                    if !h2.sendUntil(fd, h2.Frame(8, 0, 0, 4), credit, 0, deadline) ||
+                        !h2.sendUntil(fd, h2.Frame(8, 0, 1, 4), credit, 0, deadline) { return bad }
+                    flow = 0
+                }
+            }
+            if last {
+                if head.declared != ~0 && head.declared != size { return bad }
+                return Reply(head.status, used, size)
+            }
+        } else if kind < 10 { return bad }
+        while sent < count && connection > 0 && initial + stream > sent {
+            take = count - sent
+            if take > 16384 { take = 16384 }
+            if take > connection { take = connection }
+            if take > initial + stream - sent { take = initial + stream - sent }
+            flags = 0
+            if sent + take == count { flags = 1 }
+            if !h2.sendUntil(fd, h2.Frame(0, flags, 1, take), body, sent, deadline) { return bad }
+            sent = sent + take
+            connection = connection - take
+        }
+    }
+    return bad
+}
+
+fn request(ip: u64, port: u64, authority: string, target: string, post: bool,
+           body: u8[], count: u64, mut fields: u8[], mut out: u8[]) -> Reply {
+    bad = Reply(0, 0, 0)
+    encoded = bytes(4608)
+    n = blockFor(authority, 0, target, post, count, "http", mut encoded)
+    if n == 0 || count > body.len { return bad }
+    deadline = sock.now() + 5000
+    fd = sock.connect(ip, port, 5000)
+    if fd == ~0 { return bad }
+    result = exchange(fd, deadline, encoded, n, body, count, mut fields, mut out)
+    sock.close(fd)
+    return result
+}
+
+fn exchange(fd: u64, deadline: u64, encoded: u8[], n: u64, body: u8[], count: u64,
+            mut fields: u8[], mut out: u8[]) -> Reply {
+    bad = Reply(0, 0, 0)
+    if n == 0 || n > encoded.len || count > body.len || count > 16384 { return bad }
+    text = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+    preface = bytes(24)
+    for i in 0..24 { preface[i] = text[i] }
+    // SETTINGS_HEADER_TABLE_SIZE=0, ENABLE_PUSH=0, MAX_HEADER_LIST_SIZE=8192.
+    settings = [0,1,0,0,0,0, 0,2,0,0,0,0, 0,6,0,0,32,0]
+    flags = 4
+    if count == 0 { flags = 5 }
+    now = sock.now()
+    result = bad
+    if now < deadline && sock.send(fd, preface, 0, 24, deadline - now) == 24 &&
+        h2.sendUntil(fd, h2.Frame(4, 0, 0, 18), settings, 0, deadline) &&
+        h2.sendUntil(fd, h2.Frame(1, flags, 1, n), encoded, 0, deadline) &&
+        (count == 0 || h2.sendUntil(fd, h2.Frame(0, 1, 1, count), body, 0, deadline)) {
+        result = receive(fd, count, deadline, mut fields, mut out)
+    }
+    return result
+}

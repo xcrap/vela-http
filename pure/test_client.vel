@@ -1,0 +1,104 @@
+// Request serialization and policy checks without opening a socket.
+import client
+
+fn same(data: u8[], n: u64, expected: string) -> bool {
+    if n > data.len || n != expected.len { return false }
+    for i in 0..n {
+        if data[i] != expected[i] { return false }
+    }
+    return true
+}
+
+fn reject(s: string) {
+    fields = bytes(128)
+    n = client.put(mut fields, 0, s)
+    if n > fields.len || client.applicationFields(fields, n) != 0 { fail("unexpected application header") }
+}
+
+fn headers() {
+    reject("Host: bad\r\n")
+    reject("X: one\r\ntRaNsFeR-EnCoDiNg: chunked\r\n")
+    reject("Connection: private\r\n")
+    reject("Proxy-Authorization: secret\r\n")
+    reject("Proxy-Connection: keep-alive\r\n")
+    reject("Keep-Alive: 5\r\n")
+    reject("Trailer: X-Test\r\n")
+    reject("TE: trailers\r\n")
+    reject("Upgrade: websocket\r\n")
+    reject("Content-Length: 0\r\n")
+    reject("Accept-Encoding: identity\r\n")
+    reject("Expect: 100-continue\r\n")
+    reject("HTTP2-Settings: value\r\n")
+    reject("Authorization: a\r\nauthorization: b\r\n")
+    reject("Content-Type: a\r\ncontent-type: b\r\n")
+    reject("content-type:\t \r\n")
+    reject("Authorization: \r\n")
+    reject("X: missing terminator")
+    reject("X: one\nX: two\r\n")
+    reject("X: one\r\n next\r\n")
+    reject("X: one\r\n\r\nX: two\r\n")
+    reject("Bad Name: value\r\n")
+    reject(": empty name\r\n")
+    reject("Name : value\r\n")
+    reject("X: value\r")
+
+    fields = bytes(768)
+    n = 0
+    for i in 0..128 { n = client.put(mut fields, n, "X:\r\n") }
+    if client.applicationFields(fields, n) != 1 { fail("128 fields") }
+    n = client.put(mut fields, n, "X:\r\n")
+    if client.applicationFields(fields, n) != 0 { fail("129 fields") }
+    if client.applicationFields(fields, fields.len + 1) != 0 { fail("oversized prefix") }
+    bad = [88, 58, 127, 13, 10]
+    if client.applicationFields(bad, bad.len) != 0 { fail("DEL in header") }
+}
+
+fn requests() {
+    out = bytes(512)
+    fields = bytes(96)
+    size = client.put(mut fields, 0, "Content-Type: text/plain\r\nX-Trace: a:b\r\n")
+    client.put(mut fields, size, "Host: ignored\r\n")
+    n = client.buildHead(mut out, 2130706433, 8080, 4, "example.test", "/v1?q=1", true, fields, size, 10)
+    if !same(out, n, "PATCH /v1?q=1 HTTP/1.1\r\nHost: example.test:8080\r\nAccept-Encoding: gzip\r\nContent-Length: 10\r\nConnection: close\r\nContent-Type: text/plain\r\nX-Trace: a:b\r\n\r\n") {
+        fail("PATCH fields and explicit prefix")
+    }
+    n = client.requestHead(mut out, 2130706433, 80, 3, "", "/", false, 0)
+    if !same(out, n, "PUT / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/octet-stream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") {
+        fail("empty PUT")
+    }
+    n = client.requestHead(mut out, 2130706433, 80, 6, "", "*", false, 0)
+    if !same(out, n, "OPTIONS * HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n") { fail("OPTIONS star") }
+    for method in 0..7 {
+        n = client.requestHead(mut out, 1, 80, method, "", "/", false, 1)
+        if (n != 0) != (method == 1 || method == 3 || method == 4) { fail("method body rules") }
+    }
+    if client.requestHead(mut out, 1, 80, 0, "", "*", false, 0) != 0 { fail("GET star") }
+    if client.requestHead(mut out, 1, 80, 0, "bad\r\nX: y", "/", false, 0) != 0 { fail("host injection") }
+    if client.requestHead(mut out, 1, 80, 0, "", "/\r\n", false, 0) != 0 { fail("target injection") }
+}
+
+fn limits() {
+    out = bytes(4096)
+    fields = bytes(4096)
+    base = client.requestHead(mut out, 1, 80, 0, "", "/", false, 0)
+    if base == 0 || base > 4000 { fail("request size") }
+    n = out.len - base
+    fields[0] = 'X'
+    fields[1] = ':'
+    for i in 2..n - 2 { fields[i] = 'a' }
+    fields[n - 2] = 13
+    fields[n - 1] = 10
+    size = client.buildHead(mut out, 1, 80, 0, "", "/", false, fields, n, 0)
+    if size != out.len { fail("exact request capacity") }
+    fields[n - 2] = 'b'
+    fields[n - 1] = 13
+    fields[n] = 10
+    size = client.buildHead(mut out, 1, 80, 0, "", "/", false, fields, n + 1, 0)
+    if size != 0 { fail("request over capacity") }
+}
+
+fn main() {
+    headers()
+    requests()
+    limits()
+}

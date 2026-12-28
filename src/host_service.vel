@@ -1,0 +1,108 @@
+fn hostReleaseFD(id: u64) {
+    fd = slotGet(id, 0)
+    pid = slotText(id, 13)
+    tcp = slotText(id, 14)
+    if pid != "" && tcp != "" {
+        child = rangeNumber(pid, 0, pid.len)
+        original = rangeNumber(tcp, 0, tcp.len)
+        if child.ok && original.ok {
+            tlsio.finish(tlsio.Channel(fd, child.value))
+            sock.close(original.value)
+            return
+        }
+    }
+    sock.close(fd)
+}
+
+fn hostIsTLS(s: u64) -> bool { return slotText(s, 5) != "" }
+
+fn hostIdentity(s: u64, certPath: string, keyPath: string) -> Result {
+    der = hostBundle(certPath, true)?
+    seed = hostSeed(keyPath)?
+    if der.len > 16384 || !tls.keyMatches(seed, der, der.len) {
+        return failure("mismatched or unsupported TLS identity")
+    }
+    tickets = slotBlob(s, 13)
+    if tickets.len != 0 { hqResetTickets(s)? }
+    // Commit the pair only after both files were read and matched.
+    slotPut(s, 5, certPath)
+    slotPut(s, 6, keyPath)
+    slotSave(s, 7, seed)
+    slotSave(s, 8, der)
+    return success("")
+}
+
+fn hostReload(s: u64) -> Result {
+    return hostIdentity(s, slotText(s, 5), slotText(s, 6))
+}
+
+fn hostClientCA(s: u64, path: string) -> Result {
+    trusted = hostAnchors(path)?
+    anchor = policyTrust(trusted, true)?
+    slotPut(s, 13, "")
+    slotSave(s, 12, anchor)
+    return success("")
+}
+
+fn listenTls(host: string, number: u64, certificate: string, key: string) -> Result {
+    // A TCP ephemeral port can already be in use by an unrelated UDP
+    // service. Retry only when the caller lets the kernel choose the port.
+    for attempt in 0..8 {
+        listener = listenConcurrent(host, number)?
+        s = hsListener(listener)
+        identity = hostIdentity(s, certificate, key)
+        if !identity.ok {
+            closed = shutdown(listener)
+            return failure(identity.error)
+        }
+        if hostQuicBind(s, contains(host, ":")) { return success(listener) }
+        shutdown(listener)?
+        if number != 0 { return failure("cannot bind HTTP/3 endpoint") }
+    }
+    return failure("cannot bind HTTP/3 endpoint")
+}
+
+fn hostAcceptFD(s: u64, fd: u64, id: u64) -> u64 {
+    if !hostIsTLS(s) { return fd }
+    seed = slotBlob(s, 7)
+    der = slotBlob(s, 8)
+    selected = array(1)
+    issuer = slotBlob(s, 12)
+    peer = heap(16387)
+    channel = tlsio.negotiateAuth(fd, "http", seed, der, der.len, mut selected, issuer, mut peer)
+    if channel.fd == sock.error() {
+        sock.close(fd)
+        return sock.error()
+    }
+    if issuer.len != 0 { slotAppend(id, 8, peer, 3, tls.length(peer, 0)) }
+    if selected[0] == 2 { slotPut(id, 9, "h2") }
+    slotPut(id, 13, text(channel.pid))
+    slotPut(id, 14, text(fd))
+    return channel.fd
+}
+
+fn openTLS(fd: u64, host: string, alpn: string, ca: string) -> tlsio.Channel {
+    return openTLSUntil(fd, host, alpn, ca, sock.now() + 15000)
+}
+
+fn openTLSUntil(fd: u64, host: string, alpn: string, ca: string, deadline: u64) -> tlsio.Channel {
+    pin = hostPin(ca)
+    if !pin.ok { return tlsio.unavailable() }
+    empty = heap(0)
+    timed = trustUntil(pin.value, deadline)
+    return tlsio.clientAuth(fd, host, alpn, timed, empty, empty, deadline)
+}
+
+fn hostRemainder(key: string) -> Result<Blob> {
+    id = hsRequest(key)
+    if id == 0 || slotGet(id, 9) != 0 { return failure(hsExpired()) }
+    return success(slotBlob(id, 0))
+}
+
+fn hostDetach(key: string) -> Result<u64> {
+    id = hsRequest(key)
+    if id == 0 || slotGet(id, 9) != 0 { return failure(hsExpired()) }
+    fd = slotGet(id, 0)
+    hsDrop(id, false)
+    return success(fd)
+}

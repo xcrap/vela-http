@@ -1,0 +1,120 @@
+// Standalone RSA known answers. Optional OpenSSL interop fixtures supply
+// the private material on stdin only. The only output is a signature.
+import rsa
+import rsader
+import rsapad
+import cert
+import sock
+import sha256
+
+fn decode(hex: string, mut out: u8[]) {
+    if hex.len != out.len * 2 { fail("RSA fixture length") }
+    for i in 0..out.len {
+        out[i] = sha256.hexDigit(hex[i * 2]) * 16 + sha256.hexDigit(hex[i * 2 + 1])
+    }
+}
+
+fn knownAnswers() {
+    // OpenSSL signatures of the three bytes "abc". No private key is
+    // stored with the public SubjectPublicKeyInfo and signature fixtures.
+    der = bytes(294)
+    sig = bytes(256)
+    pss = bytes(256)
+    decode("30820122300d06092a864886f70d01010105000382010f003082010a0282010100aec0b6283b7632003fa078ecd32886abc73ab8b169a9d2128ff223379d4666b56b737cabebe0abbba169119d2c30aa8a8d9b68310369dd54afc7cae62824d73daf50b82b3be075c60f9ee6e9fcf150ff256c6edbd44283b49922b5f40a0b1143771edc4aeae98e62a8511d3fa34a138b6d715d46eb7bcce931c2e983eb5cd5f06e3d2e37ca24a5877b6ab53dd6008693b379057588ec900b641a22219d4bc4ed047197a04ea0c6b942227053390e51ed08de95fd2a3fbe56f61fd266e5ba2e4079ac4ec6874660b3682bc9e2ac06e24490992b9081236bc3737cacd3fb7418d8353984c6143290f1b5daa6ede69e10db33e12c194761d98d35c29b2db68712730203010001", mut der)
+    decode("28e6f6bc4a7d2b786fb6408a5a1f56ad507e80f2c1d1fdd4d030c509e5bc00f9b0ac97de40eaf490cb45a7eacdd58d36942121e29b2ed17c2eccd9e275d2297ba4b592c2b4e17caf9c70f482bae6bb0199ca84bac2c380d1feb8aad925098b9a1547650aec985ecf623cabb034926a940ac0a7dedef88186826159fd68a79ede99fc0b6a74b8eb053ac82d9fb0a41e0be218dc3221779fa71342c659acbbcab01dcfc1cb83b8432a462cc6bae788058c205663b1591e538b4384ef5efcdcbd72262507c8470064360f6e542845f634bb4d130ed0bc732711241170c0fe73304403dcd6d9e7208f41fb156a735462e76b5d1dcaf93975facb251f8b55b7c645d8", mut sig)
+    decode("497adc490a506ab72b48eb34526ee7946ea202c8762231edf2bc4fb39fb9afd98e90c4fa68457cdca569a0db56ad8af0ab4aa135ffa208a55fb2242b35fed387dd26d5db01408970031c802d6a20879eaad5938d95b9049baad8dc9abbe371b534daf4ec42ccb17015f04f7b944fb89dd2700b8d76ff43d8c6b5e8c14573a2e0bc5b6b0fd60326f42c1d128f9f786598f56ceaa331e4ac40c0a8d237c1fafb3e5e86e627e689a69e1174ff94b8566d4def386bc5e16ec11b9a5417bfabd9e0e8f7fb59cb017958223df5ce044736a4185026ad6f373ec2bdd491369c8615caed6aa129d8bd686619700c735ed1cf8ad4c38ced81a7abc7aeb2eef18f9ad0fe7e", mut pss)
+    message = bytes(3)
+    message[0] = 97
+    message[1] = 98
+    message[2] = 99
+    key = bytes(520)
+    if !rsa.spki(der, 0, der.len, mut key) { fail("RSA SPKI") }
+    if !rsa.verify(key, message, 3, sig, 256, 1025) { fail("RSA PKCS1 SHA256") }
+    if !rsa.verify(key, message, 3, pss, 256, 2053) { fail("RSA PSS SHA384") }
+    if rsa.verify(key, message, 3, sig, 255, 1025) || rsa.verify(key, message, 3, sig, 257, 1025) ||
+        rsa.verify(key, message, 4, sig, 256, 1025) || rsa.verify(key, message, 3, sig, 256, 2052) ||
+        rsa.verify(key, message, 3, sig, 256, 513) { fail("incorrect lengths or scheme") }
+    message[1] = 0
+    if rsa.verify(key, message, 3, sig, 256, 1025) || rsa.verify(key, message, 3, pss, 256, 2053) {
+        fail("incorrect message")
+    }
+    message[1] = 98
+    for i in 0..256 { sig[i] = key[8 + i] }
+    if rsa.verify(key, message, 3, sig, 256, 1025) { fail("signature at modulus") }
+    for i in 0..der.len {
+        if rsa.spki(der, 0, i, mut key) { fail("truncated SPKI") }
+    }
+    der[293] = 0
+    if rsa.spki(der, 0, der.len, mut key) { fail("even public exponent") }
+}
+
+fn length() -> u64 {
+    pair = bytes(2)
+    if !cert.readExact(mut pair, 2) { fail("missing RSA fixture size") }
+    return pair[0] * 256 + pair[1]
+}
+
+fn padding() {
+    message = bytes(1)
+    em = bytes(512)
+    if !rsapad.encode(message, 1, 1537, 256, 128, mut em) ||
+        !rsapad.check(message, 1, 1537, 256, 128, em) { fail("v1.5 encoding") }
+    em[7] = 0
+    if rsapad.check(message, 1, 1537, 256, 128, em) { fail("short v1.5 padding") }
+    // Test a 2049-bit modulus. The first octet is outside the PSS encoding.
+    if !rsapad.encode(message, 1, 2052, 257, 1, mut em) || em[0] != 0 ||
+        !rsapad.check(message, 1, 2052, 257, 1, em) { fail("non-byte-aligned PSS") }
+    em[0] = 1
+    if rsapad.check(message, 1, 2052, 257, 1, em) { fail("oversized PSS encoding") }
+    em[0] = 0
+    em[256] = 0
+    if rsapad.check(message, 1, 2052, 257, 1, em) { fail("incorrect PSS trailer") }
+    em[256] = 188
+    em[2] = em[2] ^ 1
+    if rsapad.check(message, 1, 2052, 257, 1, em) { fail("incorrect masked padding") }
+}
+
+fn fixture() {
+    scheme = length()
+    dn = length()
+    kn = length()
+    n = length()
+    sn = length()
+    if dn == 0 || kn == 0 || sn == 0 || sn > 512 { fail("invalid RSA fixture size") }
+    der = heap(dn)
+    seed = heap(kn)
+    message = heap(n)
+    signature = heap(sn)
+    if !cert.readExact(mut der, dn) || !cert.readExact(mut seed, kn) ||
+        !cert.readExact(mut message, n) || !cert.readExact(mut signature, sn) { fail("RSA fixture") }
+    key = bytes(520)
+    pub = bytes(520)
+    if !rsa.publicKey(der, dn, mut key) { fail("certificate key") }
+    if !rsa.privateKey(seed, mut pub) { fail("private key") }
+    for i in 0..520 { if key[i] != pub[i] { fail("different keys") } }
+    if !rsa.verify(key, message, n, signature, sn, scheme) { fail("OpenSSL signature") }
+    signature[sn - 1] = signature[sn - 1] ^ 1
+    if rsa.verify(key, message, n, signature, sn, scheme) { fail("changed signature") }
+    if rsa.sign(seed, message, n, scheme, mut signature) != sn { fail("signing") }
+    if !rsa.verify(key, message, n, signature, sn, scheme) { fail("round trip") }
+    parts = array(12)
+    if !rsader.privateParts(seed, mut pub, mut parts) { fail("private DER fields") }
+    for i in 0..6 {
+        pos = parts[2 * i] + parts[2 * i + 1] - 1
+        seed[pos] = seed[pos] ^ 2
+        if rsa.privateKey(seed, mut pub) { fail("inconsistent private parameter") }
+        seed[pos] = seed[pos] ^ 2
+    }
+    seed[kn - 1] = seed[kn - 1] ^ 1
+    if rsa.privateKey(seed, mut pub) || rsa.sign(seed, message, n, scheme, mut signature) != 0 {
+        fail("invalid CRT coefficient")
+    }
+    sock.output(signature, 0, sn)
+}
+
+fn main() {
+    if sock.argNumber(1, 0) == 1 { fixture() } else {
+        knownAnswers()
+        padding()
+    }
+}

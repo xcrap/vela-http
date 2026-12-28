@@ -1,0 +1,553 @@
+// HTTP/2 over a prior-knowledge TCP connection. No HTTP/1 upgrade or TLS.
+// One in-flight stream, 8 KiB header list, 16 KiB request and reply bodies.
+// Field offsets refer to the HPACK decoder's borrowed name/value buffer.
+import sock
+import hpack
+import certnames
+
+struct Request {
+    method: u64
+    methodLen: u64
+    target: u64
+    targetLen: u64
+    fields: u64
+    declared: u64
+    size: u64
+    expect: bool
+}
+
+struct Reply {
+    status: u64
+    size: u64
+}
+
+struct Frame {
+    kind: u64
+    flags: u64
+    id: u64
+    size: u64
+}
+
+fn matches(data: u8[], start: u64, n: u64, value: string) -> bool {
+    if n != value.len || start > data.len || n > data.len - start { return false }
+    for i in 0..n { if data[start + i] != value[i] { return false } }
+    return true
+}
+
+fn path(req: Request, data: u8[], value: string) -> bool {
+    if req.target > data.len || req.targetLen > data.len - req.target { return false }
+    n = 0
+    while n < req.targetLen && data[req.target + n] != '?' { n = n + 1 }
+    return matches(data, req.target, n, value)
+}
+
+fn lower(c: u64) -> u64 {
+    if c >= 'A' && c <= 'Z' { return c + 32 }
+    return c
+}
+
+fn folded(data: u8[], first: u64, size: u64, expected: string) -> bool {
+    if size != expected.len || first > data.len || size > data.len - first { return false }
+    for i in 0..size { if lower(data[first + i]) != expected[i] { return false } }
+    return true
+}
+
+// An authority can be an ASCII host, IPv4 address or bracketed IPv6
+// literal followed by an optional numeric port. Reject userinfo.
+fn validAuthority(data: u8[], first: u64, stop: u64) -> bool {
+    if first >= stop || stop > data.len { return false }
+    i = first
+    if data[i] == '[' {
+        while i < stop && data[i] != ']' { i = i + 1 }
+        address = bytes(16)
+        if i == stop || !certnames.ipv6Range(data, first + 1, i, mut address, 0) { return false }
+        i = i + 1
+    } else {
+        while i < stop && data[i] != ':' {
+            c = lower(data[i])
+            if (c < 'a' || c > 'z') && (c < '0' || c > '9') &&
+                c != '.' && c != '-' && c != '_' { return false }
+            i = i + 1
+        }
+        if i == first { return false }
+    }
+    if i == stop { return true }
+    if data[i] != ':' { return false }
+    i = i + 1
+    if i == stop { return false }
+    port = 0
+    while i < stop {
+        c = data[i]
+        if c < '0' || c > '9' { return false }
+        port = port * 10 + c - '0'
+        if port > 65535 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn exact(fd: u64, mut data: u8[], n: u64, deadline: u64) -> bool {
+    if n > data.len { return false }
+    pos = 0
+    while pos < n {
+        now = sock.now()
+        if now >= deadline { return false }
+        got = sock.read(fd, mut data, pos, n - pos, deadline - now)
+        if got == 0 || got > n - pos { return false }
+        pos = pos + got
+    }
+    return true
+}
+
+fn word(data: u8[], i: u64) -> u64 {
+    return (data[i] << 24) | (data[i + 1] << 16) | (data[i + 2] << 8) | data[i + 3]
+}
+
+fn store(mut data: u8[], i: u64, n: u64) {
+    for k in 0..4 { data[i + k] = (n >> (24 - 8 * k)) & 255 }
+}
+
+fn receive(fd: u64, mut data: u8[]) -> Frame {
+    return receiveUntil(fd, mut data, sock.now() + 5000)
+}
+
+fn receiveUntil(fd: u64, mut data: u8[], deadline: u64) -> Frame {
+    head = bytes(9)
+    if !exact(fd, mut head, 9, deadline) { return Frame(256, 0, 0, 0) }
+    size = word(head, 0) >> 8
+    if size > 16384 || size > data.len { return Frame(257, 0, 0, 0) }
+    if !exact(fd, mut data, size, deadline) { return Frame(256, 0, 0, 0) }
+    return Frame(head[3], head[4], word(head, 5) & 2147483647, size)
+}
+
+fn send(fd: u64, frame: Frame, data: u8[], start: u64) -> bool {
+    return sendUntil(fd, frame, data, start, sock.now() + 5000)
+}
+
+fn sendUntil(fd: u64, frame: Frame, data: u8[], start: u64, deadline: u64) -> bool {
+    if start > data.len || frame.size > data.len - start || frame.size > 16384 { return false }
+    head = bytes(9)
+    store(mut head, 0, (frame.size << 8) | frame.kind)
+    head[4] = frame.flags
+    store(mut head, 5, frame.id)
+    now = sock.now()
+    if now >= deadline || sock.send(fd, head, 0, 9, deadline - now) != 9 { return false }
+    if frame.size == 0 { return true }
+    now = sock.now()
+    return now < deadline && sock.send(fd, data, start, frame.size, deadline - now) == frame.size
+}
+
+fn goAway(fd: u64, last: u64, code: u64) -> u64 {
+    data = bytes(8)
+    store(mut data, 0, last)
+    store(mut data, 4, code)
+    send(fd, Frame(7, 0, 0, 8), data, 0)
+    return code
+}
+
+fn control(fd: u64, kind: u64, id: u64, value: u64) -> bool {
+    data = bytes(4)
+    store(mut data, 0, value)
+    return send(fd, Frame(kind, 0, id, 4), data, 0)
+}
+
+// Never index response literals. The peer can lower the table or raise its
+// frame limit without affecting the encoder. Track the peer's stream window.
+fn settings(data: u8[], n: u64, previous: u64) -> u64 {
+    window = previous
+    i = 0
+    while i < n {
+        key = (data[i] << 8) | data[i + 1]
+        value = word(data, i + 2)
+        if key == 2 && value > 1 { return 2147483648 }
+        if key == 4 {
+            if value > 2147483647 { return 2147483649 }
+            window = value
+        }
+        if key == 5 && (value < 16384 || value > 16777215) { return 2147483648 }
+        i = i + 6
+    }
+    return window
+}
+
+fn lowerToken(c: u64) -> bool {
+    if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { return true }
+    symbols = "!#$%&'*+-.^_`|~"
+    for mark in symbols { if c == mark { return true } }
+    return false
+}
+
+// Each entry contains an octet name length, name, two-byte value length
+// and value. Reject bad pseudo-header order, connection fields and ambiguous
+// framing before dispatch. A zero method length marks a malformed request.
+fn requestFor(data: u8[], n: u64, transport: string) -> Request {
+    return requestWithin(data, n, transport, 16384)
+}
+
+fn requestWithin(data: u8[], n: u64, transport: string, maximum: u64) -> Request {
+    bad = Request(0, 0, 0, 0, 0, 0, 0, false)
+    if n > data.len { return bad }
+    req = Request(0, 0, 0, 0, n, ~0, 0, false)
+    regular = false
+    scheme = false
+    authority = false
+    host = false
+    hostStart = 0
+    hostLen = 0
+    cost = 0
+    i = 0
+    while i < n {
+        key = i + 1
+        length = data[i]
+        value = key + length + 2
+        if length == 0 || value > n { return bad }
+        size = (data[value - 2] << 8) | data[value - 1]
+        i = value + size
+        cost = cost + length + size + 32
+        if i > n || cost > 8192 { return bad }
+        if size > 0 && (data[value] == 32 || data[value] == 9 ||
+            data[i - 1] == 32 || data[i - 1] == 9) { return bad }
+        for j in value..i { if (data[j] < 32 && data[j] != 9) || data[j] == 127 { return bad } }
+        if data[key] == ':' {
+            if regular || size == 0 { return bad }
+            if matches(data, key, length, ":method") {
+                if req.methodLen != 0 || matches(data, value, size, "CONNECT") { return bad }
+                for j in value..i {
+                    c = data[j]
+                    if (c < 'A' || c > 'Z') && !lowerToken(c) { return bad }
+                }
+                req.method = value
+                req.methodLen = size
+            } else if matches(data, key, length, ":path") {
+                if req.targetLen != 0 || data[value] != '/' { return bad }
+                for j in value..i {
+                    if data[j] < 33 || data[j] > 126 || data[j] == '#' { return bad }
+                }
+                req.target = value
+                req.targetLen = size
+            } else if matches(data, key, length, ":scheme") {
+                if scheme || !matches(data, value, size, transport) { return bad }
+                scheme = true
+            } else if matches(data, key, length, ":authority") {
+                if authority { return bad }
+                authority = true
+            } else { return bad }
+        } else {
+            regular = true
+            for j in key..key + length { if !lowerToken(data[j]) { return bad } }
+            if matches(data, key, length, "connection") || matches(data, key, length, "upgrade") ||
+                matches(data, key, length, "proxy-connection") || matches(data, key, length, "keep-alive") ||
+                matches(data, key, length, "transfer-encoding") { return bad }
+            if matches(data, key, length, "te") && !folded(data, value, size, "trailers") { return bad }
+            if matches(data, key, length, "expect") {
+                if req.expect || !folded(data, value, size, "100-continue") { return bad }
+                req.expect = true
+            }
+            if matches(data, key, length, "content-length") {
+                if size == 0 || req.declared != ~0 { return bad }
+                count = 0
+                for j in value..i {
+                    if data[j] < '0' || data[j] > '9' { return bad }
+                    count = count * 10 + data[j] - '0'
+                    if count > maximum || count > 1099511627776 { return bad }
+                }
+                req.declared = count
+            }
+        }
+        if matches(data, key, length, ":authority") || matches(data, key, length, "host") {
+            if host || !validAuthority(data, value, i) { return bad }
+            if hostLen != 0 {
+                if hostLen != size { return bad }
+                for j in 0..size {
+                    if lower(data[hostStart + j]) != lower(data[value + j]) { return bad }
+                }
+            }
+            host = regular
+            hostStart = value
+            hostLen = size
+        }
+    }
+    if req.methodLen == 0 || req.targetLen == 0 || !scheme || hostLen == 0 { return bad }
+    return req
+}
+
+// Consume only an uninterrupted HEADERS/CONTINUATION sequence for one ID.
+// HPACK maintains no dynamic entries. Unsupported compression is a connection
+// error, while a decoded but malformed request only resets its own stream.
+fn headers(fd: u64, first: Frame, mut payload: u8[], mut fields: u8[]) -> u64 {
+    return headersUntil(fd, first, mut payload, mut fields, sock.now() + 5000)
+}
+
+fn headersUntil(fd: u64, first: Frame, mut payload: u8[], mut fields: u8[], deadline: u64) -> u64 {
+    if first.size > payload.len { return 6 }
+    block = bytes(8192)
+    n = 0
+    frame = first
+    for part in 0..64 {
+        start = 0
+        stop = frame.size
+        if part == 0 && (frame.flags & 8) != 0 {
+            if stop == 0 || payload[0] >= stop { return 1 }
+            stop = stop - payload[0]
+            start = 1
+        }
+        if part == 0 && (frame.flags & 32) != 0 {
+            if stop - start < 5 { return 6 }
+            if (word(payload, start) & 2147483647) == frame.id { return 1 }
+            start = start + 5
+        }
+        if stop - start > block.len - n { return 11 }
+        for k in start..stop {
+            block[n] = payload[k]
+            n = n + 1
+        }
+        if (frame.flags & 4) != 0 {
+            if n == 0 { return 16 }
+            used = hpack.decode(block, n, mut fields)
+            if used == 0 || used > fields.len { return 9 }
+            return 16 + used
+        }
+        frame = receiveUntil(fd, mut payload, deadline)
+        if frame.kind == 257 { return 6 }
+        if frame.kind != 9 || frame.id != first.id { return 1 }
+    }
+    return 11
+}
+
+fn decimalField(mut fields: u8[], at: u64, name: string, value: u64) -> u64 {
+    start = hpack.emitText(mut fields, at, 1, name)
+    if start == 0 { return 0 }
+    digits = bytes(20)
+    place = 1
+    while place <= value / 10 { place = place * 10 }
+    n = 0
+    while place != 0 {
+        digits[n] = '0' + (value / place) % 10
+        n = n + 1
+        place = place / 10
+    }
+    return hpack.emit(mut fields, start, 2, digits, 0, n)
+}
+
+fn replyHead(fd: u64, id: u64, reply: Reply, empty: bool) -> bool {
+    fields = bytes(48)
+    size = decimalField(mut fields, 0, ":status", reply.status)
+    if reply.status >= 200 && reply.status != 204 && reply.status != 304 {
+        size = decimalField(mut fields, size, "content-length", reply.size)
+    }
+    block = bytes(32)
+    n = hpack.encode(fields, size, mut block)
+    flags = 4
+    if empty { flags = 5 }
+    return n != 0 && send(fd, Frame(1, flags, id, n), block, 0)
+}
+
+// A blocked response remains resumable. Account for SETTINGS changes as
+// initial credit plus WINDOW_UPDATE credit minus bytes already sent. A
+// reduction below the amount already sent suspends DATA without wrapping.
+fn session(fd: u64, transport: string, mut payload: u8[], mut body: u8[], mut out: u8[],
+           handler: fn(Request, u8[], u8[], mut u8[]) -> Reply) -> u64 {
+    fields = bytes(8192)
+    req = Request(0, 0, 0, 0, 0, 0, 0, false)
+    active = 0
+    last = 0
+    initial = 65535
+    connection = 65535
+    extra = 0
+    sent = 0
+    pending = 0
+    acknowledged = false
+    for sequence in 0..4096 {
+        frame = receive(fd, mut payload)
+        kind = frame.kind
+        id = frame.id
+        n = frame.size
+        if kind == 256 { return 0 }
+        if kind == 257 { return goAway(fd, last, 6) }
+        ack = (frame.flags & 1) != 0
+        endStream = (frame.flags & 1) != 0
+        if sequence == 0 && (kind != 4 || ack) { return goAway(fd, last, 1) }
+        dispatch = false
+        if kind == 4 {
+            if id != 0 { return goAway(fd, last, 1) }
+            if n % 6 != 0 || (ack && n != 0) { return goAway(fd, last, 6) }
+            if ack {
+                if acknowledged { return goAway(fd, last, 1) }
+                acknowledged = true
+            } else {
+                initial = settings(payload, n, initial)
+                if initial == 2147483648 { return goAway(fd, last, 1) }
+                if initial > 2147483647 || initial + extra > 2147483647 + sent {
+                    return goAway(fd, last, 3)
+                }
+                if !send(fd, Frame(4, 1, 0, 0), payload, 0) { return 2 }
+            }
+        } else if kind == 6 {
+            if id != 0 { return goAway(fd, last, 1) }
+            if n != 8 { return goAway(fd, last, 6) }
+            if !ack && !send(fd, Frame(6, 1, 0, 8), payload, 0) { return 2 }
+        } else if kind == 7 {
+            if id != 0 { return goAway(fd, last, 1) }
+            if n < 8 { return goAway(fd, last, 6) }
+            return 0
+        } else if kind == 2 {
+            if id == 0 { return goAway(fd, last, 1) }
+            if n != 5 { return goAway(fd, last, 6) }
+            if (word(payload, 0) & 2147483647) == id {
+                if !control(fd, 3, id, 1) { return 2 }
+                if active == id { active = 0 }
+            }
+        } else if kind == 3 || kind == 8 {
+            if n != 4 { return goAway(fd, last, 6) }
+            if (kind == 3 && id == 0) || id > last || (id != 0 && id % 2 == 0) {
+                return goAway(fd, last, 1)
+            }
+            if kind == 3 {
+                if id == active { active = 0 }
+            } else {
+                delta = word(payload, 0) & 2147483647
+                if id == 0 {
+                    if delta == 0 { return goAway(fd, last, 1) }
+                    connection = connection + delta
+                    if connection > 2147483647 { return goAway(fd, last, 3) }
+                } else if id == active {
+                    extra = extra + delta
+                    if delta == 0 || initial + extra > 2147483647 + sent {
+                        error = 3
+                        if delta == 0 { error = 1 }
+                        if !control(fd, 3, id, error) { return 2 }
+                        active = 0
+                    }
+                }
+            }
+        } else if kind == 1 {
+            if id % 2 == 0 { return goAway(fd, last, 1) }
+            // Even a refused stream has to consume its CONTINUATION frames.
+            // Never replace a live stream's request metadata in the process.
+            if id != active && id <= last { return goAway(fd, last, 5) }
+            if active != 0 {
+                scratch = bytes(8192)
+                skipped = headers(fd, frame, mut payload, mut scratch)
+                if skipped < 16 { return goAway(fd, last, skipped) }
+                if id == active {
+                    // This profile does not expose request trailers.
+                    if !control(fd, 3, id, 1) { return 2 }
+                    active = 0
+                } else {
+                    last = id
+                    if !control(fd, 3, id, 7) { return 2 }
+                }
+            } else {
+                decoded = headers(fd, frame, mut payload, mut fields)
+                if decoded < 16 { return goAway(fd, last, decoded) }
+                last = id
+                req = requestFor(fields, decoded - 16, transport)
+                if req.methodLen == 0 {
+                    if !control(fd, 3, id, 1) { return 2 }
+                } else {
+                    active = id
+                    extra = 0
+                    pending = 0
+                    sent = 0
+                    dispatch = endStream
+                    if !endStream && req.expect && req.declared != 0 {
+                        // Interim :status 100, with END_HEADERS only.
+                        if !replyHead(fd, active, Reply(100, 0), false) { return 2 }
+                    }
+                }
+            }
+        } else if kind == 0 {
+            if id % 2 == 0 || id > last { return goAway(fd, last, 1) }
+            offset = 0
+            stop = n
+            if (frame.flags & 8) != 0 {
+                if n == 0 || payload[0] >= n { return goAway(fd, last, 1) }
+                offset = 1
+                stop = n - payload[0]
+            }
+            if n != 0 && !control(fd, 8, 0, n) { return 2 }
+            if active != id || pending != 0 {
+                if !control(fd, 3, id, 5) { return 2 }
+                if active == id { active = 0 }
+            } else if stop - offset > body.len - req.size || req.size + stop - offset > req.declared {
+                if !control(fd, 3, id, 1) { return 2 }
+                active = 0
+            } else {
+                for j in offset..stop {
+                    body[req.size] = payload[j]
+                    req.size = req.size + 1
+                }
+                if n != 0 && !endStream && !control(fd, 8, id, n) { return 2 }
+                dispatch = endStream
+            }
+        } else if kind == 5 || kind == 9 {
+            return goAway(fd, last, 1)
+        }
+        // Unknown frame types are extension points and must be ignored.
+        if dispatch {
+            if req.declared != ~0 && req.size != req.declared {
+                if !control(fd, 3, active, 1) { return 2 }
+                active = 0
+            } else {
+                reply = handler(req, fields, body, mut out)
+                if reply.status < 200 || reply.status > 599 || reply.size > out.len ||
+                    ((reply.status == 204 || reply.status == 205 || reply.status == 304) && reply.size != 0) {
+                    reply = Reply(500, 0)
+                }
+                pending = reply.size
+                if matches(fields, req.method, req.methodLen, "HEAD") { pending = 0 }
+                if !replyHead(fd, active, reply, pending == 0) { return 2 }
+                if pending == 0 { active = 0 }
+            }
+        }
+        if active != 0 && pending != 0 && initial + extra > sent && connection > 0 {
+            take = initial + extra - sent
+            if take > connection { take = connection }
+            if take > pending { take = pending }
+            flags = 0
+            if take == pending { flags = 1 }
+            if !send(fd, Frame(0, flags, active, take), out, sent) { return 2 }
+            pending = pending - take
+            connection = connection - take
+            sent = sent + take
+            if pending == 0 { active = 0 }
+        }
+        if active == 0 {
+            extra = 0
+            sent = 0
+            pending = 0
+        }
+    }
+    return goAway(fd, last, 0)
+}
+
+fn buffers(fd: u64, transport: string, mut payload: u8[], mut body: u8[],
+           handler: fn(Request, u8[], u8[], mut u8[]) -> Reply) -> u64 {
+    out = bytes(16384)
+    return session(fd, transport, mut payload, mut body, mut out, handler)
+}
+
+fn exchange(fd: u64, transport: string, mut payload: u8[], handler: fn(Request, u8[], u8[], mut u8[]) -> Reply) -> u64 {
+    body = bytes(16384)
+    return buffers(fd, transport, mut payload, mut body, handler)
+}
+
+fn serve(fd: u64, handler: fn(Request, u8[], u8[], mut u8[]) -> Reply) -> u64 {
+    return serveFor(fd, "http", handler)
+}
+
+fn serveFor(fd: u64, transport: string, handler: fn(Request, u8[], u8[], mut u8[]) -> Reply) -> u64 {
+    data = bytes(16384)
+    if !exact(fd, mut data, 24, sock.now() + 5000) ||
+        !matches(data, 0, 24, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") { return 1 }
+    // SETTINGS_HEADER_TABLE_SIZE=0, MAX_CONCURRENT_STREAMS=1,
+    // MAX_HEADER_LIST_SIZE=8192.
+    for i in 0..18 { data[i] = 0 }
+    data[1] = 1
+    data[7] = 3
+    data[11] = 1
+    data[13] = 6
+    data[16] = 32
+    if !send(fd, Frame(4, 0, 0, 18), data, 0) { return 2 }
+    return exchange(fd, transport, mut data, handler)
+}

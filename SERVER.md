@@ -1,6 +1,6 @@
 # Direct HTTP/1 server
 
-For parallel Vela handlers, native TLS, HTTP/2 or HTTP/3 see
+For parallel Vela handlers, HTTPS, HTTP/2 or HTTP/3 see
 [Concurrent HTTP servers](CONCURRENT.md). Both APIs use the same request
 accessors and response functions.
 
@@ -127,16 +127,19 @@ above 16 MiB. Timeout values are 1–2,147,483,647 milliseconds.
 
 ## Operation and limits
 
-A poll loop reads concurrent clients, including clients waiting on different
-parts of a request. One connection can have one request with the application
+The Vela poll loop reads several clients on the calling process, including
+clients waiting on different parts of a request. One connection can have one request with the application
 at a time. Pipelined requests are delivered in wire order after the previous
 response. Handlers and response writes run synchronously. A long handler or a
 slow reader can delay other clients. Call `accept` or `acceptFor` regularly
-to make progress and enforce receive deadlines.
+to make progress and enforce receive deadlines. Listener and request IDs
+share a table of 4096 handles per process with other HTTP resources.
+Each accepted connection also needs a file descriptor. The operating
+system can impose a lower limit.
 
 | Resource | Limit |
 | --- | --- |
-| Listeners per process | 8 |
+| Direct and concurrent listeners combined per process | 8 |
 | Active connections per listener | 64 by default, configurable from 1 to 1024 |
 | Requests per HTTP/1.1 connection | 100 |
 | Request line and headers together, trailers, each chunk size line | 8192 bytes per section by default, configurable from 512 to 65536 |
@@ -144,7 +147,7 @@ to make progress and enforce receive deadlines.
 | Request fields including trailers, custom reply fields | 100 per message |
 | Request body | 16 MiB by default, configurable up to 16 MiB buffered or 1 TiB streamed |
 | Fixed reply body, individual response chunk | 16 MiB each |
-| Total request body storage across listeners | 64 MiB of allocated capacity |
+| Buffered request body data per listener | 64 MiB of payload across connections |
 | Request chunk count and framing overhead | 65,536 chunks and 1 MiB |
 | Read deadline and idle time between requests | 5 seconds each by default |
 | Write deadline | 5 seconds per reply or streaming call by default |
@@ -164,6 +167,10 @@ CONNECT tunnels are unsupported.
 [`http.listenTls` and `http.run`](CONCURRENT.md). Validate allowed hosts,
 browser origins and credentials in the application or a trusted proxy.
 
-Run `python3 packages/vela-http/tests/server.py` and
-`python3 packages/vela-http/tests/direct_ops.py` from the repository root
-for loopback integration tests.
+Run the direct server checks from the repository root.
+
+```sh
+python3 packages/vela-http/tests/server.py
+python3 packages/vela-http/tests/direct_ops.py
+python3 packages/vela-http/tests/host_server.py
+```

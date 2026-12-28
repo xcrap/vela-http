@@ -1,0 +1,78 @@
+// RFC 7541 Appendix B Huffman decoding for HPACK and QPACK string literals.
+// The code is canonical. Within one code length, consecutive codes belong to
+// symbols in ascending order, so a decoder needs only the symbols of each
+// length. Bits are read most significant first, one at a time.
+
+// Symbols of one code length in ascending order, two hex digits each.
+// Lengths 1..4, 9, 16..18 and 29 have no codes. EOS (256) follows the three
+// listed symbols of length 30 and owns the all-ones code.
+fn huffSymbols(bits: u64) -> string {
+    if bits == 5 { return "303132616365696f7374" }
+    if bits == 6 { return "20252d2e2f333435363738393d415f62646667686c6d6e707275" }
+    if bits == 7 { return "3a42434445464748494a4b4c4d4e4f5051525354555657596a6b71767778797a" }
+    if bits == 8 { return "262a2c3b585a" }
+    if bits == 10 { return "212228293f" }
+    if bits == 11 { return "272b7c" }
+    if bits == 12 { return "233e" }
+    if bits == 13 { return "0024405b5d7e" }
+    if bits == 14 { return "5e7d" }
+    if bits == 15 { return "3c607b" }
+    if bits == 19 { return "5cc3d0" }
+    if bits == 20 { return "808283a2b8c2e0e2" }
+    if bits == 21 { return "99a1a7acb0b1b3d1d8d9e3e5e6" }
+    if bits == 22 { return "8184858688929a9ca0a3a4a9aaadb2b5b9babbbdbec4c6e4e8e9" }
+    if bits == 23 { return "0187898a8b8c8d8f93959697989b9d9ea5a6a8aeafb4b6b7bcbfc5e7ef" }
+    if bits == 24 { return "098e9091949fabced7e1eced" }
+    if bits == 25 { return "c7cfeaeb" }
+    if bits == 26 { return "c0c1c8c9cacdd2d5dadbeef0f2f3ff" }
+    if bits == 27 { return "cbccd3d4d6dddedff1f4f5f6f7f8fafbfcfdfe" }
+    if bits == 28 { return "020304050607080b0c0e0f1011121314151718191a1b1c1d1e1f7fdcf9" }
+    if bits == 30 { return "0a0d16" }
+    return ""
+}
+
+fn huffHex(c: u64) -> u64 {
+    if c >= 'a' { return c - 'a' + 10 }
+    return c - '0'
+}
+
+// Decode input[start..stop) into output and return the decoded length.
+// Return 18446744073709551615 for an invalid range, a full output, an EOS
+// symbol, or final padding longer than seven bits or not a prefix of EOS.
+// After an error the output may already hold part of the decoded text.
+fn decode(input: u8[], start: u64, stop: u64, mut output: u8[]) -> u64 {
+    bad = 18446744073709551615
+    if start > stop || stop > input.len { return bad }
+    count = 0
+    code = 0   // bits read since the last complete symbol
+    first = 0  // first canonical code of the current length
+    bits = 0   // current code length
+    for i in start..stop {
+        byte = input[i]
+        shift = 8
+        while shift > 0 {
+            shift = shift - 1
+            code = code * 2 + ((byte >> shift) & 1)
+            bits = bits + 1
+            table = huffSymbols(bits)
+            n = table.len / 2
+            if bits == 30 { n = n + 1 }
+            if code >= first && code - first < n {
+                k = (code - first) * 2
+                if k >= table.len { return bad }
+                if count >= output.len { return bad }
+                output[count] = huffHex(table[k]) * 16 + huffHex(table[k + 1])
+                count = count + 1
+                code = 0
+                first = 0
+                bits = 0
+            } else {
+                if bits >= 30 { return bad }
+                first = (first + n) * 2
+            }
+        }
+    }
+    // An unfinished code is padding: at most seven bits, all ones.
+    if bits > 7 || code + 1 != (1 << bits) { return bad }
+    return count
+}

@@ -1,4 +1,4 @@
-fn clockMillis() -> u64 { return net.now() }
+fn clockMillis() -> u64 { return sock.now() }
 
 // Capture metadata while the request is live. A log entry can outlive
 // the request. Omit query strings, cookies, credentials and request bodies.
@@ -24,9 +24,9 @@ fn logEntry(info: Access, status: u64) -> string {
     now = clockMillis()
     elapsed = 0
     if now >= info.started { elapsed = now - info.started }
-    return "{\"trace\":" + jsonQuote(info.id) + ",\"peer\":" + jsonQuote(info.remote) +
-        ",\"protocol\":" + jsonQuote(info.version) + ",\"method\":" + jsonQuote(info.verb) +
-        ",\"path\":" + jsonQuote(info.path) + ",\"status\":" + text(status) +
+    return "{\"trace\":" + json.portableQuote(info.id) + ",\"peer\":" + json.portableQuote(info.remote) +
+        ",\"protocol\":" + json.portableQuote(info.version) + ",\"method\":" + json.portableQuote(info.verb) +
+        ",\"path\":" + json.portableQuote(info.path) + ",\"status\":" + text(status) +
         ",\"durationMs\":" + text(elapsed) + "}"
 }
 

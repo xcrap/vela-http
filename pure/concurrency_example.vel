@@ -1,0 +1,20 @@
+import sock
+import serve
+import workers
+
+fn hello(req: serve.Request, raw: u8[], body: u8[], mut out: u8[]) -> serve.Reply {
+    return serve.plain(mut out, 200, "Hello from Vela!\n")
+}
+fn connection(fd: u64) { serve.connection(fd, 100, hello) }
+
+fn main() {
+    port = sock.argNumber(1, 8080)
+    count = sock.argNumber(2, 4)
+    limit = sock.argNumber(3, 0)
+    if sock.argNumber(4, 4) == 6 {
+        loopback = bytes(16)
+        loopback[15] = 1
+        sock.quit(workers.supervise(sock.listen6(loopback, port), count, limit, connection))
+    }
+    sock.quit(workers.run(port, count, limit, connection))
+}

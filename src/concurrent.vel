@@ -27,7 +27,7 @@ fn listenerNumber(server: string, key: string, number: u64) -> Result {
     } else {
         return failure("unknown HTTP setting")
     }
-    // The Rust transport uses the same text channel as path-valued settings.
+    // Concurrent settings also accept numeric values in configuration files.
     if concurrent { return configureNative(server, key, text(number), number) }
     return configureNative(server, key, "", number)
 }
@@ -97,8 +97,7 @@ fn reloadTLS(req: string) -> Result {
     return configure(req, "reloadTLS", "")
 }
 
-// Both transports snapshot seven counters in this order. Format only on
-// the calling Vela thread, after the native borrow has ended.
+// Both listener types snapshot the same seven counters before formatting.
 fn metrics(key: string) -> Result {
     counts = array(7)
     metricSnapshot(key, mut counts)?

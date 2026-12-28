@@ -1,0 +1,195 @@
+// QUIC v1 Retry (RFC 9000 §§8.1 and 17.2.5, RFC 9001 §5.8).
+// The public Retry integrity key protects the client's original CID.
+// Address validation is separate: an unpredictable listener-local key
+// authenticates the peer address, both client CIDs, Retry CID and time.
+import linuxsys
+import sock
+import qpacket
+import qpath
+import h3
+import hkdf
+import gcm
+
+fn same(a: u8[], i: u64, b: u8[], j: u64, n: u64) -> bool {
+    if i > a.len || n > a.len - i || j > b.len || n > b.len - j { return false }
+    diff = 0
+    for k in 0..n { diff = diff | (a[i + k] ^ b[j + k]) }
+    return diff == 0
+}
+
+fn tag(original: u8[], dn: u64, packet: u8[], n: u64, mut out: u8[]) -> bool {
+    if dn > 20 || dn > original.len || n > packet.len || n > 1350 { return false }
+    key = bytes(16)
+    nonce = bytes(12)
+    pseudo = bytes(1371)
+    empty = bytes(1)
+    pseudo[0] = dn
+    return qpacket.fromHex("be0c690b9f66575a1d766b54e368c84e", mut key) &&
+        qpacket.fromHex("461599d35d632bf2239825bb", mut nonce) &&
+        linuxsys.copy(mut pseudo, 1, original, 0, dn) && linuxsys.copy(mut pseudo, 1 + dn, packet, 0, n) &&
+        gcm.seal(key, nonce, pseudo, 1 + dn + n, empty, 0, mut out)
+}
+
+// Token layout: eight-byte monotonic timestamp, original destination CID
+// length, 20-byte padded original CID and 16 bytes of HMAC-SHA256. No
+// address or server key material appears on the wire.
+fn authenticate(secret: u8[], peer: u8[], retry: u8[], source: u8[], sn: u64,
+    token: u8[], mut out: u8[]) -> bool {
+    if secret.len != 32 || (peer.len != 16 && peer.len != 28) || sn > 20 { return false }
+    message = bytes(88)
+    message[29] = sn
+    return linuxsys.copy(mut message, 0, token, 0, 29) &&
+        linuxsys.copy(mut message, 30, source, 0, sn) &&
+        linuxsys.copy(mut message, 50, retry, 0, 8) &&
+        linuxsys.copy(mut message, 58, peer, 0, peer.len) &&
+        hkdf.hmac(secret, 32, message, 58 + peer.len, mut out)
+}
+
+// 0 drop, 1 accept, otherwise the size of one bounded Retry response.
+// Validate the address before allocating any connection or worker state.
+fn admit(secret: u8[], peer: u8[], data: u8[], n: u64, mut out: u8[]) -> u64 {
+    if n < 1200 || n > 1350 || data.len < n || (data[0] & 240) != 192 ||
+        data[1] != 0 || data[2] != 0 || data[3] != 0 || data[4] != 1 { return 0 }
+    dn = data[5]
+    if dn < 8 || dn > 20 { return 0 }
+    sn = data[6 + dn]
+    if sn > 20 { return 0 }
+    pos = 7 + dn + sn
+    field = h3.varint_field(data, n, pos)
+    pos = pos + field.size
+    if field.size == 0 || field.value > n - pos { return 0 }
+    length = h3.varint_field(data, n, pos + field.value)
+    if length.size == 0 || length.value < 20 || length.value > n - pos - field.value - length.size { return 0 }
+    if secret.len == 0 {
+        if field.value == 0 { return 1 }
+        return 0
+    }
+    if secret.len != 32 { return 0 }
+    original = bytes(20)
+    source = bytes(20)
+    retry = bytes(8)
+    token = bytes(45)
+    digest = bytes(32)
+    if !linuxsys.copy(mut source, 0, data, 7 + dn, sn) { return 0 }
+    if field.value != 0 {
+        if dn != 8 || field.value != token.len || !linuxsys.copy(mut retry, 0, data, 6, 8) ||
+            !linuxsys.copy(mut token, 0, data, pos, token.len) || token[8] < 8 || token[8] > 20 ||
+            !authenticate(secret, peer, retry, source, sn, token, mut digest) ||
+            !same(digest, 0, token, 29, 16) { return 0 }
+        issued = sock.unpack(token, 0)
+        now = sock.now()
+        if now < issued || now - issued > 10000 { return 0 }
+        return 1
+    }
+    if out.len < 96 || !linuxsys.copy(mut original, 0, data, 6, dn) ||
+        linuxsys.osRandom(mut retry, 0) != retry.len || (dn == 8 && same(original, 0, retry, 0, 8)) { return 0 }
+    sock.pack(mut token, 0, sock.now(), 8)
+    token[8] = dn
+    if !linuxsys.copy(mut token, 9, original, 0, dn) ||
+        !authenticate(secret, peer, retry, source, sn, token, mut digest) ||
+        !linuxsys.copy(mut token, 29, digest, 0, 16) { return 0 }
+    out[0] = 240
+    for j in 1..4 { out[j] = 0 }
+    out[4] = 1
+    out[5] = sn
+    out[6 + sn] = 8
+    end = 15 + sn + token.len
+    integrity = bytes(16)
+    if !linuxsys.copy(mut out, 6, source, 0, sn) ||
+        !linuxsys.copy(mut out, 7 + sn, retry, 0, 8) ||
+        !linuxsys.copy(mut out, 15 + sn, token, 0, token.len) ||
+        !tag(original, dn, out, end, mut integrity) ||
+        !linuxsys.copy(mut out, end, integrity, 0, 16) { return 0 }
+    return end + 16
+}
+
+// 3584..3589 hold token length, Retry CID length and its bytes. The
+// token occupies 3589..3717. Word 3720 records pre-fork validation.
+// 3721..3733 hold fresh Initial write/read keys for retransmission.
+fn remember(mut io: u64[], data: u8[], start: u64, dn: u64, pos: u64, n: u64) -> bool {
+    if io.len < 3840 || dn > 20 || start > data.len || dn > data.len - start ||
+        pos > data.len || n == 0 || n > 1024 || n > data.len - pos { return false }
+    cid = bytes(20)
+    secret = bytes(32)
+    key = bytes(44)
+    if !linuxsys.copy(mut cid, 0, data, start, dn) { return false }
+    for i in 0..2 {
+        if !qpacket.initial(cid, dn, io[10] != i, mut secret) || !qpacket.keys(secret, mut key) { return false }
+        qpath.pack(mut io, 3721 + i * 6, key, 0, 44)
+    }
+    io[3584] = n
+    io[3585] = dn
+    qpath.pack(mut io, 3586, data, start, dn)
+    qpath.pack(mut io, 3589, data, pos, n)
+    return true
+}
+
+fn matches(io: u64[], data: u8[], at: u64, n: u64) -> bool {
+    if io[3584] == 0 || n != io[3585] || n > 20 { return false }
+    cid = bytes(20)
+    qpath.unpack(io, 3586, mut cid, 0, n)
+    return same(cid, 0, data, at, n)
+}
+
+fn tokenMatches(io: u64[], data: u8[], at: u64, n: u64) -> bool {
+    if io[10] == 0 { return n == 0 }
+    if n != io[3584] || n > 1024 || at > data.len || n > data.len - at { return false }
+    for j in 0..n {
+        if data[at + j] != ((io[3589 + j / 8] >> (8 * (j % 8))) & 255) { return false }
+    }
+    return true
+}
+
+fn restore(mut io: u64[], mut ids: u8[], datagram: u8[]) -> bool {
+    if io[3720] == 0 { return true }
+    if io[10] == 0 || io[1] > datagram.len || io[1] < 1200 || datagram[5] != 8 { return false }
+    pos = 15 + datagram[14]
+    token = h3.varint_field(datagram, io[1], pos)
+    pos = pos + token.size
+    if token.size == 0 || token.value != 45 || token.value > io[1] - pos ||
+        !remember(mut io, datagram, 6, 8, pos, token.value) { return false }
+    io[11] = datagram[pos + 8]
+    io[22] = 1
+    return io[11] >= 8 && io[11] <= 20 && linuxsys.copy(mut ids, 0, datagram, pos + 9, io[11])
+}
+
+fn accept(mut io: u64[], mut ids: u8[], packet: u8[], n: u64) -> bool {
+    if io[10] != 0 || io[12] != 0 || io[3584] != 0 || n < 32 || n > packet.len || n > 1350 ||
+        packet[0] < 240 || packet[1] != 0 || packet[2] != 0 || packet[3] != 0 || packet[4] != 1 ||
+        packet[5] != 8 || !same(packet, 6, ids, 20, 8) { return false }
+    sn = packet[14]
+    pos = 15 + sn
+    if sn > 20 || pos + 16 >= n || n - pos - 16 > 1024 ||
+        (sn == io[11] && same(packet, 15, ids, 0, sn)) { return false }
+    integrity = bytes(16)
+    if !tag(ids, io[11], packet, n - 16, mut integrity) ||
+        !same(integrity, 0, packet, n - 16, 16) ||
+        !remember(mut io, packet, 15, sn, pos, n - pos - 16) ||
+        !linuxsys.copy(mut ids, 40, packet, 15, sn) { return false }
+    io[9] = sn
+    return true
+}
+
+// Reassemble the exact ClientHello before changing its CRYPTO boundaries
+// to leave room for the server's token. Packet numbers remain monotonic.
+fn hello(io: u64[], mut out: u8[]) -> u64 {
+    frame = bytes(1100)
+    used = 0
+    for j in 0..16 {
+        at = 32 + j * 150
+        n = io[at]
+        if n != 0 && io[at + 1] == 0 {
+            if n > 1100 { return 0 }
+            qpath.unpack(io, at + 8, mut frame, 0, n)
+            if frame[0] == 6 {
+                offset = h3.varint_field(frame, n, 1)
+                length = h3.varint_field(frame, n, 1 + offset.size)
+                pos = 1 + offset.size + length.size
+                if offset.size == 0 || length.size == 0 || offset.value != used ||
+                    length.value != n - pos || !linuxsys.copy(mut out, used, frame, pos, length.value) { return 0 }
+                used = used + length.value
+            }
+        }
+    }
+    return used
+}

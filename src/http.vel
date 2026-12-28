@@ -1,6 +1,8 @@
-import net
 import scan
 import json
+
+fn textBytes(value: string) -> Result<Blob> { return scan.asBytes(value) }
+fn bytesText(value: u8[]) -> Result { return scan.asText(value) }
 
 // Use the structured client's line and final-head checks without retaining
 // headers. State holds the version, framing, header bytes and final status.
@@ -27,8 +29,7 @@ fn textResponseLine(data: u8[], mut state: u64[], status: u64) -> Result<u64> {
 }
 
 // Keep the small one-shot client independent of sessions and transfer jobs.
-// The native adapter owns libcurl and the response allocation. Status takes
-// precedence over text decoding for an unsuccessful response.
+// Status takes precedence over text decoding for an unsuccessful response.
 fn textRequest(url: string, data: string, postBody: bool) -> Result {
     if !clientNamed(url, 0, 7, "http://") && !clientNamed(url, 0, 8, "https://") {
         return failure("expected an http:// or https:// URL")

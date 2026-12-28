@@ -1,0 +1,638 @@
+// Hosted WebSocket receive path: wsPollNative, wsReadBlob and wsWaitAnyNative
+// for slot kind 5 ("W" + text(id)). Header policy, completion actions and
+// close payload rules come from wsWireParse and wsComplete. Control
+// replies go through hostWSControl.
+//
+// Receiver-owned slot fields (see the shared WebSocket slot contract):
+//   scalar 7   opcode of the message in progress or stored: 0, 1 text, 2 binary
+//   scalar 8   RSV1 of that message (1 = permessage-deflate payload)
+//   scalar 9   data frames received for that message, at most 4096
+//   scalar 10  1 while a complete, unread message is stored in blob 3
+//   scalar 11  terminal state: 1 failed (reason in text 2), 2 closed after
+//              our own close frame (the peer's close frame arrived)
+//   scalar 13  1 when idle: nothing staged can progress before the
+//              descriptor becomes readable. 0 asks wsWaitAny to probe.
+//   scalar 14  wsWaitAny fairness stamp: larger means served more recently
+//   blob 1     received octets not yet parsed as frames
+//   text 2     terminal reason, reported once by the next call on the handle
+//   blob 3     unmasked payload of the message in progress, or the stored message
+// A terminal error closes the transport at once and keeps the reason until a
+// call identifies the socket. That call reports it and releases the slot.
+
+// Return the frame header length, 0 while it is incomplete, or a close code.
+// Only complete, validated headers ever size an allocation.
+fn hReceiveHeader(data: u8[], first: u64, stop: u64, mut frame: u64[], flags: u64,
+                  size: u64, fragments: u64) -> u64 {
+    if first > stop || stop > data.len || frame.len < 5 { return 1002 }
+    k = stop - first
+    if k > 14 { k = 14 }
+    if k < 2 { return 0 }
+    head = heap(k)
+    if !copyBytes(mut head, 0, data, first, k) { return 1002 }
+    h = wsWireParse(head, mut frame, flags, size, fragments)
+    if h == 0 || h == 1009 { return h }
+    if h < 2 || h > 14 || h > k || frame[1] > 1 || frame[3] > 1 || frame[4] > 4_294_967_295 ||
+        frame[0] > 10 || (frame[0] > 2 && frame[0] < 8) { return 1002 }
+    if frame[0] >= 8 {
+        if frame[1] == 0 || frame[2] > 125 { return 1002 }
+    } else if size > 16_777_216 || frame[2] > 16_777_216 - size {
+        return 1009
+    }
+    return h
+}
+
+// Size a round's buffer: the message prefix, the staged octets and room to
+// read. Grow toward a large frame geometrically, never past its length.
+fn hReceiveRoom(pending: u8[], flags: u64, size: u64, fragments: u64) -> u64 {
+    frame = array(5)
+    raw = pending.len
+    room = 65_536
+    h = hReceiveHeader(pending, 0, raw, mut frame, flags, size, fragments)
+    if h >= 2 && h <= 14 {
+        total = h + frame[2]
+        if total > raw && total - raw > room {
+            room = raw
+            if room < 65_536 { room = 65_536 }
+            if room > total - raw { room = total - raw }
+        }
+    }
+    return size + raw + room
+}
+
+// Strict UTF-8: no overlong forms, surrogates, values above U+10FFFF or
+// truncated sequences.
+fn hReceiveUtf8(data: u8[], first: u64, stop: u64) -> bool {
+    if first > stop || stop > data.len { return false }
+    i = first
+    while i < stop {
+        lead = data[i]
+        i = i + 1
+        if lead >= 128 {
+            if lead < 194 || lead > 244 { return false }
+            count = 1
+            if lead >= 240 {
+                count = 3
+            } else if lead >= 224 {
+                count = 2
+            }
+            if count > stop - i { return false }
+            second = data[i]
+            if (lead == 224 && second < 160) || (lead == 237 && second > 159) ||
+                (lead == 240 && second < 144) || (lead == 244 && second > 143) { return false }
+            for j in 0..count {
+                if (data[i + j] & 192) != 128 { return false }
+            }
+            i = i + count
+        }
+    }
+    return true
+}
+
+fn hReceiveSlice(data: u8[], first: u64, count: u64) -> Result<Blob> {
+    if first > data.len || count > data.len - first { return failure("WebSocket buffer limit reached") }
+    if count == 0 {
+        empty = heap(0)
+        return success(freeze(empty))
+    }
+    return snapshot(data, first, count)
+}
+
+fn hReceiveStore(slot: u64, field: u64, data: u8[], first: u64, count: u64) -> bool {
+    part = hReceiveSlice(data, first, count)
+    if !part.ok { return false }
+    slotSave(slot, field, part.value)
+    return true
+}
+
+// Persist the unparsed octets and the message prefix between calls.
+fn hReceiveKeep(slot: u64, data: u8[], size: u64, first: u64, stop: u64,
+                opcode: u64, deflated: u64, fragments: u64) -> bool {
+    if size > first || first > stop || stop > data.len { return false }
+    if !hReceiveStore(slot, 1, data, first, stop - first) || !hReceiveStore(slot, 3, data, 0, size) {
+        return false
+    }
+    slotSet(slot, 7, opcode)
+    slotSet(slot, 8, deflated)
+    slotSet(slot, 9, fragments)
+    return true
+}
+
+fn hReceiveClear(slot: u64) {
+    empty = heap(0)
+    slotSave(slot, 3, empty)
+    slotSet(slot, 7, 0)
+    slotSet(slot, 8, 0)
+    slotSet(slot, 9, 0)
+    slotSet(slot, 10, 0)
+}
+
+// Close the transport exactly once: finish the TLS relay, which also closes
+// its descriptor, or close the plain socket. Then record bit 4.
+fn hReceiveShutdown(slot: u64) {
+    if slotKind(slot) != 5 { return }
+    state = slotGet(slot, 6)
+    if (state & 4) != 0 { return }
+    slotSet(slot, 6, state | 4)
+    fd = slotGet(slot, 0)
+    pid = slotGet(slot, 4)
+    if pid != 0 {
+        tlsio.finish(tlsio.Channel(fd, pid))
+    } else if fd <= 2_147_483_647 {
+        sock.close(fd)
+    }
+}
+
+// Enter the terminal state. A nonzero code is sent as a best-effort close
+// frame unless one was already sent. The transport closes immediately.
+fn hReceiveFail(slot: u64, code: u64, why: string) {
+    if slotKind(slot) != 5 { return }
+    state = slotGet(slot, 6)
+    if code != 0 && (state & 5) == 0 {
+        data = bytes(2)
+        data[0] = code >> 8
+        data[1] = code & 255
+        sent = hostWSControl(slot, 8, data)
+        if sent.ok { slotSet(slot, 6, slotGet(slot, 6) | 1) }
+    }
+    hReceiveShutdown(slot)
+    empty = heap(0)
+    slotSave(slot, 1, empty)
+    hReceiveClear(slot)
+    slotPut(slot, 2, why)
+    slotSet(slot, 11, 1)
+}
+
+// Report a terminal state to the caller once and release the handle.
+fn hReceiveReport(slot: u64) -> string {
+    if slotKind(slot) != 5 { return "unknown or closed WebSocket" }
+    why = slotText(slot, 2)
+    if why == "" { why = "unknown or closed WebSocket" }
+    hReceiveShutdown(slot)
+    slotFree(slot)
+    return why
+}
+
+fn hReceiveCloseCode(code: u64) -> u64 {
+    if code == 1003 || code == 1007 || code == 1009 { return code }
+    return 1002
+}
+
+fn hReceiveReason(code: u64) -> string {
+    if code == 1003 { return "WebSocket text contains NUL" }
+    if code == 1007 { return "invalid WebSocket UTF-8" }
+    if code == 1009 { return "WebSocket message limit exceeded" }
+    return "invalid WebSocket frame"
+}
+
+// Round status in info[0]: 0 no event yet, 1 message complete, 2 terminal,
+// 3 closed after our close frame, 4 slot released by a failed write and
+// 9 continue with a larger buffer. info[1] is the message opcode and info[2]
+// is 1 when a work quota, not the descriptor, ended the round.
+fn hReceiveStop(slot: u64, code: u64, why: string, mut info: u64[]) -> Result<Blob> {
+    hReceiveFail(slot, code, why)
+    info[0] = 2
+    return failure(why)
+}
+
+fn hReceiveProtocol(slot: u64, code: u64, mut info: u64[]) -> Result<Blob> {
+    close = hReceiveCloseCode(code)
+    return hReceiveStop(slot, close, hReceiveReason(close), mut info)
+}
+
+// inflateWS fails closed. Its size limit maps to 1009, anything else to 1007.
+fn hReceiveInflateFailure(slot: u64, error: string, mut info: u64[]) -> Result<Blob> {
+    if contains(error, "16 MiB") || contains(error, "limit") || contains(error, "exceed") ||
+        contains(error, "too large") || contains(error, "too big") {
+        return hReceiveStop(slot, 1009, "WebSocket message limit exceeded", mut info)
+    }
+    return hReceiveStop(slot, 1007, "invalid WebSocket compressed data", mut info)
+}
+
+fn hReceiveEcho(slot: u64, payload: u8[], count: u64) -> bool {
+    if count != 0 && count == payload.len {
+        full = hostWSControl(slot, 8, payload)
+        return full.ok
+    }
+    empty = heap(0)
+    bare = hostWSControl(slot, 8, empty)
+    return bare.ok
+}
+
+// Acknowledge the peer's close with its code and reason, or an empty
+// payload when it may not be echoed (1010 from a client, or no code).
+fn hReceivePeerClose(slot: u64, payload: u8[], code: u64, count: u64, mut info: u64[]) -> Result<Blob> {
+    slotSet(slot, 6, slotGet(slot, 6) | 2)
+    if hReceiveEcho(slot, payload, count) { slotSet(slot, 6, slotGet(slot, 6) | 1) }
+    why = "WebSocket peer closed"
+    if code != 0 { why = "WebSocket peer closed (" + text(code) + ")" }
+    return hReceiveStop(slot, 0, why, mut info)
+}
+
+// The peer answered our close frame. The handle stays for its closer.
+fn hReceiveClosed(slot: u64, mut info: u64[]) -> Result<Blob> {
+    slotSet(slot, 6, slotGet(slot, 6) | 2)
+    hReceiveFail(slot, 0, "WebSocket closed")
+    slotSet(slot, 11, 2)
+    info[0] = 3
+    return failure("WebSocket closed")
+}
+
+// Settle a complete message: 1 deliver, 2 discarded after our close frame,
+// or a close code.
+fn hReceiveVerdict(message: u8[], action: u64, opcode: u64, closing: u64) -> u64 {
+    if action != 1 && action != 2 { return hReceiveCloseCode(action) }
+    if opcode == 1 && !hReceiveUtf8(message, 0, message.len) { return 1007 }
+    if action == 1 {
+        if closing != 0 { return 1002 }
+        return 1
+    }
+    if closing == 0 { return 1002 }
+    return 2
+}
+
+// Keep the octets after a completed message. Delivery hands the message to
+// the caller. Otherwise store it until wsReadBlob consumes it.
+fn hReceiveHandOver(slot: u64, message: u8[], opcode: u64, data: u8[], first: u64, stop: u64,
+                    deliver: bool, mut info: u64[]) -> bool {
+    if !hReceiveKeep(slot, data, 0, first, stop, 0, 0, 0) { return false }
+    if !deliver {
+        slotSave(slot, 3, message)
+        slotSet(slot, 7, opcode)
+        slotSet(slot, 10, 1)
+    }
+    slotSet(slot, 13, 0)
+    info[0] = 1
+    info[1] = opcode
+    return true
+}
+
+// Write queued output without waiting. Return 1 when the queue is empty,
+// 0 while octets remain and 2 when a write error released the slot.
+fn hReceivePump(slot: u64) -> u64 {
+    flushed = wsFlushNative("W" + text(slot), 0)
+    if slotKind(slot) != 5 { return 2 }
+    if !flushed.ok || flushed.value == "1" { return 1 }
+    return 0
+}
+
+// One pass over a buffer sized at its start. Frames are parsed only once
+// complete. Data payloads are unmasked in place and moved down behind the
+// message prefix, which always ends before the next unparsed octet.
+fn hReceiveRound(slot: u64, deadline: u64, waiting: bool, deliver: bool, mut info: u64[]) -> Result<Blob> {
+    if info.len < 3 { return failure("invalid WebSocket state") }
+    info[0] = 2
+    info[1] = 0
+    info[2] = 0
+    if slotKind(slot) != 5 {
+        info[0] = 4
+        return failure("unknown or closed WebSocket")
+    }
+    if slotGet(slot, 11) != 0 || (slotGet(slot, 6) & 4) != 0 { return failure("unknown or closed WebSocket") }
+    if slotGet(slot, 10) != 0 {
+        if (slotGet(slot, 6) & 1) == 0 {
+            info[0] = 1
+            info[1] = slotGet(slot, 7)
+            stored = slotBlob(slot, 3)
+            if deliver {
+                hReceiveClear(slot)
+                slotSet(slot, 13, 0)
+            }
+            return success(stored)
+        }
+        // Our close frame consumed the unread message.
+        hReceiveClear(slot)
+    }
+    fd = slotGet(slot, 0)
+    client = slotGet(slot, 1) == 1
+    role = 0
+    if client { role = 1 }
+    if slotGet(slot, 3) == 1 { role = role | 2 }
+    opcode = slotGet(slot, 7)
+    deflated = slotGet(slot, 8)
+    fragments = slotGet(slot, 9)
+    pending = slotBlob(slot, 1)
+    partial = slotBlob(slot, 3)
+    size = partial.len
+    if opcode > 2 || deflated > 1 || size > 16_777_216 || fragments > 4096 ||
+        (opcode == 0 && (size != 0 || fragments != 0)) {
+        return hReceiveStop(slot, 1011, "invalid WebSocket state", mut info)
+    }
+    continuing = 0
+    if opcode != 0 { continuing = 4 }
+    data = heap(hReceiveRoom(pending, role | continuing, size, fragments))
+    if (size != 0 && !copyBytes(mut data, 0, partial, 0, size)) ||
+        (pending.len != 0 && !copyBytes(mut data, size, pending, 0, pending.len)) {
+        return hReceiveStop(slot, 1011, "WebSocket buffer limit reached", mut info)
+    }
+    first = size
+    stop = size + pending.len
+    frame = array(5)
+    result = array(5)
+    quota = 65_536
+    if !waiting { quota = 16_777_230 }
+    frames = 0
+    reads = 0
+    while true {
+        closing = 0
+        if (slotGet(slot, 6) & 1) != 0 { closing = 8 }
+        continuing = 0
+        if opcode != 0 { continuing = 4 }
+        h = hReceiveHeader(data, first, stop, mut frame, role | continuing, size, fragments)
+        if h > 14 { return hReceiveProtocol(slot, h, mut info) }
+        pause = 0
+        if h != 0 && frame[2] <= stop - first - h {
+            if frames >= 128 {
+                pause = 1
+            } else {
+                frames = frames + 1
+                op = frame[0]
+                n = frame[2]
+                start = first + h
+                first = start + n
+                if !client && n != 0 && wsframe.applyMask(mut data, start, n, frame[4]) != 1 {
+                    return hReceiveStop(slot, 1011, "WebSocket mask failed", mut info)
+                }
+                if op >= 8 {
+                    payload = heap(n)
+                    if n != 0 && !copyBytes(mut payload, 0, data, start, n) {
+                        return hReceiveStop(slot, 1011, "WebSocket buffer limit reached", mut info)
+                    }
+                    action = wsComplete(payload, mut result, 20 | (role & 1) | closing, op, opcode)
+                    if (action == 4 || action == 8) && n > 2 && !hReceiveUtf8(payload, 2, n) { action = 1007 }
+                    if op == 9 && action == 10 {
+                        pong = hostWSControl(slot, 10, payload)
+                        if !pong.ok { return hReceiveStop(slot, 0, "WebSocket connection interrupted", mut info) }
+                    } else if op == 8 && action == 8 && closing == 0 && result[0] <= 65_535 &&
+                        (result[1] == 0 || result[1] == n) {
+                        return hReceivePeerClose(slot, payload, result[0], result[1], mut info)
+                    } else if op == 8 && action == 4 && closing != 0 {
+                        return hReceiveClosed(slot, mut info)
+                    } else if op != 10 || action != 0 {
+                        return hReceiveProtocol(slot, action, mut info)
+                    }
+                } else {
+                    fragments = fragments + 1
+                    if op != 0 {
+                        opcode = op
+                        deflated = frame[3]
+                    }
+                    final = 0
+                    if frame[1] != 0 { final = 4 }
+                    finishing = 16 | (role & 1) | final | closing
+                    if deflated != 0 { finishing = finishing | 2 }
+                    at = start
+                    count = n
+                    if final == 0 || size != 0 {
+                        for i in 0..n { data[size + i] = data[start + i] }
+                        size = size + n
+                        at = 0
+                        count = size
+                    }
+                    if final == 0 {
+                        empty = heap(0)
+                        action = wsComplete(empty, mut result, finishing, op, opcode)
+                        if action != 0 { return hReceiveProtocol(slot, action, mut info) }
+                    } else {
+                        whole = hReceiveSlice(data, at, count)
+                        if !whole.ok { return hReceiveStop(slot, 1011, "WebSocket buffer limit reached", mut info) }
+                        message = whole.value
+                        action = wsComplete(message, mut result, finishing, op, opcode)
+                        verdict = 1002
+                        if action == 3 && deflated != 0 {
+                            inflated = inflateWS(message)
+                            if !inflated.ok { return hReceiveInflateFailure(slot, inflated.error, mut info) }
+                            plain = inflated.value
+                            settled = wsComplete(plain, mut result, 16 | (role & 1) | final | closing, op, opcode)
+                            verdict = hReceiveVerdict(plain, settled, opcode, closing)
+                            if verdict == 1 {
+                                if !hReceiveHandOver(slot, plain, opcode, data, first, stop, deliver, mut info) {
+                                    return hReceiveStop(slot, 1011, "WebSocket buffer limit reached", mut info)
+                                }
+                                return success(plain)
+                            }
+                        } else if deflated == 0 {
+                            verdict = hReceiveVerdict(message, action, opcode, closing)
+                            if verdict == 1 {
+                                if !hReceiveHandOver(slot, message, opcode, data, first, stop, deliver, mut info) {
+                                    return hReceiveStop(slot, 1011, "WebSocket buffer limit reached", mut info)
+                                }
+                                return success(message)
+                            }
+                        }
+                        if verdict != 2 { return hReceiveProtocol(slot, verdict, mut info) }
+                        // Complete data after our close frame is consumed, not delivered.
+                        size = 0
+                        opcode = 0
+                        deflated = 0
+                        fragments = 0
+                    }
+                }
+            }
+        } else {
+            if stop == data.len && first > size {
+                keep = stop - first
+                for i in 0..keep { data[size + i] = data[first + i] }
+                first = size
+                stop = size + keep
+            }
+            if stop == data.len {
+                if !hReceiveKeep(slot, data, size, first, stop, opcode, deflated, fragments) {
+                    return hReceiveStop(slot, 1011, "WebSocket buffer limit reached", mut info)
+                }
+                info[0] = 9
+                return failure("")
+            }
+            if reads >= quota {
+                pause = 1
+            } else {
+                count = data.len - stop
+                if count > quota - reads { count = quota - reads }
+                got = sock.kRead(fd, mut data, stop, count)
+                if got == ~0 - 1 {
+                    pause = 2
+                } else if got == 0 || got > count {
+                    return hReceiveStop(slot, 0, "WebSocket connection interrupted", mut info)
+                } else {
+                    stop = stop + got
+                    reads = reads + got
+                }
+            }
+        }
+        // A step ends after 128 frames, 64 KiB of reads or a read that would
+        // block. Queued output moves at every step.
+        if pause != 0 {
+            frames = 0
+            reads = 0
+            pumped = hReceivePump(slot)
+            if pumped == 2 {
+                info[0] = 4
+                return failure("WebSocket connection interrupted")
+            }
+            now = sock.now()
+            if !waiting || now >= deadline {
+                if !hReceiveKeep(slot, data, size, first, stop, opcode, deflated, fragments) {
+                    return hReceiveStop(slot, 1011, "WebSocket buffer limit reached", mut info)
+                }
+                idle = 0
+                if pause == 2 { idle = 1 }
+                slotSet(slot, 13, idle)
+                info[0] = 0
+                info[2] = 1 - idle
+                return failure("")
+            }
+            if pause == 2 {
+                left = deadline - now
+                if left > 2_147_483_647 { left = 2_147_483_647 }
+                if pumped == 0 && left > 2 { left = 2 }
+                if sock.kWait(fd, 0, left) == 0 && pumped == 1 && sock.now() < deadline {
+                    return hReceiveStop(slot, 0, "WebSocket connection interrupted", mut info)
+                }
+            }
+        }
+    }
+    return failure("unknown or closed WebSocket")
+}
+
+// Run rounds without waiting until the socket has an event or would block.
+fn hReceivePass(slot: u64, mut info: u64[]) {
+    info[0] = 9
+    while info[0] == 9 {
+        got = hReceiveRound(slot, 0, false, false, mut info)
+        if got.ok { info[0] = 1 }
+    }
+}
+
+fn hReceiveLive(slot: u64) -> bool {
+    return slotKind(slot) == 5 && ((slotGet(slot, 6) & 4) == 0 || slotGet(slot, 11) != 0)
+}
+
+fn hReceiveIdle(slot: u64) -> bool {
+    return slotKind(slot) == 5 && (slotGet(slot, 6) & 4) == 0 && slotGet(slot, 11) == 0 &&
+        slotGet(slot, 10) == 0
+}
+
+fn hReceiveLast(slot: u64, opcode: u64) {
+    binary = 0
+    if opcode == 2 { binary = 1 }
+    slotSet(slot, 5, binary)
+}
+
+// "1" once a message is ready or the socket has closed after our close
+// frame, "0" when ms passes first. Zero ms still makes one bounded pass.
+fn wsPollNative(id: string, ms: u64) -> Result {
+    if ms > 300_000 { return failure("WebSocket wait must be 0..300000 ms") }
+    slot = slotID(id, "W", 5)
+    if slot == 0 { return failure("unknown or closed WebSocket") }
+    callback = slotGet(slot, 29)
+    if callback != 0 {
+        if ms != 0 { return failure("cannot wait in a WebSocket callback") }
+        if callback == 1 { return success("1") }
+        return success("0")
+    }
+    slotSet(slot, 28, 0)
+    terminal = slotGet(slot, 11)
+    if terminal == 2 { return success("1") }
+    if terminal != 0 { return failure(hReceiveReport(slot)) }
+    if (slotGet(slot, 6) & 4) != 0 {
+        slotFree(slot)
+        return failure("unknown or closed WebSocket")
+    }
+    deadline = sock.now() + ms
+    info = array(3)
+    while true {
+        got = hReceiveRound(slot, deadline, true, false, mut info)
+        if got.ok || info[0] == 3 { return success("1") }
+        if info[0] == 0 { return success("0") }
+        if info[0] == 4 { return failure(got.error) }
+        if info[0] != 9 { return failure(hReceiveReport(slot)) }
+    }
+    return failure("unknown or closed WebSocket")
+}
+
+// Deliver the next complete message, waiting up to the socket's timeout.
+// A timeout or protocol error is terminal and releases the handle.
+fn wsReadBlob(id: string) -> Result<Blob> {
+    slot = slotID(id, "W", 5)
+    if slot == 0 { return failure("unknown or closed WebSocket") }
+    if slotGet(slot, 29) == 2 { return failure("message already read") }
+    slotSet(slot, 28, 0)
+    if slotGet(slot, 11) != 0 { return failure(hReceiveReport(slot)) }
+    if (slotGet(slot, 6) & 4) != 0 {
+        slotFree(slot)
+        return failure("unknown or closed WebSocket")
+    }
+    deadline = sock.now() + slotGet(slot, 2)
+    info = array(3)
+    while true {
+        got = hReceiveRound(slot, deadline, true, true, mut info)
+        if got.ok {
+            if slotGet(slot, 29) == 1 { slotSet(slot, 29, 2) }
+            hReceiveLast(slot, info[1])
+            return got
+        }
+        if info[0] == 4 { return failure(got.error) }
+        if info[0] == 0 {
+            hReceiveFail(slot, 0, "WebSocket timeout")
+            return failure(hReceiveReport(slot))
+        }
+        if info[0] != 9 { return failure(hReceiveReport(slot)) }
+    }
+    return failure("unknown or closed WebSocket")
+}
+
+// Return the handle of a socket with a complete message or a terminal state,
+// or "" once ms passes or no socket remains. Each pass moves queued output,
+// probes staged frames and reads every readable descriptor without waiting.
+// Among ready sockets, the one returned least recently wins.
+fn wsWaitAnyNative(ms: u64) -> Result {
+    if ms > 300_000 { return failure("WebSocket wait must be 0..300000 ms") }
+    deadline = sock.now() + ms
+    info = array(3)
+    while true {
+        live = 0
+        busy = false
+        writing = false
+        wake = ~0
+        best = 0
+        oldest = ~0
+        newest = 0
+        for index in 0..4096 {
+            slot = slotAt(index, 5)
+            if slot != 0 && hReceiveIdle(slot) {
+                pumped = hReceivePump(slot)
+                if pumped == 0 { writing = true }
+                if pumped != 2 {
+                    fd = slotGet(slot, 0)
+                    if slotGet(slot, 13) == 0 || sock.kWait(fd, 0, 0) != 0 {
+                        hReceivePass(slot, mut info)
+                        if info[0] == 0 && info[2] != 0 { busy = true }
+                    }
+                    if wake == ~0 && hReceiveIdle(slot) { wake = slotGet(slot, 0) }
+                }
+            }
+            if slot != 0 && hReceiveLive(slot) {
+                live = live + 1
+                stamp = slotGet(slot, 14)
+                if stamp > newest { newest = stamp }
+                if (slotGet(slot, 11) != 0 || slotGet(slot, 10) != 0) && stamp < oldest {
+                    best = slot
+                    oldest = stamp
+                }
+            }
+        }
+        if best != 0 {
+            slotSet(best, 14, newest + 1)
+            return success("W" + text(best))
+        }
+        if live == 0 { return success("") }
+        now = sock.now()
+        if now >= deadline { return success("") }
+        if !busy && wake != ~0 {
+            left = deadline - now
+            if left > 2_147_483_647 { left = 2_147_483_647 }
+            if (live > 1 || writing) && left > 2 { left = 2 }
+            sock.kWait(wake, 0, left)
+        }
+    }
+    return success("")
+}

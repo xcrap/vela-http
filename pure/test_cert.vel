@@ -1,0 +1,38 @@
+import cert
+
+fn main() {
+    // Minimal envelope for the SPKI extraction helper. This is intentionally
+    // not a trust decision. The handshake also authenticates the exact leaf.
+    der = bytes(65)
+    der[0] = 48
+    der[1] = 63
+    der[2] = 48
+    der[3] = 55
+    der[4] = 2
+    der[5] = 1
+    der[6] = 1
+    for i in 0..4 { der[7 + i * 2] = 48 }
+    prefix = [48,42,48,5,6,3,43,101,112,3,33,0]
+    for i in 0..prefix.len { der[15 + i] = prefix[i] }
+    for i in 0..32 { der[27 + i] = i }
+    der[59] = 48
+    der[61] = 3
+    der[62] = 2
+    key = bytes(32)
+    if !cert.publicKey(der, der.len, mut key) { fail("missing leaf key") }
+    for i in 0..32 { if key[i] != i { fail("incorrect Ed25519 key") } }
+    for i in 0..65 {
+        if cert.publicKey(der, i, mut key) { fail("truncated DER accepted") }
+    }
+    der[23] = 110
+    if cert.publicKey(der, 65, mut key) { fail("X25519 in signing position") }
+    der[23] = 112
+    der[26] = 1
+    if cert.publicKey(der, 65, mut key) { fail("invalid unused bits") }
+    der[26] = 0
+    der[1] = 128
+    if cert.publicKey(der, 65, mut key) { fail("indefinite DER length") }
+    overlong = [48,129,1,1]
+    result = cert.field(overlong, 0, overlong.len, 48)
+    if result.end != 0 { fail("nonminimal length") }
+}

@@ -1,0 +1,797 @@
+// RFC 7692 permessage-deflate with no context takeover in either direction.
+// Every message is one raw RFC 1951 stream with a fresh window. deflateWS
+// ends the stream with a sync flush, an empty non-final stored block, and
+// strips its 00 00 ff ff tail. inflateWS restores the tail and requires the
+// payload to end at such a boundary or with a final block. Decoded output is
+// capped at the 16 MiB WebSocket message limit. Failures are "WebSocket
+// message exceeds 16 MiB" (close 1009) or "invalid compressed WebSocket
+// message" (close 1007).
+
+fn hDeflateLimit() -> u64 { return 16_777_216 }
+
+// Huffman codes are defined MSB-first, so reverse them for LSB-first I/O.
+fn hDeflateReverse(code: u64, size: u64) -> u64 {
+    result = 0
+    i = 0
+    while i < size {
+        result = (result << 1) | ((code >> i) & 1)
+        i = i + 1
+    }
+    return result
+}
+
+// Fixed code lengths (RFC 1951 section 3.2.6): 288 literal/length symbols,
+// then 32 distance symbols at 288.
+fn hDeflateFixedLengths(mut lengths: u8[]) {
+    for k in 0..144 { lengths[k] = 8 }
+    for k in 144..256 { lengths[k] = 9 }
+    for k in 256..280 { lengths[k] = 7 }
+    for k in 280..288 { lengths[k] = 8 }
+    for k in 288..320 { lengths[k] = 5 }
+}
+
+// ---------------------------------------------------------------------------
+// Compression
+
+// Bit writer words: 0 byte position, 1 pending bits, 2 pending count,
+// 3 exclusive byte limit, 4 overflow flag. Bits are packed LSB-first. After
+// an overflow the position keeps counting but nothing more is written.
+fn hDeflatePut(mut out: u8[], mut st: u64[], value: u64, count: u64) {
+    pos = st[0]
+    acc = st[1] | (value << st[2])
+    bits = st[2] + count
+    while bits >= 8 {
+        if pos < st[3] && pos < out.len {
+            out[pos] = acc & 255
+        } else {
+            st[4] = 1
+        }
+        pos = pos + 1
+        acc = acc >> 8
+        bits = bits - 8
+    }
+    st[0] = pos
+    st[1] = acc
+    st[2] = bits
+}
+
+// Canonical codes (RFC 1951 section 3.2.2) for lens[at..at + n), stored
+// bit-reversed in codes[at..at + n). Uses work[0..32).
+fn hDeflateCanon(lens: u8[], at: u64, n: u64, mut codes: u64[], mut work: u64[]) {
+    for k in 0..32 { work[k] = 0 }
+    for s in 0..n {
+        b = lens[at + s]
+        work[b] = work[b] + 1
+    }
+    code = 0
+    for bits in 1..16 {
+        work[16 + bits] = code
+        code = (code + work[bits]) << 1
+    }
+    for s in 0..n {
+        b = lens[at + s]
+        if b != 0 {
+            codes[at + s] = hDeflateReverse(work[16 + b], b)
+            work[16 + b] = work[16 + b] + 1
+        }
+    }
+}
+
+// Huffman code lengths of at most limit bits for freq[at..at + n) into
+// lens[at..at + n). At least two symbols always receive a code, so every
+// tree is complete. When the deepest leaf exceeds limit the weights are
+// flattened and the tree rebuilt; equal weights always fit. Work words:
+// 0 sorted symbols, 300 node weights, 900 parents, 1500 depths.
+fn hDeflateTree(freq: u64[], at: u64, n: u64, limit: u64, mut lens: u8[], mut work: u64[]) {
+    shift = 0
+    done = false
+    while !done {
+        m = 0
+        for s in 0..n {
+            lens[at + s] = 0
+            f = freq[at + s]
+            if f != 0 {
+                work[m] = s
+                work[300 + m] = f
+                if shift > 0 { work[300 + m] = (f >> shift) + 1 }
+                m = m + 1
+            }
+        }
+        spare = 0
+        while m < 2 {
+            if freq[at + spare] == 0 {
+                work[m] = spare
+                work[300 + m] = 1
+                m = m + 1
+            }
+            spare = spare + 1
+        }
+        // Insertion sort by weight, then symbol.
+        for j in 1..m {
+            sym = work[j]
+            weight = work[300 + j]
+            k = j
+            while k > 0 && (work[299 + k] > weight || (work[299 + k] == weight && work[k - 1] > sym)) {
+                work[k] = work[k - 1]
+                work[300 + k] = work[299 + k]
+                k = k - 1
+            }
+            work[k] = sym
+            work[300 + k] = weight
+        }
+        // Two queues: sorted leaves and internal nodes in creation order.
+        leaf = 0
+        inner = m
+        nodes = m
+        while nodes + 1 < 2 * m {
+            a = inner
+            if leaf < m && (inner >= nodes || work[300 + leaf] <= work[300 + inner]) {
+                a = leaf
+                leaf = leaf + 1
+            } else {
+                inner = inner + 1
+            }
+            b = inner
+            if leaf < m && (inner >= nodes || work[300 + leaf] <= work[300 + inner]) {
+                b = leaf
+                leaf = leaf + 1
+            } else {
+                inner = inner + 1
+            }
+            work[300 + nodes] = work[300 + a] + work[300 + b]
+            work[900 + a] = nodes
+            work[900 + b] = nodes
+            nodes = nodes + 1
+        }
+        // A parent always has a higher index than its children.
+        root = 2 * m - 2
+        work[1500 + root] = 0
+        node = root
+        while node > 0 {
+            node = node - 1
+            work[1500 + node] = work[1500 + work[900 + node]] + 1
+        }
+        deepest = 0
+        for j in 0..m {
+            if work[1500 + j] > deepest { deepest = work[1500 + j] }
+        }
+        if deepest <= limit {
+            for j in 0..m { lens[at + work[j]] = work[1500 + j] }
+            done = true
+        } else {
+            shift = shift + 1
+        }
+    }
+}
+
+// Run-length code lengths lens[at..at + n) with symbols 0..18 (RFC 1951
+// section 3.2.7). Each entry is the symbol plus its extra value << 8. A
+// repeat never crosses into the next list. Return the new entry count.
+fn hDeflateRuns(lens: u8[], at: u64, n: u64, mut rle: u64[], first: u64) -> u64 {
+    k = first
+    i = 0
+    while i < n {
+        value = lens[at + i]
+        run = 1
+        while i + run < n && lens[at + i + run] == value { run = run + 1 }
+        if value == 0 && run >= 3 {
+            if run > 138 { run = 138 }
+            if run >= 11 {
+                rle[k] = 18 | ((run - 11) << 8)
+            } else {
+                rle[k] = 17 | ((run - 3) << 8)
+            }
+            k = k + 1
+            i = i + run
+        } else if value == 0 || run < 4 {
+            rle[k] = value
+            k = k + 1
+            i = i + 1
+        } else {
+            rle[k] = value
+            k = k + 1
+            rest = run - 1
+            while rest >= 3 {
+                take = rest
+                if take > 6 { take = 6 }
+                rle[k] = 16 | ((take - 3) << 8)
+                k = k + 1
+                rest = rest - take
+            }
+            i = i + run - rest
+        }
+    }
+    return k
+}
+
+fn hDeflateRunBits(sym: u64) -> u64 {
+    if sym == 16 { return 2 }
+    if sym == 17 { return 3 }
+    if sym == 18 { return 7 }
+    return 0
+}
+
+// Extra bits of every length and distance in a block, shared by both codes.
+fn hDeflateExtraBits(freq: u64[]) -> u64 {
+    total = 0
+    for s in 265..285 { total = total + freq[s] * ((s - 261) / 4) }
+    for d in 4..30 { total = total + freq[288 + d] * (d / 2 - 1) }
+    return total
+}
+
+// Length 3..258 as symbol 257..285.
+fn hDeflateLengthSymbol(size: u64) -> u64 {
+    rest = size - 3
+    if rest == 255 { return 285 }
+    if rest < 8 { return 257 + rest }
+    k = 1
+    while (rest >> (k + 3)) != 0 { k = k + 1 }
+    return 261 + 4 * k + ((rest >> k) & 3)
+}
+
+// Distance 1..32768 as code 0..29.
+fn hDeflateDistanceSymbol(distance: u64) -> u64 {
+    rest = distance - 1
+    if rest < 4 { return rest }
+    k = 1
+    while (rest >> (k + 2)) != 0 { k = k + 1 }
+    return 2 * k + 2 + ((rest >> k) & 1)
+}
+
+// Literals are below 256. A match is length << 16 | distance. Literal and
+// length codes start at 0 and distance codes at 288 in lens and codes.
+fn hDeflateSymbols(syms: u64[], count: u64, lens: u8[], codes: u64[], mut out: u8[], mut st: u64[]) {
+    for k in 0..count {
+        e = syms[k]
+        if e < 256 {
+            hDeflatePut(mut out, mut st, codes[e], lens[e])
+        } else {
+            size = e >> 16
+            s = hDeflateLengthSymbol(size)
+            width = 0
+            if s >= 265 && s < 285 { width = (s - 261) / 4 }
+            value = codes[s] | (((size - 3) & ((1 << width) - 1)) << lens[s])
+            hDeflatePut(mut out, mut st, value, lens[s] + width)
+            distance = e & 65535
+            d = 288 + hDeflateDistanceSymbol(distance)
+            spread = 0
+            if d >= 292 { spread = (d - 288) / 2 - 1 }
+            value = codes[d] | (((distance - 1) & ((1 << spread) - 1)) << lens[d])
+            hDeflatePut(mut out, mut st, value, lens[d] + spread)
+        }
+    }
+    hDeflatePut(mut out, mut st, codes[256], lens[256])
+}
+
+// Non-final stored blocks of at most 65535 bytes for input[start..stop).
+fn hDeflateStoredOut(input: u8[], start: u64, stop: u64, mut out: u8[], mut st: u64[]) {
+    pos = start
+    more = pos < stop
+    while more {
+        size = stop - pos
+        if size > 65535 { size = 65535 }
+        hDeflatePut(mut out, mut st, 0, 3)
+        hDeflatePut(mut out, mut st, 0, (8 - st[2]) % 8)
+        hDeflatePut(mut out, mut st, size | ((65535 - size) << 16), 32)
+        at = st[0]
+        if at > st[3] || at > out.len || size > st[3] - at || size > out.len - at ||
+            !copyBytes(mut out, at, input, pos, size) {
+            st[4] = 1
+        }
+        st[0] = at + size
+        pos = pos + size
+        more = pos < stop
+    }
+}
+
+// One non-final block for input[start..stop), given its symbols. Emit the
+// smallest of stored, fixed and dynamic Huffman encodings, all measured in
+// exact bits. freq holds literal/length counts at 0, distance counts at 288
+// and code length counts at 320; lens and codes use the same layout.
+fn hDeflateBlock(input: u8[], start: u64, stop: u64, syms: u64[], count: u64, mut freq: u64[],
+                 mut lens: u8[], mut codes: u64[], fixedLens: u8[], fixedCodes: u64[],
+                 mut work: u64[], mut rle: u64[], mut out: u8[], mut st: u64[]) {
+    freq[256] = 1
+    hDeflateTree(freq, 0, 286, 15, mut lens, mut work)
+    hDeflateTree(freq, 288, 30, 15, mut lens, mut work)
+    hlit = 286
+    while hlit > 257 && lens[hlit - 1] == 0 { hlit = hlit - 1 }
+    hdist = 30
+    while hdist > 1 && lens[288 + hdist - 1] == 0 { hdist = hdist - 1 }
+    runs = hDeflateRuns(lens, 0, hlit, mut rle, 0)
+    runs = hDeflateRuns(lens, 288, hdist, mut rle, runs)
+    for k in 320..352 { freq[k] = 0 }
+    for k in 0..runs {
+        slot = 320 + (rle[k] & 255)
+        freq[slot] = freq[slot] + 1
+    }
+    hDeflateTree(freq, 320, 19, 7, mut lens, mut work)
+    order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    hclen = 19
+    while hclen > 4 && lens[320 + order[hclen - 1]] == 0 { hclen = hclen - 1 }
+
+    extra = hDeflateExtraBits(freq)
+    dynamicBits = 17 + 3 * hclen + extra
+    for k in 0..runs {
+        sym = rle[k] & 255
+        dynamicBits = dynamicBits + lens[320 + sym] + hDeflateRunBits(sym)
+    }
+    fixedBits = 3 + extra
+    for s in 0..286 {
+        dynamicBits = dynamicBits + freq[s] * lens[s]
+        fixedBits = fixedBits + freq[s] * fixedLens[s]
+    }
+    for d in 288..318 {
+        dynamicBits = dynamicBits + freq[d] * lens[d]
+        fixedBits = fixedBits + freq[d] * fixedLens[d]
+    }
+    size = stop - start
+    blocks = (size + 65534) / 65535
+    storedBits = 40 * blocks - 5 + (8 - (st[2] + 3) % 8) % 8 + 8 * size
+
+    if storedBits <= fixedBits && storedBits <= dynamicBits {
+        hDeflateStoredOut(input, start, stop, mut out, mut st)
+    } else if fixedBits <= dynamicBits {
+        // BFINAL 0, BTYPE 01.
+        hDeflatePut(mut out, mut st, 2, 3)
+        hDeflateSymbols(syms, count, fixedLens, fixedCodes, mut out, mut st)
+    } else {
+        // BFINAL 0, BTYPE 10, HLIT, HDIST and HCLEN.
+        header = 4 | ((hlit - 257) << 3) | ((hdist - 1) << 8) | ((hclen - 4) << 13)
+        hDeflatePut(mut out, mut st, header, 17)
+        for k in 0..hclen { hDeflatePut(mut out, mut st, lens[320 + order[k]], 3) }
+        hDeflateCanon(lens, 320, 19, mut codes, mut work)
+        for k in 0..runs {
+            sym = rle[k] & 255
+            value = codes[320 + sym] | ((rle[k] >> 8) << lens[320 + sym])
+            hDeflatePut(mut out, mut st, value, lens[320 + sym] + hDeflateRunBits(sym))
+        }
+        hDeflateCanon(lens, 0, 286, mut codes, mut work)
+        hDeflateCanon(lens, 288, 30, mut codes, mut work)
+        hDeflateSymbols(syms, count, lens, codes, mut out, mut st)
+    }
+}
+
+// Hash chains over a power-of-two ring. head holds position + 1 per bucket
+// (0 is empty) and prev links a position to the previous one in its bucket.
+// Positions are inserted exactly once, in increasing order.
+fn hDeflateInsert(input: u8[], i: u64, mut head: u64[], mut prev: u64[], bits: u64) {
+    if i + 2 >= input.len { return }
+    mask = head.len - 1
+    key = (input[i] << 16) | (input[i + 1] << 8) | input[i + 2]
+    h = ((key * 2654435761) >> (32 - bits)) & mask
+    prev[i & mask] = head[h]
+    head[h] = i + 1
+}
+
+// Insert position i and return its longest earlier match as length << 16 |
+// distance, or 0 when no match of at least 3 bytes exists. Candidates are
+// visited nearest first, at most depth of them, within the ring, so every
+// followed link is still current. A match of 128 bytes ends the search.
+fn hDeflateFind(input: u8[], i: u64, mut head: u64[], mut prev: u64[], bits: u64, depth: u64) -> u64 {
+    n = input.len
+    if i + 2 >= n { return 0 }
+    mask = head.len - 1
+    key = (input[i] << 16) | (input[i + 1] << 8) | input[i + 2]
+    h = ((key * 2654435761) >> (32 - bits)) & mask
+    cand = head[h]
+    prev[i & mask] = cand
+    head[h] = i + 1
+    most = n - i
+    if most > 258 { most = 258 }
+    best = 2
+    distance = 0
+    tries = 0
+    while cand != 0 && tries < depth && best < most && best < 128 && i + 1 - cand <= mask {
+        back = cand - 1
+        if input[back + best] == input[i + best] {
+            k = 0
+            while k < most && input[back + k] == input[i + k] { k = k + 1 }
+            if k > best {
+                best = k
+                distance = i - back
+            }
+        }
+        cand = prev[back & mask]
+        tries = tries + 1
+    }
+    if distance == 0 { return 0 }
+    return (best << 16) | distance
+}
+
+// LZ77 with one-step lazy matching, flushed as a block every 16384 symbols
+// and at the end. Distances stay below 32768.
+fn hDeflateBody(input: u8[], mut out: u8[], mut st: u64[]) {
+    n = input.len
+    window = 256
+    bits = 8
+    while window < n && window < 32768 {
+        window = window * 2
+        bits = bits + 1
+    }
+    head = array(window)
+    prev = array(window)
+    room = 16384
+    if n < room { room = n }
+    syms = array(room)
+    freq = array(352)
+    codes = array(352)
+    lens = bytes(352)
+    fixedLens = bytes(320)
+    fixedCodes = array(320)
+    work = array(2112)
+    rle = array(320)
+    hDeflateFixedLengths(mut fixedLens)
+    hDeflateCanon(fixedLens, 0, 288, mut fixedCodes, mut work)
+    hDeflateCanon(fixedLens, 288, 32, mut fixedCodes, mut work)
+
+    i = 0
+    count = 0
+    start = 0
+    here = hDeflateFind(input, 0, mut head, mut prev, bits, 32)
+    inserted = 1
+    while i < n {
+        size = here >> 16
+        deferred = false
+        if size >= 3 && size < 16 && i + 1 < n {
+            depth = 32
+            if size >= 8 { depth = 8 }
+            later = hDeflateFind(input, i + 1, mut head, mut prev, bits, depth)
+            inserted = i + 2
+            if (later >> 16) > size {
+                // A longer match starts at the next byte: emit a literal.
+                deferred = true
+                syms[count] = input[i]
+                freq[input[i]] = freq[input[i]] + 1
+                i = i + 1
+                here = later
+            }
+        }
+        if !deferred {
+            if size >= 3 {
+                syms[count] = here
+                lengthCode = hDeflateLengthSymbol(size)
+                freq[lengthCode] = freq[lengthCode] + 1
+                distanceCode = 288 + hDeflateDistanceSymbol(here & 65535)
+                freq[distanceCode] = freq[distanceCode] + 1
+                while inserted < i + size {
+                    hDeflateInsert(input, inserted, mut head, mut prev, bits)
+                    inserted = inserted + 1
+                }
+                i = i + size
+            } else {
+                syms[count] = input[i]
+                freq[input[i]] = freq[input[i]] + 1
+                i = i + 1
+            }
+            if i < n {
+                here = hDeflateFind(input, i, mut head, mut prev, bits, 32)
+                inserted = i + 1
+            }
+        }
+        count = count + 1
+        if count == room || i == n {
+            hDeflateBlock(input, start, i, syms, count, mut freq, mut lens, mut codes,
+                          fixedLens, fixedCodes, mut work, mut rle, mut out, mut st)
+            for k in 0..352 { freq[k] = 0 }
+            count = 0
+            start = i
+        }
+    }
+}
+
+// Raw DEFLATE of the whole message, ending with a sync flush whose trailing
+// 00 00 ff ff is removed (RFC 7692 section 7.2.1). Empty input yields the
+// single byte 00, the stripped sync flush of an empty stream.
+fn deflateWS(input: u8[]) -> Result<Blob> {
+    n = input.len
+    if n > hDeflateLimit() { return failure("WebSocket message exceeds 16 MiB") }
+    // Each block costs at most its stored form, so this always suffices.
+    capacity = n + n / 1024 + 64
+    out = heap(capacity)
+    st = array(5)
+    st[3] = capacity
+    if n > 0 { hDeflateBody(input, mut out, mut st) }
+    // Header bits of an empty non-final stored block, padded to a byte.
+    hDeflatePut(mut out, mut st, 0, 3)
+    hDeflatePut(mut out, mut st, 0, (8 - st[2]) % 8)
+    if st[4] != 0 || st[0] > capacity { return failure("WebSocket compression failed") }
+    return snapshot(out, 0, st[0])
+}
+
+// ---------------------------------------------------------------------------
+// Decompression
+
+// Workspace words: 0 bit cursor, 1 end of input in bits, a literal/length
+// tree at 2, a distance tree at 834, and 1410 set while both trees hold the
+// fixed codes. Each tree keeps 16 counts, 16 scratch offsets, a 512-entry
+// table for codes of up to 9 bits (symbol | length << 16, 0 when longer or
+// unused) at 32, and its symbols in canonical order at 544.
+fn hDeflateBits(data: u8[], mut st: u64[], count: u64) -> u64 {
+    p = st[0]
+    if count == 0 { return 0 }
+    if count > 16 || p > st[1] || count > st[1] - p { return ~0 }
+    i = p >> 3
+    shift = p & 7
+    value = data[i]
+    if shift + count > 8 { value = value | (data[i + 1] << 8) }
+    if shift + count > 16 { value = value | (data[i + 2] << 16) }
+    st[0] = p + count
+    return (value >> shift) & ((1 << count) - 1)
+}
+
+// Kinds are 0 code lengths, 1 literals/lengths and 2 distances. Reject
+// over-subscribed sets and incomplete ones, except a single one-bit code in
+// either data tree and an empty distance tree, exactly as zlib does.
+fn hDeflateBuild(lengths: u8[], start: u64, n: u64, kind: u64, mut st: u64[], tree: u64) -> bool {
+    for k in 0..16 { st[tree + k] = 0 }
+    for i in 0..n {
+        b = lengths[start + i]
+        if b > 15 { return false }
+        st[tree + b] = st[tree + b] + 1
+    }
+    left = 1
+    total = 0
+    for k in 1..16 {
+        if left * 2 < st[tree + k] { return false }
+        left = left * 2 - st[tree + k]
+        st[tree + 16 + k] = tree + 544 + total
+        total = total + st[tree + k]
+    }
+    for k in 0..512 { st[tree + 32 + k] = 0 }
+    if total == 0 { return kind == 2 }
+    if left != 0 && (kind == 0 || total != 1 || st[tree + 1] != 1) { return false }
+    for i in 0..n {
+        b = lengths[start + i]
+        if b != 0 {
+            slot = st[tree + 16 + b]
+            st[slot] = i
+            st[tree + 16 + b] = slot + 1
+        }
+    }
+    code = 0
+    offset = tree + 544
+    for size in 1..10 {
+        count = st[tree + size]
+        for j in 0..count {
+            fill = hDeflateReverse(code + j, size)
+            while fill < 512 {
+                st[tree + 32 + fill] = st[offset + j] | (size << 16)
+                fill = fill + (1 << size)
+            }
+        }
+        offset = offset + count
+        code = (code + count) << 1
+    }
+    return true
+}
+
+// Decode one symbol, or return ~0 for an invalid code or exhausted input.
+fn hDeflateSymbol(data: u8[], mut st: u64[], tree: u64) -> u64 {
+    p = st[0]
+    end = st[1]
+    if p >= end { return ~0 }
+    i = p >> 3
+    window = data[i]
+    if i + 1 < data.len { window = window | (data[i + 1] << 8) }
+    entry = st[tree + 32 + ((window >> (p & 7)) & 511)]
+    if entry != 0 {
+        size = entry >> 16
+        if size > end - p { return ~0 }
+        st[0] = p + size
+        return entry & 65535
+    }
+    // Longer or unassigned codes: walk the canonical code bit by bit.
+    cursor = 0
+    offset = tree + 544
+    for k in 1..16 {
+        if p >= end { return ~0 }
+        cursor = cursor * 2 + ((data[p >> 3] >> (p & 7)) & 1)
+        p = p + 1
+        count = st[tree + k]
+        if cursor < count {
+            st[0] = p
+            return st[offset + cursor]
+        }
+        cursor = cursor - count
+        offset = offset + count
+    }
+    return ~0
+}
+
+// Code lengths of a dynamic block into lengths[0..total). A repeat may cross
+// from the literal/length list into the distance list, as RFC 1951 allows.
+fn hDeflateDynamic(data: u8[], mut st: u64[], mut lengths: u8[], total: u64) -> bool {
+    count = hDeflateBits(data, mut st, 4)
+    if count > 15 { return false }
+    order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    for i in 0..19 { lengths[i] = 0 }
+    for i in 0..count + 4 {
+        width = hDeflateBits(data, mut st, 3)
+        if width > 7 { return false }
+        lengths[order[i]] = width
+    }
+    if !hDeflateBuild(lengths, 0, 19, 0, mut st, 2) { return false }
+    i = 0
+    while i < total {
+        c = hDeflateSymbol(data, mut st, 2)
+        if c > 18 { return false }
+        value = c
+        run = 1
+        if c >= 16 {
+            width = 2
+            base = 3
+            value = 0
+            if c == 16 {
+                if i == 0 { return false }
+                value = lengths[i - 1]
+            }
+            if c == 17 { width = 3 }
+            if c == 18 {
+                width = 7
+                base = 11
+            }
+            more = hDeflateBits(data, mut st, width)
+            if more == ~0 { return false }
+            run = base + more
+        }
+        if run > total - i { return false }
+        for k in 0..run { lengths[i + k] = value }
+        i = i + run
+    }
+    return true
+}
+
+// Output goes to out[position & mask]: mask ~0 writes a linear buffer and
+// 32767 a ring that holds the whole 32 KiB window. Every function returns
+// the new output position, ~0 for invalid data or ~1 once limit would be
+// exceeded, checked before each write.
+fn hDeflateStored(data: u8[], mut st: u64[], mut out: u8[], mask: u64, at: u64, limit: u64) -> u64 {
+    p = (st[0] + 7) / 8
+    if p > data.len || data.len - p < 4 { return ~0 }
+    n = data[p] | (data[p + 1] << 8)
+    if (data[p + 2] | (data[p + 3] << 8)) != 65535 - n { return ~0 }
+    p = p + 4
+    if n > data.len - p { return ~0 }
+    if n > limit - at { return ~1 }
+    if mask == ~0 {
+        if n > 0 && !copyBytes(mut out, at, data, p, n) { return ~0 }
+    } else {
+        for k in 0..n { out[(at + k) & mask] = data[p + k] }
+    }
+    st[0] = (p + n) * 8
+    return at + n
+}
+
+// Distances may reach back to base, the start of the current stream.
+fn hDeflateCodes(data: u8[], mut st: u64[], mut out: u8[], mask: u64, at: u64, base: u64, limit: u64) -> u64 {
+    pos = at
+    while true {
+        c = hDeflateSymbol(data, mut st, 2)
+        if c < 256 {
+            if pos >= limit { return ~1 }
+            out[pos & mask] = c
+            pos = pos + 1
+        } else if c == 256 {
+            return pos
+        } else if c > 285 {
+            return ~0
+        } else {
+            index = c - 257
+            length = index + 3
+            if c == 285 {
+                length = 258
+            } else if index >= 8 {
+                width = index / 4 - 1
+                more = hDeflateBits(data, mut st, width)
+                if more == ~0 { return ~0 }
+                length = ((4 + index % 4) << width) + more + 3
+            }
+            d = hDeflateSymbol(data, mut st, 834)
+            if d > 29 { return ~0 }
+            distance = d + 1
+            if d >= 4 {
+                width = d / 2 - 1
+                more = hDeflateBits(data, mut st, width)
+                if more == ~0 { return ~0 }
+                distance = ((2 + d % 2) << width) + more + 1
+            }
+            if distance > pos - base { return ~0 }
+            if length > limit - pos { return ~1 }
+            source = pos - distance
+            for k in 0..length { out[(pos + k) & mask] = out[(source + k) & mask] }
+            pos = pos + length
+        }
+    }
+    return ~0
+}
+
+// Decode data, the payload followed by 00 00 ff ff. The message ends at a
+// stored block whose LEN field starts at byte payload, the restored sync
+// flush (RFC 7692 section 7.2.2). Input that runs out first is invalid.
+fn hDeflateRun(data: u8[], payload: u64, mut out: u8[], mask: u64, limit: u64,
+               mut st: u64[], mut lengths: u8[]) -> u64 {
+    st[0] = 0
+    st[1] = data.len * 8
+    st[1410] = 0
+    pos = 0
+    base = 0
+    while true {
+        head = hDeflateBits(data, mut st, 3)
+        if head > 5 { return ~0 }
+        last = head & 1
+        kind = head >> 1
+        if kind == 0 {
+            boundary = (st[0] + 7) / 8 == payload
+            pos = hDeflateStored(data, mut st, mut out, mask, pos, limit)
+            if pos > limit || boundary { return pos }
+        } else {
+            if kind == 2 {
+                st[1410] = 0
+                nl = hDeflateBits(data, mut st, 5)
+                nd = hDeflateBits(data, mut st, 5)
+                if nl > 29 || nd > 29 { return ~0 }
+                if !hDeflateDynamic(data, mut st, mut lengths, nl + nd + 258) { return ~0 }
+                if lengths[256] == 0 || !hDeflateBuild(lengths, 0, nl + 257, 1, mut st, 2) ||
+                    !hDeflateBuild(lengths, nl + 257, nd + 1, 2, mut st, 834) { return ~0 }
+            } else if st[1410] == 0 {
+                hDeflateFixedLengths(mut lengths)
+                if !hDeflateBuild(lengths, 0, 288, 1, mut st, 2) ||
+                    !hDeflateBuild(lengths, 288, 32, 2, mut st, 834) { return ~0 }
+                st[1410] = 1
+            }
+            pos = hDeflateCodes(data, mut st, mut out, mask, pos, base, limit)
+            if pos > limit { return pos }
+        }
+        if last == 1 {
+            after = (st[0] + 7) / 8
+            // BFINAL: ending the payload leaves the tail as unused trailing data (zlib); more payload is a new stream with a fresh window (browsers).
+            if after == payload { return pos }
+            if after > payload { return ~0 }
+            st[0] = after * 8
+            base = pos
+        }
+    }
+    return ~0
+}
+
+fn hDeflateFailure(code: u64) -> Result<Blob> {
+    if code == ~1 { return failure("WebSocket message exceeds 16 MiB") }
+    return failure("invalid compressed WebSocket message")
+}
+
+// Inflate one reassembled RSV1 payload, without its 00 00 ff ff tail, with a
+// fresh window. A first pass writes into a buffer of eight times the input.
+// If that is too small, a pass through a 32 KiB ring measures the output
+// against the 16 MiB limit before the exact buffer is allocated and filled.
+fn inflateWS(input: u8[]) -> Result<Blob> {
+    limit = hDeflateLimit()
+    if input.len > limit { return failure("WebSocket message exceeds 16 MiB") }
+    data = heap(input.len + 4)
+    if input.len > 0 && !copyBytes(mut data, 0, input, 0, input.len) {
+        return failure("invalid compressed WebSocket message")
+    }
+    data[input.len] = 0
+    data[input.len + 1] = 0
+    data[input.len + 2] = 255
+    data[input.len + 3] = 255
+    st = array(1411)
+    lengths = bytes(320)
+    guess = input.len * 8 + 4096
+    if guess > limit { guess = limit }
+    out = heap(guess)
+    n = hDeflateRun(data, input.len, mut out, ~0, guess, mut st, mut lengths)
+    if n == 0 {
+        empty = heap(0)
+        return success(freeze(empty))
+    }
+    if n <= guess { return snapshot(out, 0, n) }
+    if n == ~0 || guess == limit { return hDeflateFailure(n) }
+    ring = heap(32768)
+    total = hDeflateRun(data, input.len, mut ring, 32767, limit, mut st, mut lengths)
+    if total > limit { return hDeflateFailure(total) }
+    exact = heap(total)
+    n = hDeflateRun(data, input.len, mut exact, ~0, total, mut st, mut lengths)
+    if n != total { return hDeflateFailure(~0) }
+    return success(freeze(exact))
+}

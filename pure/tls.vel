@@ -1,0 +1,817 @@
+// TLS 1.3 handshake messages for AES-128-GCM/SHA-256, X25519 and signed certificates.
+// The transport supplies exactly one handshake message with its four-byte
+// header. Never include a record header or QUIC frame in the transcript.
+// Start each connection with a fresh, zeroed heap(131072). A failed
+// transition poisons that state. Never reuse it for another connection.
+import linuxsys
+import sha256
+import hkdf
+import x25519
+import ed25519
+import hello
+import helloread
+import tickets
+import sock
+import cert
+import p384
+import certnames
+import chain
+import p256
+import rsa
+
+// The first 129920 bytes contain the exact handshake transcript. The final
+// 1152 hold phase, transcript and transport parameter lengths, key slots and
+// the client's original ALPN. Keeping the transcript at zero permits hashing
+// the used prefix directly without copying it between handshake steps.
+fn base() -> u64 { return 129920 }
+
+fn equal(a: u8[], at: u64, b: u8[], n: u64) -> bool {
+    if at > a.len || n > a.len - at || n > b.len { return false }
+    diff = 0
+    for i in 0..n { diff = diff | (a[at + i] ^ b[i]) }
+    return diff == 0
+}
+
+fn length(data: u8[], at: u64) -> u64 {
+    if at > data.len || data.len - at < 3 { return ~0 }
+    return data[at] * 65536 + data[at + 1] * 256 + data[at + 2]
+}
+
+fn put24(mut data: u8[], at: u64, n: u64) {
+    data[at] = (n >> 16) & 255
+    data[at + 1] = (n >> 8) & 255
+    data[at + 2] = n & 255
+}
+
+fn messageType(data: u8[], n: u64, kind: u64) -> bool {
+    return n >= 4 && n <= data.len && data[0] == kind && length(data, 1) == n - 4
+}
+
+fn append(mut state: u8[], data: u8[], n: u64) -> bool {
+    if state.len != 131072 || n < 4 || n > data.len || length(data, 1) != n - 4 { return false }
+    used = length(state, base() + 1)
+    if used > base() || n > base() - used || !linuxsys.copy(mut state, used, data, 0, n) { return false }
+    put24(mut state, base() + 1, used + n)
+    return true
+}
+
+fn transcript(state: u8[], mut digest: u8[]) -> bool {
+    if state.len != 131072 { return false }
+    n = length(state, base() + 1)
+    return n <= base() && sha256.hash(state, n, mut digest)
+}
+
+fn begin(mut state: u8[], expected: u64) -> bool {
+    if state.len != 131072 { return false }
+    phase = state[base()]
+    state[base()] = 255
+    return phase == expected
+}
+
+fn parameters(mut state: u8[], n: u64, capacity: u64) -> bool {
+    if state.len != 131072 || n > 4096 || n > capacity || (n > 0) != (state[base() + 6] != 0) { return false }
+    state[base() + 4] = n >> 8
+    state[base() + 5] = n & 255
+    return true
+}
+
+fn paramSize(state: u8[]) -> u64 {
+    if state.len != 131072 || state[base()] == 255 { return 0 }
+    return state[base() + 4] * 256 + state[base() + 5]
+}
+
+// Slots 1..7 contain the client ephemeral scalar, master secret, client
+// and server handshake secrets, client and server application secrets and
+// the pinned leaf's verification key. No borrowed key survives a call.
+fn save(mut state: u8[], slot: u64, data: u8[]) -> bool {
+    return slot >= 1 && slot <= 7 && linuxsys.copy(mut state, base() + 32 * slot, data, 0, 32)
+}
+
+fn load(state: u8[], slot: u64, mut data: u8[]) -> bool {
+    return slot >= 1 && slot <= 7 && linuxsys.copy(mut data, 0, state, base() + 32 * slot, 32)
+}
+
+fn secret(state: u8[], server: bool, app: bool, mut out: u8[]) -> bool {
+    if state.len != 131072 { return false }
+    phase = state[base()]
+    if phase < 2 || phase > 7 || (app && phase < 6) { return false }
+    slot = 3
+    if app { slot = 5 }
+    if server { slot = slot + 1 }
+    return load(state, slot, mut out)
+}
+
+// RFC 8446 section 7.1 including PSK with ephemeral DHE. The context of
+// "derived" is Hash(""), while Extract receives a full zero hash-length
+// string at each missing input. The first transcript ends at ServerHello.
+fn schedule(mut state: u8[], shared: u8[], digest: u8[]) -> bool {
+    if state.len != 131072 || shared.len < 32 || digest.len < 32 { return false }
+    zero = bytes(32)
+    emptyHash = bytes(32)
+    early = bytes(32)
+    salt = bytes(32)
+    hs = bytes(32)
+    result = bytes(32)
+    psk = bytes(32)
+    if state[base() + 12] == 1 {
+        if state[base() + 14] != 1 || !linuxsys.copy(mut psk, 0, state, base() + 1032, 32) { return false }
+    }
+    if !linuxsys.copy(mut state, base() + 1032, zero, 0, 32) ||
+        !sha256.hash(zero, 0, mut emptyHash) ||
+        !hkdf.hmac(zero, 32, psk, 32, mut early) ||
+        !hkdf.label(early, "derived", emptyHash, 32, mut salt, 32) ||
+        !hkdf.hmac(salt, 32, shared, 32, mut hs) { return false }
+    if !hkdf.label(hs, "c hs traffic", digest, 32, mut result, 32) || !save(mut state, 3, result) ||
+        !hkdf.label(hs, "s hs traffic", digest, 32, mut result, 32) || !save(mut state, 4, result) {
+        return false
+    }
+    return hkdf.label(hs, "derived", emptyHash, 32, mut salt, 32) &&
+        hkdf.hmac(salt, 32, zero, 32, mut result) && save(mut state, 2, result)
+}
+
+fn keys(mut state: u8[], scalar: u8[], peer: u8[]) -> bool {
+    shared = bytes(32)
+    digest = bytes(32)
+    return x25519.exchange(scalar, peer, mut shared) &&
+        transcript(state, mut digest) && schedule(mut state, shared, digest)
+}
+
+// Both application secrets bind the transcript *through* server Finished.
+// A server can construct this flight before authenticating client Finished.
+fn application(mut state: u8[]) -> bool {
+    master = bytes(32)
+    digest = bytes(32)
+    result = bytes(32)
+    zero = bytes(32)
+    return load(state, 2, mut master) && transcript(state, mut digest) &&
+        hkdf.label(master, "c ap traffic", digest, 32, mut result, 32) && save(mut state, 5, result) &&
+        hkdf.label(master, "s ap traffic", digest, 32, mut result, 32) && save(mut state, 6, result) &&
+        (state[base() + 11] == 1 || save(mut state, 2, zero))
+}
+
+// Advance only the named sender's application secret after its KeyUpdate
+// has been authenticated under the old keys. QUIC has a separate key phase.
+fn update(mut state: u8[], server: bool) -> bool {
+    if state.len != 131072 || state[base()] != 7 || state[base() + 6] != 0 { return false }
+    current = bytes(32)
+    next = bytes(32)
+    slot = 5
+    if server { slot = 6 }
+    return load(state, slot, mut current) &&
+        hkdf.label(current, "traffic upd", current, 0, mut next, 32) && save(mut state, slot, next)
+}
+
+fn finished(state: u8[], server: bool, mut out: u8[]) -> bool {
+    if out.len < 36 { return false }
+    slot = 3
+    if server { slot = 4 }
+    secret = bytes(32)
+    key = bytes(32)
+    digest = bytes(32)
+    tag = bytes(32)
+    if !load(state, slot, mut secret) || !transcript(state, mut digest) ||
+        !hkdf.label(secret, "finished", secret, 0, mut key, 32) ||
+        !hkdf.hmac(key, 32, digest, 32, mut tag) { return false }
+    out[0] = 20
+    put24(mut out, 1, 32)
+    return linuxsys.copy(mut out, 4, tag, 0, 32)
+}
+
+fn checkFinished(state: u8[], server: bool, message: u8[], n: u64) -> bool {
+    expected = bytes(36)
+    return n == 36 && finished(state, server, mut expected) && equal(message, 0, expected, 36)
+}
+
+// RFC 8446 section 4.4.3. The separator is a NUL octet, never part of a
+// Vela string. CertificateVerify covers the transcript through Certificate.
+fn signatureInput(state: u8[], mut out: u8[]) -> bool {
+    return roleInput(state, true, mut out)
+}
+
+fn roleInput(state: u8[], server: bool, mut out: u8[]) -> bool {
+    label = "TLS 1.3, server CertificateVerify"
+    if !server { label = "TLS 1.3, client CertificateVerify" }
+    if out.len < 130 || label.len != 33 { return false }
+    for i in 0..64 { out[i] = 32 }
+    for i in 0..label.len { out[64 + i] = label[i] }
+    out[97] = 0
+    digest = bytes(32)
+    return transcript(state, mut digest) && linuxsys.copy(mut out, 98, digest, 0, 32)
+}
+
+fn sign(state: u8[], seed: u8[], mut out: u8[]) -> u64 {
+    return signFor(state, seed, false, mut out)
+}
+
+fn signFor(state: u8[], seed: u8[], ec: bool, mut out: u8[]) -> u64 {
+    return signForRole(state, seed, ec, true, mut out)
+}
+
+fn signForRole(state: u8[], seed: u8[], ec: bool, server: bool, mut out: u8[]) -> u64 {
+    scheme = 2055
+    if ec { scheme = 1027 }
+    if seed.len == 48 { scheme = 1283 }
+    else if seed.len > 32 { scheme = 2052 }
+    return signScheme(state, seed, scheme, server, mut out)
+}
+
+// CertificateVerify uses a single signature over the role-specific
+// context and transcript. PKCS #1 v1.5 is never valid here in TLS 1.3.
+fn signScheme(state: u8[], seed: u8[], scheme: u64, server: bool, mut out: u8[]) -> u64 {
+    input = bytes(130)
+    signature = bytes(512)
+    if out.len < 8 || !roleInput(state, server, mut input) { return 0 }
+    size = 0
+    if scheme >= 2052 && scheme <= 2054 {
+        size = rsa.sign(seed, input, 130, scheme, mut signature)
+    } else if scheme == 1027 {
+        size = p256.sign(seed, input, 130, mut signature)
+    } else if scheme == 1283 {
+        size = p384.sign(seed, input, 130, mut signature)
+    } else if scheme == 2055 && ed25519.sign(seed, input, 130, mut signature) {
+        size = 64
+    }
+    if size == 0 || !linuxsys.copy(mut out, 8, signature, 0, size) { return 0 }
+    out[0] = 15
+    put24(mut out, 1, size + 4)
+    out[4] = scheme >> 8
+    out[5] = scheme & 255
+    out[6] = size >> 8
+    out[7] = size & 255
+    return size + 8
+}
+
+fn verify(state: u8[], message: u8[], n: u64) -> bool {
+    return verifyRole(state, message, n, true)
+}
+
+fn verifyRole(state: u8[], message: u8[], n: u64, server: bool) -> bool {
+    if state.len != 131072 { return false }
+    if state[base() + 8] == 3 {
+        if n <= 8 || n > 112 || !messageType(message, n, 15) ||
+            helloread.be16(message, 4) != 1283 || helloread.be16(message, 6) != n - 8 { return false }
+        input = bytes(130)
+        proof = bytes(104)
+        point = bytes(97)
+        return roleInput(state, server, mut input) &&
+            linuxsys.copy(mut point, 0, state, base() + 512, 97) &&
+            linuxsys.copy(mut proof, 0, message, 8, n - 8) &&
+            p384.verify(point, input, 130, proof, n - 8, 1283)
+    }
+    if state[base() + 8] == 2 {
+        if n <= 8 || n > 520 || !messageType(message, n, 15) ||
+            message[4] != 8 || message[5] < 4 || message[5] > 6 ||
+            helloread.be16(message, 6) != n - 8 { return false }
+        input = bytes(130)
+        proof = bytes(512)
+        modulus = bytes(520)
+        return roleInput(state, server, mut input) &&
+            linuxsys.copy(mut modulus, 0, state, base() + 512, 520) &&
+            linuxsys.copy(mut proof, 0, message, 8, n - 8) &&
+            rsa.verify(modulus, input, 130, proof, n - 8, helloread.be16(message, 4))
+    }
+    if state[base() + 8] == 1 {
+        if n <= 8 || n > 80 || !messageType(message, n, 15) ||
+            message[4] != 4 || message[5] != 3 || message[6] != 0 || message[7] != n - 8 { return false }
+        payload = bytes(130)
+        ec = bytes(65)
+        sig = bytes(72)
+        return roleInput(state, server, mut payload) && linuxsys.copy(mut ec, 0, state, base() + 512, 65) &&
+            linuxsys.copy(mut sig, 0, message, 8, n - 8) && p256.verify(ec, payload, 130, sig, n - 8)
+    }
+    if n != 72 || !messageType(message, n, 15) ||
+        message[4] != 8 || message[5] != 7 || message[6] != 0 || message[7] != 64 { return false }
+    data = bytes(130)
+    key = bytes(32)
+    signature = bytes(64)
+    return roleInput(state, server, mut data) && load(state, 7, mut key) &&
+        linuxsys.copy(mut signature, 0, message, 8, 64) && ed25519.verify(key, data, 130, signature)
+}
+
+// A local identity is an ordered, concatenated DER chain, leaf first.
+// Each TLS 1.3 CertificateEntry has a three-byte length and its own empty
+// extensions vector. A single certificate follows the same code path.
+fn certificate(der: u8[], n: u64, mut out: u8[]) -> u64 {
+    if n == 0 || n > 16384 || n > der.len || out.len < 8 { return 0 }
+    start = 0
+    pos = 8
+    count = 0
+    while start < n {
+        entry = cert.field(der, start, n, 48)
+        if entry.end <= start || count >= 10 { return 0 }
+        size = entry.end - start
+        if size + 5 > out.len - pos || !linuxsys.copy(mut out, pos + 3, der, start, size) { return 0 }
+        put24(mut out, pos, size)
+        pos = pos + size + 5
+        out[pos - 2] = 0
+        out[pos - 1] = 0
+        start = entry.end
+        count = count + 1
+    }
+    out[0] = 11
+    put24(mut out, 1, pos - 4)
+    out[4] = 0
+    put24(mut out, 5, pos - 8)
+    return pos
+}
+
+fn pinned(mut state: u8[], message: u8[], n: u64, host: string, pin: u8[]) -> bool {
+    return authenticate(mut state, message, n, host, pin, false)
+}
+
+// Both Certificate messages have an empty request context. No certificate
+// extensions were requested. Never add peer entries to the local store.
+fn authenticate(mut state: u8[], message: u8[], n: u64, host: string, pin: u8[], client: bool) -> bool {
+    if state.len != 131072 || pin.len < 32 || n < 14 || n > 65536 || !messageType(message, n, 11) ||
+        message[4] != 0 || length(message, 5) != n - 8 { return false }
+    i = 8
+    peers = heap(n)
+    used = 0
+    count = 0
+    while i < n {
+        if n - i < 6 || count >= 10 { return false }
+        size = length(message, i)
+        if size == 0 || size > 16384 || size > n - i - 5 { return false }
+        entry = cert.field(message, i + 3, i + 3 + size, 48)
+        if entry.end != i + 3 + size { return false }
+        if i != 8 {
+            if !linuxsys.copy(mut peers, used, message, i + 3, size) { return false }
+            used = used + size
+        }
+        i = i + size + 5
+        count = count + 1
+        if message[i - 1] != 0 || message[i - 2] != 0 { return false }
+    }
+    dn = length(message, 8)
+    der = heap(dn)
+    if !linuxsys.copy(mut der, 0, message, 11, dn) { return false }
+    now = cert.utcNow()
+    if pin.len == 32 {
+        digest = bytes(32)
+        if client || !sha256.hash(der, dn, mut digest) || !equal(digest, 0, pin, 32) ||
+            !certnames.valid(der, dn, host, now) { return false }
+    } else if !chain.path(der, peers, used, pin, host, now, client) { return false }
+    return peerKey(mut state, der, dn)
+}
+
+fn peerKey(mut state: u8[], der: u8[], dn: u64) -> bool {
+    if state.len != 131072 { return false }
+    key = bytes(32)
+    ec = bytes(65)
+    if cert.p256Key(der, dn, mut ec) {
+        state[base() + 8] = 1
+        return linuxsys.copy(mut state, base() + 512, ec, 0, 65)
+    }
+    wide = bytes(97)
+    if p384.publicKey(der, dn, mut wide) {
+        state[base() + 8] = 3
+        return linuxsys.copy(mut state, base() + 512, wide, 0, 97)
+    }
+    state[base() + 8] = 0
+    if cert.publicKey(der, dn, mut key) { return save(mut state, 7, key) }
+    modulus = bytes(520)
+    state[base() + 8] = 2
+    return rsa.publicKey(der, dn, mut modulus) && linuxsys.copy(mut state, base() + 512, modulus, 0, 520)
+}
+
+fn identityScheme(seed: u8[], der: u8[], dn: u64) -> u64 {
+    if seed.len == 48 { return 1283 }
+    if seed.len > 32 { return 2052 }
+    point = bytes(65)
+    leaf = cert.field(der, 0, dn, 48)
+    if cert.p256Key(der, leaf.end, mut point) { return 1027 }
+    return 2055
+}
+
+fn keyMatches(seed: u8[], der: u8[], size: u64) -> bool {
+    leaf = cert.field(der, 0, size, 48)
+    dn = leaf.end
+    if dn == 0 || dn > 16384 { return false }
+    if seed.len == 48 {
+        wide = bytes(97)
+        expectedPoint = bytes(97)
+        return p384.publicKey(der, dn, mut wide) && p384.derive(seed, mut expectedPoint) &&
+            equal(wide, 0, expectedPoint, 97)
+    }
+    if seed.len > 32 {
+        modulus = bytes(520)
+        derived = bytes(520)
+        return rsa.publicKey(der, dn, mut modulus) && rsa.privateKey(seed, mut derived) &&
+            equal(modulus, 0, derived, 520)
+    }
+    if seed.len != 32 { return false }
+    ec = bytes(65)
+    if cert.p256Key(der, dn, mut ec) {
+        point = bytes(65)
+        return p256.publicKey(seed, mut point) && equal(ec, 0, point, 65)
+    }
+    key = bytes(32)
+    expected = bytes(32)
+    return cert.publicKey(der, dn, mut key) && ed25519.publicKey(seed, mut expected) &&
+        equal(key, 0, expected, 32)
+}
+
+fn fresh(mut random: u8[], mut scalar: u8[], mut public: u8[]) -> bool {
+    generator = bytes(32)
+    generator[0] = 9
+    return random.len == 32 && scalar.len == 32 &&
+        linuxsys.osRandom(mut random, 0) == 32 && linuxsys.osRandom(mut scalar, 0) == 32 &&
+        x25519.exchange(scalar, generator, mut public)
+}
+
+fn configure(mut state: u8[], alpn: string, params: u8[], pn: u64) -> bool {
+    if state.len != 131072 || alpn.len > 255 || pn > params.len || pn > 4096 { return false }
+    quic = helloread.isH3(alpn)
+    if (pn > 0) != quic { return false }
+    state[base() + 6] = 0
+    if quic { state[base() + 6] = 1 }
+    state[base() + 256] = alpn.len
+    for i in 0..alpn.len { state[base() + 257 + i] = alpn[i] }
+    return true
+}
+
+fn sameProtocol(state: u8[], alpn: string) -> bool {
+    if state.len != 131072 || alpn.len != state[base() + 256] { return false }
+    for i in 0..alpn.len {
+        if alpn[i] != state[base() + 257 + i] { return false }
+    }
+    return true
+}
+
+// QUIC resumption state. Byte 11 enables NewSessionTicket, 12 denotes
+// selected PSK, 13 accepted early data and 14 an offered PSK. Keep the
+// 32-byte PSK at 1032 and the early traffic secret at 1064, beyond all
+// certificate keys. Bytes 1096..1128 bind the lookup to the ClientHello
+// used by serverFlight. Every resumption performs a fresh X25519 exchange.
+fn earlyTraffic(state: u8[], mut out: u8[]) -> bool {
+    return state.len == 131072 && state[base() + 14] == 1 &&
+        linuxsys.copy(mut out, 0, state, base() + 1064, 32)
+}
+
+fn earlyAccepted(state: u8[]) -> bool {
+    return state.len == 131072 && state[base()] == 7 && state[base() + 13] == 1
+}
+
+fn offeredPsk(state: u8[]) -> bool {
+    return state.len == 131072 && state[base()] == 1 && state[base() + 14] == 1
+}
+
+fn resuming(state: u8[]) -> bool {
+    return state.len == 131072 && state[base() + 11] == 1 && state[base() + 12] == 1
+}
+
+fn preparePsk(mut state: u8[], psk: u8[], ch: u8[], n: u64) -> bool {
+    secret = bytes(32)
+    if !tickets.traffic(psk, ch, n, mut secret) ||
+        !linuxsys.copy(mut state, base() + 1032, psk, 0, 32) ||
+        !linuxsys.copy(mut state, base() + 1064, secret, 0, 32) { return false }
+    state[base() + 14] = 1
+    return true
+}
+
+fn clientTicket(mut state: u8[], host: string, params: u8[], pn: u64, cache: u8[],
+    resume: bool, mut out: u8[]) -> u64 {
+    n = clientHello(mut state, host, "h3", params, pn, mut out)
+    if n == 0 { return 0 }
+    state[base()] = 255
+    state[base() + 11] = 1
+    size = 0
+    // Key generation may cross a ticket expiry boundary. Decide at the
+    // final offer, using this same instant for the obfuscated age.
+    now = sock.now()
+    if resume && tickets.valid(cache, now) {
+        psk = bytes(32)
+        size = tickets.offerAt(cache, mut out, n, mut psk, now)
+        if size == 0 || !preparePsk(mut state, psk, out, size) { return 0 }
+    } else {
+        empty = bytes(1)
+        size = hello.pskOffer(mut out, n, empty, 0, 0)
+    }
+    put24(mut state, base() + 1, 0)
+    if size == 0 || !append(mut state, out, size) { return 0 }
+    state[base()] = 1
+    return size
+}
+
+// The listener must atomically consume the single-use cache record
+// before supplying it here. A missing record requests a full handshake.
+fn serverTicket(mut state: u8[], ch: u8[], n: u64, cache: u8[], permitEarly: bool) -> bool {
+    if state.len != 131072 || state[base()] != 0 || state[base() + 10] != 0 ||
+        state[base() + 11] != 0 { return false }
+    offer = helloread.offered(ch, n)
+    if !offer.modes { return true }
+    state[base() + 11] = 1
+    if !offer.early || offer.psk == 0 || cache.len != 512 { return true }
+    psk = bytes(32)
+    result = tickets.check(cache, ch, n, mut psk)
+    if result == 0 { return true }
+    state[base()] = 255
+    digest = bytes(32)
+    if result != 1 || !preparePsk(mut state, psk, ch, n) ||
+        !sha256.hash(ch, n, mut digest) || !linuxsys.copy(mut state, base() + 1096, digest, 0, 32) { return false }
+    state[base() + 12] = 1
+    if permitEarly { state[base() + 13] = 1 }
+    state[base()] = 0
+    return true
+}
+
+// Derive resumption_master_secret only after appending client Finished.
+// Replace the master secret immediately. Ordinary handshakes never retain it.
+fn completeTicket(mut state: u8[]) -> bool {
+    if state[base() + 11] == 0 { return true }
+    master = bytes(32)
+    digest = bytes(32)
+    resumption = bytes(32)
+    return state[base() + 6] == 1 && load(state, 2, mut master) &&
+        transcript(state, mut digest) &&
+        hkdf.label(master, "res master", digest, 32, mut resumption, 32) &&
+        save(mut state, 2, resumption)
+}
+
+fn resumptionSecret(state: u8[], mut out: u8[]) -> bool {
+    return state.len == 131072 && state[base()] == 7 && state[base() + 11] == 1 &&
+        state[base() + 10] == 0 && state[base() + 9] == 0 && load(state, 2, mut out)
+}
+
+// Client phases 1..5 expect ServerHello, EncryptedExtensions, Certificate,
+// CertificateVerify and Finished, in that exact order. No PSK, retry,
+// early data or client authentication is offered.
+fn clientHello(mut state: u8[], host: string, alpn: string, params: u8[], pn: u64, mut out: u8[]) -> u64 {
+    if !begin(mut state, 0) || !configure(mut state, alpn, params, pn) { return 0 }
+    random = bytes(32)
+    scalar = bytes(32)
+    public = bytes(32)
+    if !fresh(mut random, mut scalar, mut public) || !save(mut state, 1, scalar) { return 0 }
+    state[base() + 7] = 0
+    reference = bytes(253)
+    kind = certnames.reference(host, mut reference)
+    if kind == 0 { return 0 }
+    // TLS server_name carries DNS labels only. IP literals are authenticated
+    // against the subjectAltName iPAddress entry without sending an SNI.
+    n = 0
+    if kind == 130 {
+        state[base() + 7] = 1
+        n = hello.offer(random, public, host, alpn, params, pn, true, mut out)
+    } else {
+        n = hello.offer(random, public, "", alpn, params, pn, true, mut out)
+    }
+    if !append(mut state, out, n) { return 0 }
+    state[base()] = 1
+    return n
+}
+
+fn clientServerHello(mut state: u8[], message: u8[], n: u64) -> bool {
+    peer = bytes(32)
+    scalar = bytes(32)
+    zero = bytes(32)
+    choice = array(1)
+    if !begin(mut state, 1) || !messageType(message, n, 2) ||
+        !helloread.serverChoice(message, n, mut peer, state[base() + 14] == 1, mut choice) ||
+        !append(mut state, message, n) { return false }
+    state[base() + 12] = choice[0]
+    if !load(state, 1, mut scalar) || !save(mut state, 1, zero) ||
+        !keys(mut state, scalar, peer) { return false }
+    state[base()] = 2
+    return true
+}
+
+// Return 1 while awaiting another message, 36 with the client Finished,
+// or 0 on failure. The caller must send Finished under the handshake keys.
+fn clientFlight(mut state: u8[], message: u8[], n: u64, alpn: string, host: string, pin: u8[],
+                mut peerParams: u8[], mut out: u8[]) -> u64 {
+    if state.len != 131072 { return 0 }
+    phase = state[base()]
+    state[base()] = 255
+    if pin.len < 32 || !sameProtocol(state, alpn) { return 0 }
+    if phase == 2 {
+        info = array(4)
+        if !messageType(message, n, 8) ||
+            !helloread.negotiated(message, n, alpn, mut peerParams, mut info, state[base() + 12] == 1) ||
+            info[2] > state[base() + 7] || !parameters(mut state, info[1], peerParams.len) { return 0 }
+        state[base() + 13] = info[3]
+    } else if phase == 3 {
+        if !pinned(mut state, message, n, host, pin) { return 0 }
+    } else if phase == 4 {
+        if !verify(state, message, n) { return 0 }
+    } else if phase == 5 {
+        if !checkFinished(state, true, message, n) { return 0 }
+    } else { return 0 }
+    if !append(mut state, message, n) { return 0 }
+    if phase == 5 {
+        if !application(mut state) || !finished(state, false, mut out) ||
+            !append(mut state, out, 36) || !completeTicket(mut state) { return 0 }
+        state[base()] = 7
+        return 36
+    }
+    state[base()] = phase + 1
+    if phase == 2 && state[base() + 12] == 1 { state[base()] = 5 }
+    return 1
+}
+
+fn emit(mut state: u8[], mut out: u8[], at: u64, message: u8[], n: u64) -> u64 {
+    if !linuxsys.copy(mut out, at, message, 0, n) || !append(mut state, message, n) { return 0 }
+    return at + n
+}
+
+// A resumed flight omits Certificate and CertificateVerify. The record
+// or QUIC layer uses info[0] to separate the two encryption levels.
+fn serverFlight(mut state: u8[], message: u8[], n: u64, alpn: string, params: u8[], pn: u64,
+                seed: u8[], der: u8[], dn: u64, mut peerParams: u8[], mut out: u8[], mut info: u64[]) -> u64 {
+    if !begin(mut state, 0) || info.len == 0 || seed.len < 32 || dn == 0 || dn > 16384 ||
+        dn > der.len || !configure(mut state, alpn, params, pn) || !messageType(message, n, 1) { return 0 }
+    peer = bytes(32)
+    session = bytes(32)
+    parsed = array(3)
+    scheme = identityScheme(seed, der, dn)
+    if !helloread.accepts(message, n, alpn, scheme, mut peer, mut session, mut peerParams, mut parsed) ||
+        parsed[0] > 32 || !parameters(mut state, parsed[1], peerParams.len) ||
+        !append(mut state, message, n) { return 0 }
+    resumed = state[base() + 12] == 1
+    if resumed {
+        digest = bytes(32)
+        if state[base() + 10] != 0 || !helloread.isH3(alpn) ||
+            !transcript(state, mut digest) || !equal(state, base() + 1096, digest, 32) { return 0 }
+    } else if !keyMatches(seed, der, dn) { return 0 }
+    random = bytes(32)
+    scalar = bytes(32)
+    public = bytes(32)
+    if !fresh(mut random, mut scalar, mut public) { return 0 }
+    part = heap(16384 + 58)
+    size = hello.server(random, public, session, parsed[0], mut part)
+    if resumed { size = hello.pskSelect(mut part, size, parsed[0]) }
+    pos = emit(mut state, mut out, 0, part, size)
+    if pos == 0 || !keys(mut state, scalar, peer) { return 0 }
+    split = pos
+    size = hello.extensions(alpn, params, pn, mut part)
+    if state[base() + 13] == 1 { size = hello.earlyAccept(mut part, size) }
+    pos = emit(mut state, mut out, pos, part, size)
+    if pos == 0 { return 0 }
+    if state[base() + 10] == 1 {
+        request = [13,0,0,27,0,0,24,0,13,0,20,0,18,8,7,4,3,5,3,8,4,8,5,8,6,4,1,5,1,6,1]
+        pos = emit(mut state, mut out, pos, request, request.len)
+        if pos == 0 { return 0 }
+    }
+    if !resumed {
+        size = certificate(der, dn, mut part)
+        pos = emit(mut state, mut out, pos, part, size)
+        if pos == 0 { return 0 }
+        size = signScheme(state, seed, parsed[2], true, mut part)
+        pos = emit(mut state, mut out, pos, part, size)
+        if pos == 0 { return 0 }
+    }
+    if !finished(state, true, mut part) { return 0 }
+    pos = emit(mut state, mut out, pos, part, 36)
+    if pos == 0 || !application(mut state) { return 0 }
+    info[0] = split
+    state[base()] = 6
+    return pos
+}
+
+fn serverFinished(mut state: u8[], message: u8[], n: u64) -> bool {
+    if !begin(mut state, 6) || (state[base() + 10] != 0 && state[base() + 10] != 3) ||
+        !checkFinished(state, false, message, n) ||
+        !append(mut state, message, n) || !completeTicket(mut state) { return false }
+    state[base()] = 7
+    return true
+}
+
+// An initial CertificateRequest always has an empty request context and a
+// signature_algorithms extension. A nonzero mask records the request even
+// when none of the proposed signing schemes are supported by this client.
+fn requestedAlgorithms(message: u8[], n: u64) -> u64 {
+    if n < 7 || !messageType(message, n, 13) || message[4] != 0 ||
+        helloread.be16(message, 5) != n - 7 { return 0 }
+    seen = array(64)
+    count = 0
+    mask = 0
+    i = 7
+    while i < n {
+        if n - i < 4 { return 0 }
+        kind = helloread.be16(message, i)
+        end = i + 4 + helloread.be16(message, i + 2)
+        i = i + 4
+        if end > n || !helloread.remember(mut seen, count, kind) { return 0 }
+        count = count + 1
+        if kind == 13 || kind == 50 {
+            if !helloread.list16(message, i, end) { return 0 }
+            if kind == 13 {
+                mask = 1
+                if helloread.hasPair(message, i + 2, end, 8, 7) { mask = mask | 2 }
+                if helloread.hasPair(message, i + 2, end, 4, 3) { mask = mask | 4 }
+                if helloread.hasPair(message, i + 2, end, 8, 4) { mask = mask | 8 }
+                if helloread.hasPair(message, i + 2, end, 8, 5) { mask = mask | 16 }
+                if helloread.hasPair(message, i + 2, end, 8, 6) { mask = mask | 32 }
+                if helloread.hasPair(message, i + 2, end, 5, 3) { mask = mask | 64 }
+            }
+        } else if kind == 47 {
+            if end - i < 5 || helloread.be16(message, i) != end - i - 2 { return 0 }
+            i = i + 2
+            while i < end {
+                if end - i < 2 { return 0 }
+                length = helloread.be16(message, i)
+                if length == 0 || length > end - i - 2 { return 0 }
+                i = i + 2 + length
+            }
+        } else if kind == 0 || kind == 10 || kind == 16 || kind == 41 || kind == 42 ||
+            kind == 43 || kind == 44 || kind == 45 || kind == 49 || kind == 51 || kind == 57 { return 0 }
+        i = end
+    }
+    return mask
+}
+
+// Derive application secrets through the verified server Finished. The
+// client's Certificate and CertificateVerify enter only the transcript for
+// the client's Finished. A client with no identity sends an empty list.
+fn clientCredentials(mut state: u8[], seed: u8[], der: u8[], mask: u64, mut out: u8[]) -> u64 {
+    if !application(mut state) { return 0 }
+    part = heap(16384 + 58)
+    pos = 0
+    if der.len == 0 && seed.len == 0 {
+        empty = [11,0,0,4,0,0,0,0]
+        pos = emit(mut state, mut out, 0, empty, empty.len)
+    } else {
+        scheme = identityScheme(seed, der, der.len)
+        if scheme == 2052 && (mask & 8) == 0 {
+            if (mask & 16) != 0 { scheme = 2053 }
+            else if (mask & 32) != 0 { scheme = 2054 }
+            else { return 0 }
+        }
+        if (scheme == 1027 && (mask & 4) == 0) || (scheme == 2055 && (mask & 2) == 0) ||
+            (scheme == 1283 && (mask & 64) == 0) ||
+            !keyMatches(seed, der, der.len) { return 0 }
+        size = certificate(der, der.len, mut part)
+        pos = emit(mut state, mut out, 0, part, size)
+        if pos == 0 { return 0 }
+        size = signScheme(state, seed, scheme, false, mut part)
+        pos = emit(mut state, mut out, pos, part, size)
+    }
+    if pos == 0 || !finished(state, false, mut part) { return 0 }
+    return emit(mut state, mut out, pos, part, 36)
+}
+
+fn clientFlightAuth(mut state: u8[], message: u8[], n: u64, alpn: string, host: string, pin: u8[],
+                    mut peerParams: u8[], mut out: u8[], seed: u8[], der: u8[]) -> u64 {
+    if state.len != 131072 { return 0 }
+    phase = state[base()]
+    mask = state[base() + 9]
+    if phase == 3 && n > 0 && message.len > 0 && message[0] == 13 {
+        state[base()] = 255
+        if mask != 0 || !sameProtocol(state, alpn) { return 0 }
+        algorithms = requestedAlgorithms(message, n)
+        if algorithms == 0 || !append(mut state, message, n) { return 0 }
+        // Client-authenticated connections cannot issue a resumable ticket.
+        state[base() + 11] = 0
+        state[base() + 9] = algorithms
+        state[base()] = 3
+        return 1
+    }
+    if phase == 5 && mask != 0 {
+        state[base()] = 255
+        if !sameProtocol(state, alpn) || !checkFinished(state, true, message, n) ||
+            !append(mut state, message, n) { return 0 }
+        sent = clientCredentials(mut state, seed, der, mask, mut out)
+        if sent == 0 { return 0 }
+        state[base()] = 7
+        return sent
+    }
+    return clientFlight(mut state, message, n, alpn, host, pin, mut peerParams, mut out)
+}
+
+// Server-side authentication is opt-in before creating the first flight.
+// The unauthenticated serverFinished entry point cannot satisfy an
+// outstanding request for a client identity.
+fn requestClientIdentity(mut state: u8[]) -> bool {
+    if state.len != 131072 || state[base()] != 0 { return false }
+    state[base() + 10] = 1
+    return true
+}
+
+fn verifyClientCertificate(mut state: u8[], message: u8[], n: u64, issuer: u8[],
+                           mut peerDer: u8[]) -> bool {
+    if !authenticate(mut state, message, n, "", issuer, true) { return false }
+    size = length(message, 8)
+    if !linuxsys.copy(mut peerDer, 3, message, 11, size) { return false }
+    put24(mut peerDer, 0, size)
+    return true
+}
+
+// Return 1 while another client message is expected, 2 after Finished.
+// The transport exposes peerDer only on a fully authenticated connection.
+fn serverAuthMessage(mut state: u8[], message: u8[], n: u64, issuer: u8[], mut peerDer: u8[]) -> u64 {
+    if state.len != 131072 { return 0 }
+    step = state[base() + 10]
+    if (step == 0 && issuer.len == 0) || (step == 3 && issuer.len != 0) {
+        if serverFinished(mut state, message, n) { return 2 }
+        return 0
+    }
+    if !begin(mut state, 6) || issuer.len == 0 { return 0 }
+    if step == 1 {
+        if !verifyClientCertificate(mut state, message, n, issuer, mut peerDer) { return 0 }
+    } else if step == 2 {
+        if !verifyRole(state, message, n, false) { return 0 }
+    } else { return 0 }
+    if !append(mut state, message, n) { return 0 }
+    state[base() + 10] = step + 1
+    state[base()] = 6
+    return 1
+}

@@ -1,0 +1,283 @@
+import gcm
+
+// Known answers from McGrew and Viega, "The Galois/Counter Mode of Operation
+// (GCM)", test cases 1 to 4 (AES-128, 96-bit IV), the vectors that accompany
+// NIST SP 800-38D. Each hex line below is one 16-byte row of that listing.
+
+fn nibble(c: u64) -> u64 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    return 16
+}
+
+// Decode lowercase hex text into out[at..].
+fn put(mut out: u8[], at: u64, text: string) {
+    if (text.len % 2) != 0 || at > out.len || text.len / 2 > out.len - at { fail("hex vector size") }
+    for i in 0..text.len / 2 {
+        high = nibble(text[2 * i])
+        low = nibble(text[2 * i + 1])
+        if high > 15 || low > 15 { fail("hex vector digit") }
+        out[at + i] = high * 16 + low
+    }
+}
+
+fn zeroed(mut data: u8[]) {
+    for i in 0..data.len {
+        data[i] = 0
+    }
+}
+
+fn filled(mut data: u8[], value: u64) {
+    for i in 0..data.len {
+        data[i] = value
+    }
+}
+
+// True when every byte of data from at onward equals value.
+fn untouched(data: u8[], at: u64, value: u64) -> bool {
+    for i in at..data.len {
+        if data[i] != value { return false }
+    }
+    return true
+}
+
+// True when a[at..at + n] equals b[0..n].
+fn same(a: u8[], at: u64, b: u8[], n: u64) -> bool {
+    if at > a.len || n > a.len - at || n > b.len { return false }
+    for i in 0..n {
+        if a[at + i] != b[i] { return false }
+    }
+    return true
+}
+
+// Seal and require ciphertext || tag to equal expect[0..n + 16] with no byte
+// written past it.
+fn sealsTo(key: u8[], nonce: u8[], aad: u8[], an: u64, plain: u8[], n: u64, expect: u8[]) -> bool {
+    out = bytes(96)
+    filled(mut out, 170)
+    if !gcm.seal(key, nonce, aad, an, plain, n, mut out) { return false }
+    return same(out, 0, expect, n + 16) && untouched(out, n + 16, 170)
+}
+
+// Open sealed[0..total] and require plain[0..total - 16] with no byte written
+// past it.
+fn opensTo(key: u8[], nonce: u8[], aad: u8[], an: u64, sealed: u8[], total: u64, plain: u8[]) -> bool {
+    out = bytes(96)
+    filled(mut out, 170)
+    if !gcm.open(key, nonce, aad, an, sealed, total, mut out) { return false }
+    return same(out, 0, plain, total - 16) && untouched(out, total - 16, 170)
+}
+
+// Require open to fail and to leave a sentinel-filled output alone.
+fn rejects(key: u8[], nonce: u8[], aad: u8[], an: u64, sealed: u8[], total: u64) -> bool {
+    out = bytes(96)
+    filled(mut out, 170)
+    if gcm.open(key, nonce, aad, an, sealed, total, mut out) { return false }
+    return untouched(out, 0, 170)
+}
+
+fn main() {
+    zeroKeyCases()
+    feffeKeyCases()
+    lengthLimits()
+    longestInputs()
+}
+
+// Test cases 1 and 2: zero key, zero IV and no AAD.
+fn zeroKeyCases() {
+    key = bytes(16)
+    nonce = bytes(12)
+    aad = bytes(1)
+    empty = bytes(1)
+    zeroed(mut key)
+    zeroed(mut nonce)
+    zeroed(mut aad)
+    zeroed(mut empty)
+
+    // Test case 1: empty plaintext, so the output is the tag alone.
+    one = bytes(16)
+    put(mut one, 0, "58e2fccefa7e3061367f1d57a4e7455a")
+    if !sealsTo(key, nonce, aad, 0, empty, 0, one) { fail("test case 1 seal") }
+    if !opensTo(key, nonce, aad, 0, one, 16, empty) { fail("test case 1 open") }
+    one[0] = one[0] ^ 128
+    if !rejects(key, nonce, aad, 0, one, 16) { fail("test case 1 with a flipped tag bit") }
+    one[0] = one[0] ^ 128
+
+    // Test case 2: one zero block.
+    plain = bytes(16)
+    zeroed(mut plain)
+    two = bytes(32)
+    put(mut two, 0, "0388dace60b6a392f328c2b971b2fe78")
+    put(mut two, 16, "ab6e47d42cec13bdf53a67b21257bddf")
+    if !sealsTo(key, nonce, aad, 0, plain, 16, two) { fail("test case 2 seal") }
+    if !opensTo(key, nonce, aad, 0, two, 32, plain) { fail("test case 2 open") }
+    two[7] = two[7] ^ 1
+    if !rejects(key, nonce, aad, 0, two, 32) { fail("test case 2 with a flipped ciphertext bit") }
+    two[7] = two[7] ^ 1
+    two[31] = two[31] ^ 1
+    if !rejects(key, nonce, aad, 0, two, 32) { fail("test case 2 with a flipped tag bit") }
+    two[31] = two[31] ^ 1
+
+    // Test case 1's tag does not authenticate one byte of AAD.
+    if !rejects(key, nonce, aad, 1, one, 16) { fail("test case 1 with unexpected AAD") }
+
+    // Outputs that are one byte too small are refused and left untouched.
+    short = bytes(31)
+    filled(mut short, 170)
+    if gcm.seal(key, nonce, aad, 0, plain, 16, mut short) { fail("seal into 31 bytes") }
+    if !untouched(short, 0, 170) { fail("refused seal wrote output") }
+    narrow = bytes(15)
+    filled(mut narrow, 170)
+    if gcm.open(key, nonce, aad, 0, two, 32, mut narrow) { fail("open into 15 bytes") }
+    if !untouched(narrow, 0, 170) { fail("refused open wrote output") }
+
+    // Inputs shorter than a tag.
+    if !rejects(key, nonce, aad, 0, two, 15) { fail("open of 15 bytes") }
+    if !rejects(key, nonce, aad, 0, two, 0) { fail("open of 0 bytes") }
+}
+
+// Test cases 3 and 4: key feffe992..., IV cafebabefacedbaddecaf888.
+fn feffeKeyCases() {
+    key = bytes(16)
+    put(mut key, 0, "feffe9928665731c6d6a8f9467308308")
+    nonce = bytes(12)
+    put(mut nonce, 0, "cafebabefacedbaddecaf888")
+    plain = bytes(64)
+    put(mut plain, 0, "d9313225f88406e5a55909c5aff5269a")
+    put(mut plain, 16, "86a7a9531534f7da2e4c303d8a318a72")
+    put(mut plain, 32, "1c3c0c95956809532fcf0e2449a6b525")
+    put(mut plain, 48, "b16aedf5aa0de657ba637b391aafd255")
+    none = bytes(1)
+    zeroed(mut none)
+
+    // Test case 3: four whole blocks and no AAD.
+    three = bytes(80)
+    put(mut three, 0, "42831ec2217774244b7221b784d0d49c")
+    put(mut three, 16, "e3aa212f2c02a4e035c17e2329aca12e")
+    put(mut three, 32, "21d514b25466931c7d8f6a5aac84aa05")
+    put(mut three, 48, "1ba30b396a0aac973d58e091473f5985")
+    put(mut three, 64, "4d5c2af327cd64a62cf35abd2ba6fab4")
+    if !sealsTo(key, nonce, none, 0, plain, 64, three) { fail("test case 3 seal") }
+    if !opensTo(key, nonce, none, 0, three, 80, plain) { fail("test case 3 open") }
+
+    // Test case 4: the first 60 plaintext bytes, a partial final block, and
+    // 20 bytes of AAD.
+    aad = bytes(20)
+    put(mut aad, 0, "feedfacedeadbeeffeedfacedeadbeef")
+    put(mut aad, 16, "abaddad2")
+    four = bytes(76)
+    put(mut four, 0, "42831ec2217774244b7221b784d0d49c")
+    put(mut four, 16, "e3aa212f2c02a4e035c17e2329aca12e")
+    put(mut four, 32, "21d514b25466931c7d8f6a5aac84aa05")
+    put(mut four, 48, "1ba30b396a0aac973d58e091")
+    put(mut four, 60, "5bc94fbc3221a5db94fae95ae7121a47")
+    if !sealsTo(key, nonce, aad, 20, plain, 60, four) { fail("test case 4 seal") }
+    if !opensTo(key, nonce, aad, 20, four, 76, plain) { fail("test case 4 open") }
+
+    // Any changed ciphertext, tag or AAD byte fails without output.
+    four[0] = four[0] ^ 1
+    if !rejects(key, nonce, aad, 20, four, 76) { fail("test case 4 first ciphertext byte") }
+    four[0] = four[0] ^ 1
+    four[59] = four[59] ^ 128
+    if !rejects(key, nonce, aad, 20, four, 76) { fail("test case 4 last ciphertext byte") }
+    four[59] = four[59] ^ 128
+    four[60] = four[60] ^ 1
+    if !rejects(key, nonce, aad, 20, four, 76) { fail("test case 4 first tag byte") }
+    four[60] = four[60] ^ 1
+    four[75] = four[75] ^ 128
+    if !rejects(key, nonce, aad, 20, four, 76) { fail("test case 4 last tag byte") }
+    four[75] = four[75] ^ 128
+    aad[19] = aad[19] ^ 1
+    if !rejects(key, nonce, aad, 20, four, 76) { fail("test case 4 last AAD byte") }
+    aad[19] = aad[19] ^ 1
+    aad[0] = aad[0] ^ 128
+    if !rejects(key, nonce, aad, 20, four, 76) { fail("test case 4 first AAD byte") }
+    aad[0] = aad[0] ^ 128
+
+    // Wrong AAD length, missing AAD, truncation, nonce and key.
+    if !rejects(key, nonce, aad, 19, four, 76) { fail("test case 4 with 19 AAD bytes") }
+    if !rejects(key, nonce, none, 0, four, 76) { fail("test case 4 without AAD") }
+    if !rejects(key, nonce, aad, 20, four, 75) { fail("test case 4 truncated") }
+    if !rejects(key, nonce, aad, 20, three, 80) { fail("test case 3 under test case 4 AAD") }
+    nonce[11] = nonce[11] ^ 1
+    if !rejects(key, nonce, aad, 20, four, 76) { fail("test case 4 with another nonce") }
+    nonce[11] = nonce[11] ^ 1
+    key[0] = key[0] ^ 1
+    if !rejects(key, nonce, aad, 20, four, 76) { fail("test case 4 with another key") }
+    key[0] = key[0] ^ 1
+
+    // Every flip above was undone, so the original message still opens.
+    if !opensTo(key, nonce, aad, 20, four, 76, plain) { fail("test case 4 after restoring") }
+}
+
+// Counts beyond their buffers, oversize lengths and short keys or nonces.
+fn lengthLimits() {
+    key = bytes(16)
+    nonce = bytes(12)
+    small = bytes(32)
+    out = bytes(96)
+    zeroed(mut key)
+    zeroed(mut nonce)
+    zeroed(mut small)
+    big = heap(65_552)
+    bigOut = heap(65_552)
+    zeroed(mut big)
+    zeroed(mut bigOut)
+
+    if gcm.seal(key, nonce, small, 0, big, 65_536, mut bigOut) { fail("seal of 65536 bytes") }
+    if gcm.seal(key, nonce, big, 65_536, small, 0, mut out) { fail("seal with 65536 AAD bytes") }
+    if gcm.open(key, nonce, small, 0, big, 65_552, mut bigOut) { fail("open of 65536 bytes") }
+    if gcm.open(key, nonce, big, 65_536, small, 16, mut out) { fail("open with 65536 AAD bytes") }
+
+    if gcm.seal(key, nonce, small, 33, small, 0, mut out) { fail("seal AAD count beyond buffer") }
+    if gcm.seal(key, nonce, small, 0, small, 33, mut out) { fail("seal text count beyond buffer") }
+    if gcm.open(key, nonce, small, 0, small, 33, mut out) { fail("open count beyond buffer") }
+    if gcm.open(key, nonce, small, 33, small, 16, mut out) { fail("open AAD count beyond buffer") }
+
+    shortKey = bytes(15)
+    longKey = bytes(17)
+    if gcm.seal(longKey, nonce, small, 0, small, 0, mut out) { fail("truncated a long key") }
+    shortNonce = bytes(11)
+    longNonce = bytes(13)
+    if gcm.seal(key, longNonce, small, 0, small, 0, mut out) { fail("truncated a long nonce") }
+    zeroed(mut shortKey)
+    zeroed(mut shortNonce)
+    if gcm.seal(shortKey, nonce, small, 0, small, 0, mut out) { fail("seal with a 15-byte key") }
+    if gcm.seal(key, shortNonce, small, 0, small, 0, mut out) { fail("seal with an 11-byte nonce") }
+    if gcm.open(shortKey, nonce, small, 0, small, 16, mut out) { fail("open with a 15-byte key") }
+    if gcm.open(key, shortNonce, small, 0, small, 16, mut out) { fail("open with an 11-byte nonce") }
+}
+
+// The largest accepted text and AAD round trip. Under the zero key and IV of
+// test case 2 the first ciphertext block of zeros is that test's ciphertext.
+fn longestInputs() {
+    key = bytes(16)
+    nonce = bytes(12)
+    none = bytes(1)
+    zeroed(mut key)
+    zeroed(mut nonce)
+    zeroed(mut none)
+    plain = heap(65_535)
+    sealed = heap(65_551)
+    back = heap(65_535)
+    zeroed(mut plain)
+    filled(mut back, 170)
+
+    if !gcm.seal(key, nonce, none, 0, plain, 65_535, mut sealed) { fail("seal of 65535 bytes") }
+    first = bytes(16)
+    put(mut first, 0, "0388dace60b6a392f328c2b971b2fe78")
+    if !same(sealed, 0, first, 16) { fail("first block of a 65535-byte message") }
+    if !gcm.open(key, nonce, none, 0, sealed, 65_551, mut back) { fail("open of 65535 bytes") }
+    if !untouched(back, 0, 0) { fail("65535-byte round trip") }
+    sealed[65_550] = sealed[65_550] ^ 1
+    filled(mut back, 170)
+    if gcm.open(key, nonce, none, 0, sealed, 65_551, mut back) { fail("long message with a flipped tag") }
+    if !untouched(back, 0, 170) { fail("rejected long message wrote output") }
+
+    tag = bytes(16)
+    if !gcm.seal(key, nonce, plain, 65_535, none, 0, mut tag) { fail("seal with 65535 AAD bytes") }
+    if !gcm.open(key, nonce, plain, 65_535, tag, 16, mut back) { fail("open with 65535 AAD bytes") }
+    if !untouched(back, 0, 170) { fail("empty open wrote output") }
+    tag[0] = tag[0] ^ 1
+    if gcm.open(key, nonce, plain, 65_535, tag, 16, mut back) { fail("65535 AAD bytes with a flipped tag") }
+}

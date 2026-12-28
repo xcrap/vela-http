@@ -1,0 +1,131 @@
+// Lookup settings are local to a worker. Queueing a job or configuring
+// clientCA snapshots the policy with the corresponding trusted anchors.
+fn certificatePolicy() -> Result<u64> {
+    current = linuxsys.osCellGet(61)
+    if slotKind(current) == 8 { return success(current) }
+    id = slotNew(8)
+    if id == 0 { return failure("no available certificate policy") }
+    linuxsys.osCellSet(61, id)
+    return success(id)
+}
+
+// No ambient outbound requests. The public profile allows only public
+// IPv4 HTTP port 80. Private deployments name one exact numeric origin.
+fn certificateFetch(origin: string) -> Result {
+    mode = 0
+    ip = 0
+    port = 0
+    if origin == "public" { mode = 1 }
+    else if origin != "" {
+        url = hostURL(origin)?
+        name = url.host
+        ip = hDNSIPv4(name, 0, name.len)
+        if url.secure || ip == ~0 || ip >> 24 == 0 || ip >> 24 >= 224 ||
+            (origin != hcOrigin(url) && origin != hcOrigin(url) + "/" &&
+             origin != "http://" + hcAuthority(url, true) && origin != "http://" + hcAuthority(url, true) + "/") {
+            return failure("expected public or an exact numeric HTTP certificate origin")
+        }
+        port = url.port
+        mode = 2
+    }
+    id = certificatePolicy()?
+    slotSet(id, 1, mode)
+    slotSet(id, 2, ip)
+    slotSet(id, 3, port)
+    return success("")
+}
+
+fn crlBundle(path: string) -> Result<Blob> {
+    if path == "" {
+        empty = heap(0)
+        return success(freeze(empty))
+    }
+    if path.len > 4095 { return failure("invalid CRL path") }
+    for c in path { if c == 0 { return failure("invalid CRL path") } }
+    data = readPath(path, 1_048_576)?
+    out = byteVector()
+    pos = 0
+    count = 0
+    invalid = "expected a bundle of up to 32 DER or PEM X509 CRLs"
+    while pos < data.len {
+        if data[0] == 48 {
+            list = cert.field(data, pos, data.len, 48)
+            if list.end == 0 || list.end == list.data { return failure(invalid) }
+            for i in pos..list.end { push(mut out, data[i]) }
+            pos = list.end
+        } else if hPEMAt(data, pos, "-----BEGIN X509 CRL-----") {
+            inner = hPEMTrail(data, pos + 24)
+            if inner == hPEMNone() || inner >= data.len { return failure(invalid) }
+            end = inner
+            while end < data.len && hPEMArmorByte(data[end]) { end = end + 1 }
+            if end == data.len || (data[end - 1] != 10 && data[end - 1] != 13) ||
+                !hPEMAt(data, end, "-----END X509 CRL-----") { return failure(invalid) }
+            der = hPEMBase64(data, inner, end)?
+            list = cert.field(der, 0, der.len, 48)
+            if list.end != der.len || list.end == list.data { return failure(invalid) }
+            for i in 0..der.len { push(mut out, der[i]) }
+            pos = end + 22
+            while pos < data.len && (data[pos] == 10 || data[pos] == 13 || data[pos] == 32 || data[pos] == 9) {
+                pos = pos + 1
+            }
+        } else { return failure(invalid) }
+        count = count + 1
+        if count > 32 { return failure(invalid) }
+    }
+    if count == 0 { return failure(invalid) }
+    result = heap(out.len)
+    for i in 0..out.len { result[i] = out[i] }
+    return success(freeze(result))
+}
+
+fn revocation(mode: string, path: string) -> Result {
+    setting = 0
+    if mode == "required" { setting = 1 }
+    else if mode == "advertised" { setting = 2 }
+    else if mode != "off" || path != "" { return failure("expected required, advertised or off with an empty path") }
+    lists = crlBundle(path)?
+    id = certificatePolicy()?
+    slotSet(id, 0, setting)
+    slotSave(id, 0, lists)
+    return success("")
+}
+
+fn policyTrust(trusted: Blob, incoming: bool) -> Result<Blob> {
+    id = linuxsys.osCellGet(61)
+    if slotKind(id) != 8 { return success(trusted) }
+    mode = slotGet(id, 0)
+    fetch = slotGet(id, 1)
+    // An unsolicited peer must never induce a public network lookup.
+    if incoming && fetch == 1 { fetch = 0 }
+    if mode == 0 && fetch == 0 { return success(trusted) }
+    lists = slotBlob(id, 0)
+    start = 40 + lists.len
+    data = heap(start + trusted.len)
+    data[0] = 254
+    data[1] = 1
+    data[2] = mode
+    data[3] = fetch
+    sock.pack(mut data, 4, slotGet(id, 3), 2)
+    sock.pack(mut data, 8, slotGet(id, 2), 8)
+    if fetch == 1 {
+        config = array(7)
+        conf = readFile("/etc/resolv.conf")
+        if conf.ok { hDNSConfig(conf.value, mut config) }
+        sock.pack(mut data, 16, config[0], 8)
+    }
+    sock.pack(mut data, 24, start, 8)
+    if !linuxsys.copy(mut data, 40, lists, 0, lists.len) ||
+        !linuxsys.copy(mut data, start, trusted, 0, trusted.len) { return failure("invalid TLS policy") }
+    return success(freeze(data))
+}
+
+
+// Keep deadlines out of the long-lived trust snapshot used for session
+// equality. Only the per-attempt copy can stop the certificate downloader.
+fn trustUntil(trust: Blob, deadline: u64) -> Blob {
+    if trust.len <= 40 || trust[0] != 254 || trust[3] == 0 { return trust }
+    timed = heap(trust.len)
+    linuxsys.copy(mut timed, 0, trust, 0, trust.len)
+    sock.pack(mut timed, 32, deadline, 8)
+    return freeze(timed)
+}

@@ -1,0 +1,39 @@
+// PORT [CONNECTIONS]. Zero connections means run until the listener fails.
+import h2
+import sock
+
+fn plain(mut out: u8[], status: u64, text: string) -> h2.Reply {
+    for i in 0..text.len { out[i] = text[i] }
+    return h2.Reply(status, text.len)
+}
+
+fn routes(req: h2.Request, fields: u8[], body: u8[], mut out: u8[]) -> h2.Reply {
+    if h2.path(req, fields, "/echo") {
+        for i in 0..req.size { out[i] = body[i] }
+        return h2.Reply(200, req.size)
+    }
+    if h2.path(req, fields, "/") {
+        if h2.matches(fields, req.method, req.methodLen, "GET") ||
+            h2.matches(fields, req.method, req.methodLen, "HEAD") {
+            return plain(mut out, 200, "Hello from Vela!\n")
+        }
+        return h2.Reply(405, 0)
+    }
+    return plain(mut out, 404, "Not found\n")
+}
+
+fn main() {
+    port = sock.argNumber(1, 8080)
+    connections = sock.argNumber(2, 1)
+    listener = sock.listen(port)
+    if listener == ~0 { sock.quit(1) }
+    count = 0
+    while connections == 0 || count < connections {
+        fd = sock.accept(listener, 60000)
+        if fd == ~0 { sock.quit(2) }
+        h2.serve(fd, routes)
+        sock.close(fd)
+        count = count + 1
+    }
+    sock.close(listener)
+}

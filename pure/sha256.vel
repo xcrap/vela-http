@@ -1,0 +1,148 @@
+// FIPS 180-4 SHA-256.
+//
+// hash borrows the first n bytes of input and writes the 32-byte big-endian
+// digest at out[0..32]. Full 64-byte blocks are compressed directly from
+// input. The remaining bytes are copied into a local 128-byte buffer and
+// padded with 0x80, zeros and the 64-bit big-endian bit length n * 8.
+// It returns false without writing anything when n exceeds input.len, when
+// the bit length would not fit in 64 bits or when out holds fewer than 32
+// bytes.
+//
+// Every 32-bit word lives in a u64 and every sum or rotation is reduced
+// modulo 2^32 with a mask. The control flow and every index depend only on
+// the public length n, never on the message contents.
+
+fn hash(input: u8[], n: u64, mut out: u8[]) -> bool {
+    if n > input.len || n > ~0 / 8 || out.len < 32 { return false }
+    k = array(64)
+    state = array(8)
+    if !constants(mut k, mut state) { return false }
+    w = array(64)
+
+    full = n / 64
+    for b in 0..full {
+        compress(input, b * 64, k, mut state, mut w)
+    }
+
+    // One padding block when at least nine bytes remain free after the
+    // tail, otherwise two.
+    base = full * 64
+    rest = n - base
+    tail = bytes(128)
+    for i in 0..rest { tail[i] = input[base + i] }
+    tail[rest] = 128
+    after = rest + 1
+    for i in after..128 { tail[i] = 0 }
+    total = 64
+    if rest >= 56 { total = 128 }
+    bits = n * 8
+    for j in 0..8 {
+        tail[total - 1 - j] = (bits >> (j * 8)) & 255
+    }
+    compress(tail, 0, k, mut state, mut w)
+    if total == 128 {
+        compress(tail, 64, k, mut state, mut w)
+    }
+
+    // Emit the eight state words as big-endian bytes.
+    for i in 0..32 {
+        word = state[i / 4]
+        out[i] = (word >> ((3 - (i % 4)) * 8)) & 255
+    }
+    return true
+}
+
+// Rotate a 32-bit word held in a u64 right by n, 1 <= n <= 31.
+fn rotr(x: u64, n: u64) -> u64 {
+    v = x & 4_294_967_295
+    return ((v >> n) | (v << (32 - n))) & 4_294_967_295
+}
+
+// One compression of the 64 bytes of data starting at offset at.
+// w is a 64-word scratch schedule reused across blocks.
+fn compress(data: u8[], at: u64, k: u64[], mut state: u64[], mut w: u64[]) {
+    mask = 4_294_967_295
+    for t in 0..16 {
+        p = at + t * 4
+        w[t] = (data[p] << 24) | (data[p + 1] << 16) | (data[p + 2] << 8) | data[p + 3]
+    }
+    for t in 16..64 {
+        x = w[t - 15]
+        y = w[t - 2]
+        s0 = rotr(x, 7) ^ rotr(x, 18) ^ (x >> 3)
+        s1 = rotr(y, 17) ^ rotr(y, 19) ^ (y >> 10)
+        w[t] = (w[t - 16] + s0 + w[t - 7] + s1) & mask
+    }
+
+    a = state[0]
+    b = state[1]
+    c = state[2]
+    d = state[3]
+    e = state[4]
+    f = state[5]
+    g = state[6]
+    h = state[7]
+    for t in 0..64 {
+        s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)
+        ch = (e & f) ^ ((e ^ mask) & g)
+        t1 = (h + s1 + ch + k[t] + w[t]) & mask
+        s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)
+        maj = (a & b) ^ (a & c) ^ (b & c)
+        t2 = (s0 + maj) & mask
+        h = g
+        g = f
+        f = e
+        e = (d + t1) & mask
+        d = c
+        c = b
+        b = a
+        a = (t1 + t2) & mask
+    }
+    state[0] = (state[0] + a) & mask
+    state[1] = (state[1] + b) & mask
+    state[2] = (state[2] + c) & mask
+    state[3] = (state[3] + d) & mask
+    state[4] = (state[4] + e) & mask
+    state[5] = (state[5] + f) & mask
+    state[6] = (state[6] + g) & mask
+    state[7] = (state[7] + h) & mask
+}
+
+// FIPS 180-4 section 4.2.2 round constants K and section 5.3.3 initial
+// hash value H(0), written as eight hexadecimal words per line.
+fn constants(mut k: u64[], mut state: u64[]) -> bool {
+    if k.len < 64 || state.len < 8 { return false }
+    if !words("428a2f9871374491b5c0fbcfe9b5dba53956c25b59f111f1923f82a4ab1c5ed5", mut k, 0) { return false }
+    if !words("d807aa9812835b01243185be550c7dc372be5d7480deb1fe9bdc06a7c19bf174", mut k, 8) { return false }
+    if !words("e49b69c1efbe47860fc19dc6240ca1cc2de92c6f4a7484aa5cb0a9dc76f988da", mut k, 16) { return false }
+    if !words("983e5152a831c66db00327c8bf597fc7c6e00bf3d5a7914706ca635114292967", mut k, 24) { return false }
+    if !words("27b70a852e1b21384d2c6dfc53380d13650a7354766a0abb81c2c92e92722c85", mut k, 32) { return false }
+    if !words("a2bfe8a1a81a664bc24b8b70c76c51a3d192e819d6990624f40e3585106aa070", mut k, 40) { return false }
+    if !words("19a4c1161e376c082748774c34b0bcb5391c0cb34ed8aa4a5b9cca4f682e6ff3", mut k, 48) { return false }
+    if !words("748f82ee78a5636f84c878148cc7020890befffaa4506cebbef9a3f7c67178f2", mut k, 56) { return false }
+    return words("6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19", mut state, 0)
+}
+
+// Parse groups of eight lowercase hex digits into consecutive words of out
+// starting at index at.
+fn words(text: string, mut out: u64[], at: u64) -> bool {
+    if text.len % 8 != 0 || at > out.len || text.len / 8 > out.len - at { return false }
+    count = text.len / 8
+    for i in 0..count {
+        value = 0
+        for j in 0..8 {
+            digit = hexDigit(text[i * 8 + j])
+            if digit > 15 { return false }
+            value = (value << 4) | digit
+        }
+        out[at + i] = value
+    }
+    return true
+}
+
+// Lowercase hex digit value, or 16 for any other byte.
+fn hexDigit(c: u64) -> u64 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    return 16
+}

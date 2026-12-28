@@ -2,10 +2,8 @@
 import base64
 from contextlib import contextmanager, ExitStack
 import hashlib
-import os
 from pathlib import Path
 import runpy
-import shutil
 import socket
 import ssl
 import subprocess
@@ -208,9 +206,7 @@ class WebSocketOperations(unittest.TestCase):
         cls.addClassCleanup(temp.cleanup)
         cls.work = Path(temp.name)
         source = cls.work / "main.vel"
-        cls.transport = bool(shutil.which("cargo") or os.access(Path.home() / ".cargo/bin/cargo", os.X_OK)
-                             or (os.uname().sysname == "Linux" and "VELA_LINUX_HTTP_ARCHIVE" in os.environ))
-        source.write_text(PROGRAM.replace("    // TLS", TLS if cls.transport else ""))
+        source.write_text(PROGRAM.replace("    // TLS", TLS))
         cls.exe = cls.work / "ws_ops"
         subprocess.run([ROOT / "vela", "build", source, "-o", cls.exe],
                        stdout=subprocess.PIPE, check=True, timeout=300)
@@ -226,8 +222,8 @@ class WebSocketOperations(unittest.TestCase):
         if mode in ("tls", "hub"):
             helpers = runpy.run_path(str(Path(__file__).with_name("modern.py")))
             openssl = next(helpers["tools"]("openssl"), None)
-            if not self.transport or not openssl:
-                self.skipTest("TLS test needs the optional transport and openssl")
+            if not openssl:
+                self.skipTest("requires OpenSSL for temporary certificates")
             if not (self.work / "server.pem").exists():
                 helpers["certificates"](openssl, self.work)
             args = [self.work / "server.pem", self.work / "server.key"]
@@ -401,8 +397,7 @@ class WebSocketOperations(unittest.TestCase):
                 self.assertEqual(receive(stream, masked=False), (8, code.to_bytes(2, "big")))
 
     def test_compressed_boundaries(self):
-        if not self.compression:
-            self.skipTest("zlib unavailable")
+        self.assertTrue(self.compression, "Vela WebSocket deflate unavailable")
         with self.listener("sizes"), self.connection() as (sock, stream, _):
             for n in (0, 4096, 65536, 16 * 1024 * 1024):
                 sock.sendall(frame(0x42, compressed(b"x" * n), masked=True))

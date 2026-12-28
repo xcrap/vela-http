@@ -1,0 +1,255 @@
+import hkdf
+
+// Known answers from RFC 4231 (HMAC-SHA256), RFC 5869 (HKDF-Extract and
+// the first Expand block), RFC 9001 appendix A.1 (QUIC Initial secrets)
+// and RFC 8448 section 3 (TLS 1.3 early and derived secrets), followed by
+// rejected arguments that must leave the output untouched.
+
+// Value of one lowercase hexadecimal digit, or 16.
+fn nibble(c: u64) -> u64 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    return 16
+}
+
+// Decode a lowercase hex literal into out[0..] and return its byte count.
+fn unhex(digits: string, mut out: u8[]) -> u64 {
+    count = digits.len / 2
+    if digits.len % 2 != 0 || count > out.len { fail("malformed hex vector") }
+    for i in 0..count {
+        hi = nibble(digits[2 * i])
+        lo = nibble(digits[2 * i + 1])
+        if hi > 15 || lo > 15 { fail("malformed hex digit") }
+        out[i] = hi * 16 + lo
+    }
+    return count
+}
+
+// True when got starts with the bytes of the hex literal want.
+fn same(got: u8[], want: string) -> bool {
+    expected = bytes(64)
+    count = unhex(want, mut expected)
+    if count == 0 || count > got.len { return false }
+    diff = 0
+    for i in 0..count { diff = diff | (got[i] ^ expected[i]) }
+    return diff == 0
+}
+
+fn repeat(mut buf: u8[], value: u64, count: u64) {
+    for i in 0..count { buf[i] = value }
+}
+
+// Copy the bytes of a text literal to buf[0..] and return the count.
+fn ascii(mut buf: u8[], value: string) -> u64 {
+    for i in 0..value.len { buf[i] = value[i] }
+    return value.len
+}
+
+// HMAC of key[0..kn] and data[0..n] begins with the hex tag want.
+fn tagIs(key: u8[], kn: u64, data: u8[], n: u64, want: string) -> bool {
+    tag = bytes(32)
+    if !hkdf.hmac(key, kn, data, n, mut tag) { return false }
+    return same(tag, want)
+}
+
+// Expand-Label with an empty context. The size is the byte length of want,
+// and the rest of a 32-byte destination must keep its previous contents.
+fn expandIs(secret: u8[], name: string, want: string) -> bool {
+    out = bytes(32)
+    repeat(mut out, 165, 32)
+    size = want.len / 2
+    none = bytes(1)
+    if !hkdf.label(secret, name, none, 0, mut out, size) { return false }
+    if !same(out, want) { return false }
+    for i in size..32 {
+        if out[i] != 165 { return false }
+    }
+    return true
+}
+
+fn main() {
+    rfc4231()
+    rfc5869()
+    rfc9001()
+    rfc8448()
+    rejects()
+}
+
+// RFC 4231 section 4, HMAC-SHA-256 results.
+fn rfc4231() {
+    key = bytes(160)
+    data = bytes(160)
+
+    repeat(mut key, 11, 20) // 0x0b
+    n = ascii(mut data, "Hi There")
+    if !tagIs(key, 20, data, n, "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7") {
+        fail("RFC 4231 test case 1")
+    }
+
+    kn = ascii(mut key, "Jefe")
+    n = ascii(mut data, "what do ya want for nothing?")
+    if !tagIs(key, kn, data, n, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843") {
+        fail("RFC 4231 test case 2")
+    }
+
+    repeat(mut key, 170, 20) // 0xaa
+    repeat(mut data, 221, 50) // 0xdd
+    if !tagIs(key, 20, data, 50, "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe") {
+        fail("RFC 4231 test case 3")
+    }
+
+    for i in 0..25 { key[i] = i + 1 } // 0x01 through 0x19
+    repeat(mut data, 205, 50) // 0xcd
+    if !tagIs(key, 25, data, 50, "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b") {
+        fail("RFC 4231 test case 4")
+    }
+
+    // Test case 5 publishes only the first 128 bits.
+    repeat(mut key, 12, 20) // 0x0c
+    n = ascii(mut data, "Test With Truncation")
+    if !tagIs(key, 20, data, n, "a3b6167473100ee06e0c796c2955552b") {
+        fail("RFC 4231 test case 5")
+    }
+
+    // A 131-byte key is hashed first.
+    repeat(mut key, 170, 131) // 0xaa
+    n = ascii(mut data, "Test Using Larger Than Block-Size Key - Hash Key First")
+    if !tagIs(key, 131, data, n, "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54") {
+        fail("RFC 4231 test case 6")
+    }
+
+    n = ascii(mut data, "This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.")
+    if !tagIs(key, 131, data, n, "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2") {
+        fail("RFC 4231 test case 7")
+    }
+}
+
+// RFC 5869 appendix A. PRK = HMAC(salt, IKM). With L = 42 the first 32 OKM
+// bytes are T(1) = HMAC(PRK, info || 0x01).
+fn rfc5869() {
+    salt = bytes(16)
+    for i in 0..13 { salt[i] = i } // 0x00 through 0x0c
+    ikm = bytes(32)
+    repeat(mut ikm, 11, 22) // 0x0b
+    prk = bytes(32)
+    if !hkdf.hmac(salt, 13, ikm, 22, mut prk) { fail("RFC 5869 test case 1 extract") }
+    if !same(prk, "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5") {
+        fail("RFC 5869 test case 1 PRK")
+    }
+    info = bytes(16)
+    for i in 0..10 { info[i] = 240 + i } // 0xf0 through 0xf9
+    info[10] = 1
+    if !tagIs(prk, 32, info, 11, "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf") {
+        fail("RFC 5869 test case 1 OKM")
+    }
+
+    // Test case 3: zero-length salt and info.
+    none = bytes(1)
+    if !hkdf.hmac(none, 0, ikm, 22, mut prk) { fail("RFC 5869 test case 3 extract") }
+    if !same(prk, "19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04") {
+        fail("RFC 5869 test case 3 PRK")
+    }
+    one = bytes(1)
+    one[0] = 1
+    if !tagIs(prk, 32, one, 1, "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d") {
+        fail("RFC 5869 test case 3 OKM")
+    }
+}
+
+// RFC 9001 appendix A.1, QUIC version 1 Initial keys.
+fn rfc9001() {
+    salt = bytes(20)
+    unhex("38762cf7f55934b34d179ae6a4c80cadccbb7f0a", mut salt)
+    dcid = bytes(8)
+    unhex("8394c8f03e515708", mut dcid)
+    initial = bytes(32)
+    if !hkdf.hmac(salt, 20, dcid, 8, mut initial) { fail("QUIC initial extract") }
+    if !same(initial, "7db5df06e7a69e432496adedb00851923595221596ae2ae9fb8115c1e9ed0a44") {
+        fail("QUIC initial_secret")
+    }
+
+    none = bytes(1)
+    client = bytes(32)
+    if !hkdf.label(initial, "client in", none, 0, mut client, 32) { fail("QUIC client in") }
+    if !same(client, "c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea") {
+        fail("QUIC client_initial_secret")
+    }
+    if !expandIs(client, "quic key", "1f369613dd76d5467730efcbe3b1a22d") { fail("QUIC client key") }
+    if !expandIs(client, "quic iv", "fa044b2f42a3fd3b46fb255c") { fail("QUIC client iv") }
+    if !expandIs(client, "quic hp", "9f50449e04a0e810283a1e9933adedd2") { fail("QUIC client hp") }
+
+    server = bytes(32)
+    if !hkdf.label(initial, "server in", none, 0, mut server, 32) { fail("QUIC server in") }
+    if !same(server, "3c199828fd139efd216c155ad844cc81fb82fa8d7446fa7d78be803acdda951b") {
+        fail("QUIC server_initial_secret")
+    }
+    if !expandIs(server, "quic key", "cf3a5331653c364c88f0f379b6067e37") { fail("QUIC server key") }
+    if !expandIs(server, "quic iv", "0ac1493ca1905853b0bba03e") { fail("QUIC server iv") }
+    if !expandIs(server, "quic hp", "c206b8d9b9f0f37644430b490eeaa314") { fail("QUIC server hp") }
+}
+
+// RFC 8448 section 3: the early secret from a zero salt and zero IKM, then
+// Derive-Secret(early, "derived", "") with the SHA-256 digest of no bytes
+// as the 32-byte context.
+fn rfc8448() {
+    zeros = bytes(32)
+    repeat(mut zeros, 0, 32)
+    early = bytes(32)
+    if !hkdf.hmac(zeros, 32, zeros, 32, mut early) { fail("TLS early extract") }
+    if !same(early, "33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a") {
+        fail("TLS early secret")
+    }
+    // A zero-length salt pads to the same 64 zero bytes.
+    none = bytes(1)
+    again = bytes(32)
+    if !hkdf.hmac(none, 0, zeros, 32, mut again) { fail("TLS early extract with no salt") }
+    if !same(again, "33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a") {
+        fail("TLS early secret with no salt")
+    }
+
+    empty = bytes(32)
+    unhex("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", mut empty)
+    derived = bytes(32)
+    if !hkdf.label(early, "derived", empty, 32, mut derived, 32) { fail("TLS derived label") }
+    if !same(derived, "6f2615a108c702c5678f54fc9dbab69716c076189c48250cebeac3576c3611ba") {
+        fail("TLS derived secret")
+    }
+}
+
+// Every rejected call returns false and writes nothing.
+fn rejects() {
+    secret = bytes(32)
+    repeat(mut secret, 0, 32)
+    context = bytes(256)
+    repeat(mut context, 0, 256)
+    short = bytes(4)
+    repeat(mut short, 0, 4)
+    out = bytes(40)
+    repeat(mut out, 165, 40)
+
+    if hkdf.label(secret, "quic key", context, 0, mut out, 0) { fail("label size 0") }
+    if hkdf.label(secret, "quic key", context, 0, mut out, 33) { fail("label size 33") }
+    if hkdf.label(secret, "quic key", context, 256, mut out, 16) { fail("label context of 256 bytes") }
+    if hkdf.label(secret, "quic key", short, 5, mut out, 16) { fail("label context beyond its buffer") }
+    if hkdf.label(secret, "", context, 0, mut out, 16) { fail("label with an empty name") }
+    if hkdf.label(short, "quic key", context, 0, mut out, 16) { fail("label secret under 32 bytes") }
+    small = bytes(8)
+    repeat(mut small, 165, 8)
+    if hkdf.label(secret, "quic key", context, 0, mut small, 16) { fail("label output under size") }
+
+    tag = bytes(16)
+    repeat(mut tag, 165, 16)
+    if hkdf.hmac(secret, 32, context, 0, mut tag) { fail("HMAC output under 32 bytes") }
+    if hkdf.hmac(secret, 33, context, 0, mut out) { fail("HMAC key count beyond its buffer") }
+    if hkdf.hmac(secret, 32, short, 5, mut out) { fail("HMAC data count beyond its buffer") }
+
+    for i in 0..40 {
+        if out[i] != 165 { fail("rejected call wrote output") }
+    }
+    for i in 0..8 {
+        if small[i] != 165 { fail("rejected label wrote a short output") }
+    }
+    for i in 0..16 {
+        if tag[i] != 165 { fail("rejected HMAC wrote a short output") }
+    }
+}

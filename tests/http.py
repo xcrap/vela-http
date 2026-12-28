@@ -74,7 +74,12 @@ class Fixture(socketserver.StreamRequestHandler):
         if status == 302:
             msg += "Location: /text\r\n"
         self.wfile.write(msg.encode() + b"Connection: close\r\n\r\n")
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            # The client can reject the oversized Content-Length before reading the body.
+            if path != b"/large":
+                raise
 
 
 class Http(unittest.TestCase):
@@ -217,6 +222,15 @@ fn main() { print(42) }
         self.assertEqual(len(output), 66)
         for encoded, n in zip(output, [*range(65), len(data)]):
             self.assertEqual(encoded, base64.b64encode(data[:n]))
+
+    def test_preview_uses_vela_sockets(self):
+        source = self.work / "main.vel"
+        source.write_text('import http\nfn main() { http.serve(8080, "test", 1)? }\n')
+        asm = subprocess.check_output([VELA, "asm", source], text=True, timeout=30)
+        self.assertIn("http.previewReply:", asm)
+        self.assertIn("http.sock.accept:", asm)
+        self.assertIn("vx_host_osAccept", asm)
+        self.assertNotIn("vx_net_", asm)
 
     def test_preview_rebind_and_early_rejection(self):
         with socket.socket() as probe:

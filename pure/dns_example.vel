@@ -1,0 +1,30 @@
+import resolve
+import sock
+import client
+
+fn main() {
+    host = "example.test"
+    addr = bytes(16)
+    size = resolve.lookupAddress(host, 2130706433, sock.argNumber(1, 53), sock.now() + 2000, mut addr)
+    if size == 0 { sock.quit(1) }
+    port = sock.argNumber(2, 80)
+    outgoing = bytes(1024)
+    n = client.requestHead(mut outgoing, 0, port, 0, host, "/", false, 0)
+    if n == 0 { sock.quit(2) }
+    deadline = sock.now() + 2000
+    fd = ~0
+    if size == 4 {
+        ip = addr[0] << 24 | addr[1] << 16 | addr[2] << 8 | addr[3]
+        fd = sock.connect(ip, port, 2000)
+    } else {
+        fd = sock.connect6(addr, port, 2000)
+    }
+    if fd == ~0 { sock.quit(2) }
+    head = bytes(4096)
+    body = bytes(8192)
+    empty = bytes(1)
+    reply = client.exchange(fd, outgoing, n, empty, 0, deadline, 0, mut head, mut body)
+    sock.close(fd)
+    if reply.error != 0 { sock.quit(2) }
+    sock.output(body, 0, reply.bodyBytes)
+}

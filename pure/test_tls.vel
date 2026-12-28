@@ -1,0 +1,175 @@
+// Build with --target aarch64-linux-freestanding. Without arguments this
+// checks published key material plus framing and state transitions. Pass 1
+// and pipe the same binary identity as the server for full TLS and QUIC tests.
+import tls
+import cert
+import sock
+import linuxsys
+import sha256
+
+fn digit(c: u64) -> u64 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    fail("invalid test digit")
+    return 0
+}
+
+fn decode(value: string, mut out: u8[]) {
+    if value.len != 64 || out.len < 32 { fail("test vector length") }
+    for i in 0..32 {
+        out[i] = digit(value[i * 2]) * 16 + digit(value[i * 2 + 1])
+    }
+}
+
+fn expect(data: u8[], first: u64, value: string) {
+    expected = bytes(32)
+    decode(value, mut expected)
+    if !tls.equal(data, first, expected, 32) { fail("TLS key schedule mismatch") }
+}
+
+fn keySchedule() {
+    // RFC 8448 section 3: ECDHE shared value and hash(ClientHello..ServerHello).
+    state = heap(131072)
+    shared = bytes(32)
+    digest = bytes(32)
+    result = bytes(32)
+    decode("8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d", mut shared)
+    decode("860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8", mut digest)
+    if !tls.schedule(mut state, shared, digest) { fail("TLS schedule") }
+    if !tls.load(state, 3, mut result) { fail("client handshake secret") }
+    expect(result, 0, "b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21")
+    if !tls.load(state, 4, mut result) { fail("server handshake secret") }
+    expect(result, 0, "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38")
+    if !tls.load(state, 2, mut result) { fail("master secret") }
+    expect(result, 0, "18df06843d13a08bf2a449844c5f8a478001bc4d4c627984d5a41da8d0402919")
+
+    // Independent SHA-256/HMAC fixtures for the same keys with an empty
+    // transcript. They exercise labels and framing, not a valid handshake.
+    msg = bytes(36)
+    if !tls.finished(state, true, mut msg) || !tls.messageType(msg, 36, 20) { fail("Finished") }
+    expect(msg, 4, "930aefa4b080bdac68aae86aea7b307adb103588a5168ec669529bb65aaaee3f")
+    if !tls.checkFinished(state, true, msg, 36) || tls.checkFinished(state, false, msg, 36) ||
+        tls.checkFinished(state, true, msg, 35) { fail("Finished role or size") }
+    msg[35] = msg[35] ^ 1
+    if tls.checkFinished(state, true, msg, 36) { fail("modified Finished") }
+    if tls.secret(state, true, true, mut result) || tls.update(mut state, false) { fail("early secret") }
+    if !tls.application(mut state) { fail("application schedule") }
+    state[tls.base()] = 7
+    if !tls.secret(state, false, true, mut result) { fail("client traffic") }
+    expect(result, 0, "c8faa21d5815af81658e8ae217dbebb05502f61b3e518cb0cc8cccccc963862d")
+    if !tls.update(mut state, false) || !tls.secret(state, false, true, mut result) { fail("key update") }
+    expect(result, 0, "b15d3ee1d99b8134de656b47f904a5820bce49866bfe3adb6085d2e9634587a0")
+    if !tls.secret(state, true, true, mut result) { fail("server traffic") }
+    expect(result, 0, "63122beea0a51971ad3670712bdc03bdd6c1ed3fdf08ca3676563e174596d23f")
+    if tls.serverFinished(mut state, msg, 36) || tls.secret(state, true, true, mut result) {
+        fail("repeated Finished accepted")
+    }
+}
+
+fn profile() {
+    state = heap(131072)
+    short = bytes(32)
+    params = bytes(4097)
+    if tls.configure(mut short, "h2", params, 0) || tls.configure(mut state, "h3", params, 0) ||
+        tls.configure(mut state, "h2", params, 1) || tls.configure(mut state, "h3", params, 4097) {
+        fail("invalid protocol parameters")
+    }
+    if !tls.configure(mut state, "h3", params, 4096) || !tls.sameProtocol(state, "h3") ||
+        tls.sameProtocol(state, "h2") || tls.parameters(mut state, 0, 4096) ||
+        tls.parameters(mut state, 1, 0) || !tls.parameters(mut state, 4096, 4096) ||
+        tls.paramSize(state) != 4096 { fail("QUIC parameters") }
+
+    // Reject a server_name acknowledgement when the client sent no SNI.
+    if !tls.configure(mut state, "", params, 0) { fail("no ALPN") }
+    state[tls.base()] = 2
+    ee = [8, 0, 0, 6, 0, 4, 0, 0, 0, 0]
+    out = bytes(36)
+    if tls.clientFlight(mut state, ee, ee.len, "", "localhost", short, mut params, mut out) != 0 {
+        fail("unsolicited server_name")
+    }
+}
+
+fn matching(client: u8[], server: u8[], app: bool) {
+    a = bytes(32)
+    b = bytes(32)
+    for i in 0..2 {
+        if !tls.secret(client, i == 1, app, mut a) || !tls.secret(server, i == 1, app, mut b) ||
+            !tls.equal(a, 0, b, 32) { fail("different endpoint secrets") }
+    }
+}
+
+fn roundTrip(seed: u8[], der: u8[], dn: u64, alpn: string, pn: u64) {
+    client = heap(131072)
+    server = heap(131072)
+    invalid = heap(131072)
+    message = heap(32768)
+    flight = heap(32768)
+    finish = bytes(36)
+    info = array(2)
+    pin = bytes(32)
+    if !sha256.hash(der, dn, mut pin) { fail("pin") }
+    cp = [4, 1, 63]
+    sp = [5, 1, 62]
+    received = bytes(4096)
+    rejected = bytes(4096)
+    n = tls.clientHello(mut client, "localhost", alpn, cp, pn, mut message)
+    if n == 0 { fail("ClientHello") }
+    total = tls.serverFlight(mut server, message, n, alpn, sp, pn, seed, der, dn,
+                             mut received, mut flight, mut info)
+    if total == 0 || info[0] == 0 || info[0] >= total { fail("server flight") }
+    if tls.paramSize(server) != pn || !tls.equal(received, 0, cp, pn) { fail("client parameters") }
+    if !tls.clientServerHello(mut client, flight, info[0]) { fail("ServerHello") }
+    matching(client, server, false)
+    pos = info[0]
+    for i in 0..4 {
+        size = tls.length(flight, pos + 1) + 4
+        if size > total - pos || !linuxsys.copy(mut message, 0, flight, pos, size) { fail("flight bounds") }
+        if !linuxsys.copy(mut invalid, 0, client, 0, client.len) { fail("copy state") }
+        // Wrong message type, wrong pin, damaged signature and damaged tag.
+        if i == 0 { message[0] = 11 }
+        if i == 1 { pin[0] = pin[0] ^ 1 }
+        if i >= 2 { message[size - 1] = message[size - 1] ^ 1 }
+        if tls.clientFlight(mut invalid, message, size, alpn, "localhost", pin, mut rejected, mut finish) != 0 {
+            fail("accepted modified server flight")
+        }
+        if i == 1 { pin[0] = pin[0] ^ 1 }
+        if !linuxsys.copy(mut message, 0, flight, pos, size) { fail("restore flight") }
+        if tls.clientFlight(mut invalid, message, size, alpn, "localhost", pin, mut rejected, mut finish) != 0 {
+            fail("resumed rejected handshake")
+        }
+        if i == 1 {
+            if !linuxsys.copy(mut invalid, 0, client, 0, client.len) { fail("name test state") }
+            if tls.clientFlight(mut invalid, message, size, alpn, "other.test", pin,
+                                mut rejected, mut finish) != 0 { fail("wrong name with correct pin") }
+        }
+        result = tls.clientFlight(mut client, message, size, alpn, "localhost", pin, mut received, mut finish)
+        if (i < 3 && result != 1) || (i == 3 && result != 36) { fail("client flight") }
+        pos = pos + size
+    }
+    if pos != total || tls.paramSize(client) != pn || !tls.equal(received, 0, sp, pn) {
+        fail("server parameters")
+    }
+    if !linuxsys.copy(mut invalid, 0, server, 0, server.len) { fail("copy server") }
+    finish[4] = finish[4] ^ 1
+    if tls.serverFinished(mut invalid, finish, 36) { fail("damaged client Finished") }
+    finish[4] = finish[4] ^ 1
+    if !tls.serverFinished(mut server, finish, 36) { fail("client Finished") }
+    matching(client, server, true)
+    if tls.update(mut client, true) != (pn == 0) || tls.update(mut server, true) != (pn == 0) {
+        fail("KeyUpdate transport")
+    }
+    matching(client, server, true)
+}
+
+fn main() {
+    keySchedule()
+    profile()
+    if sock.argNumber(1, 0) == 1 {
+        seed = bytes(32)
+        der = heap(16384)
+        n = cert.readIdentity(mut seed, mut der)
+        if n == 0 { fail("identity") }
+        roundTrip(seed, der, n, "h2", 0)
+        roundTrip(seed, der, n, "h3", 3)
+    }
+}

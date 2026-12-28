@@ -1,0 +1,82 @@
+// A fixed number of Linux processes share the nonblocking listener.
+// Only the accepting process owns a connection. All handler state is local.
+import sock
+import linuxsys
+
+fn child(listener: u64, parent: u64, limit: u64, handle: fn(u64)) -> u64 {
+    // PR_SET_PDEATHSIG. Check getppid afterwards in case the supervisor
+    // exited before this worker armed its notification.
+    if linuxsys.osParentSignal(1, 9, 0, 0, 0) != 0 || linuxsys.osParent() != parent { return 1 }
+    count = 0
+    while limit == 0 || count < limit {
+        before = sock.now()
+        fd = sock.accept(listener, 60000)
+        if fd == sock.error() {
+            if sock.now() - before < 60000 { return 1 }
+        } else {
+            handle(fd)
+            sock.close(fd)
+            count = count + 1
+        }
+    }
+    return 0
+}
+
+// Per-worker connection limit, zero for continuous service. Shut down the
+// remaining workers after any worker fails. Call from a dedicated supervisor.
+fn run(port: u64, workers: u64, limit: u64, handle: fn(u64)) -> u64 {
+    if workers == 0 || workers > 64 { return 1 }
+    return supervise(sock.listen(port), workers, limit, handle)
+}
+
+// Consumes the listener on every path. A handler only borrows its accepted fd.
+fn supervise(listener: u64, workers: u64, limit: u64, handle: fn(u64)) -> u64 {
+    if listener == sock.error() { return 1 }
+    if workers == 0 || workers > 64 {
+        sock.close(listener)
+        return 1
+    }
+    pids = array(workers)
+    parent = linuxsys.osPid()
+    active = 0
+    failed = false
+    while active < workers && !failed {
+        pid = linuxsys.osFork()
+        if pid == 0 {
+            code = child(listener, parent, limit, handle)
+            sock.close(listener)
+            sock.quit(code)
+            return 1
+        }
+        if pid > 2147483647 {
+            failed = true
+        } else {
+            pids[active] = pid
+            active = active + 1
+        }
+    }
+    sock.close(listener)
+    status = bytes(4)
+    stopped = false
+    while active != 0 {
+        if failed && !stopped {
+            for i in 0..workers {
+                if pids[i] != 0 { linuxsys.osKill(pids[i], 9) }
+            }
+            stopped = true
+        }
+        pid = linuxsys.osWait(~0, mut status)
+        if pid != 0 - 4 {
+            if pid > 2147483647 { return 1 }
+            for i in 0..workers {
+                if pids[i] == pid {
+                    pids[i] = 0
+                    active = active - 1
+                    if status[0] != 0 || status[1] != 0 { failed = true }
+                }
+            }
+        }
+    }
+    if failed { return 1 }
+    return 0
+}

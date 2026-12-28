@@ -1,0 +1,146 @@
+import x25519
+
+// Known answers from RFC 7748: the two section 5.2 scalar multiplication
+// vectors, the iterated vector after 1 and 1,000 iterations, and the
+// section 6.1 Diffie-Hellman example. Negative cases: the low-order peers
+// u = 0 and u = 1 and buffers shorter than 32 bytes.
+
+// Lowercase hex digit value, or 16 for any other byte.
+fn hexDigit(c: u64) -> u64 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    return 16
+}
+
+// Decode 64 lowercase hex digits into out[0..32].
+fn load(text: string, mut out: u8[]) {
+    if text.len != 64 || out.len < 32 { fail("hex literal must hold 32 bytes") }
+    for i in 0..32 {
+        hi = hexDigit(text[i * 2])
+        lo = hexDigit(text[i * 2 + 1])
+        if hi > 15 || lo > 15 { fail("invalid hex digit in a test vector") }
+        out[i] = hi * 16 + lo
+    }
+}
+
+// Compare the first 32 bytes of data with 64 lowercase hex digits.
+fn matches(data: u8[], expected: string) -> bool {
+    if data.len < 32 || expected.len != 64 { return false }
+    for i in 0..32 {
+        hi = hexDigit(expected[i * 2])
+        lo = hexDigit(expected[i * 2 + 1])
+        if hi > 15 || lo > 15 { return false }
+        if data[i] != hi * 16 + lo { return false }
+    }
+    return true
+}
+
+// The u-coordinate value as a 32-byte little-endian string.
+fn small(mut out: u8[], value: u64) {
+    for i in 0..32 { out[i] = 0 }
+    out[0] = value
+}
+
+// X25519(scalar, u) must succeed and equal expected.
+fn known(scalar: string, u: string, expected: string) -> bool {
+    k = bytes(32)
+    peer = bytes(32)
+    out = bytes(32)
+    load(scalar, mut k)
+    load(u, mut peer)
+    if !x25519.exchange(k, peer, mut out) { return false }
+    return matches(out, expected)
+}
+
+fn main() {
+    // RFC 7748 section 5.2, first vector.
+    scalar1 = "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4"
+    u1 = "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c"
+    result1 = "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552"
+    if !known(scalar1, u1, result1) { fail("RFC 7748 5.2 first vector") }
+
+    // Second vector. The u-coordinate has bit 255 set, which must be ignored.
+    scalar2 = "4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d"
+    u2 = "e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493"
+    result2 = "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957"
+    if !known(scalar2, u2, result2) { fail("RFC 7748 5.2 second vector") }
+
+    // Iterated vector: start with k = u = 9, then set k to the result and
+    // u to the previous k.
+    k = bytes(32)
+    u = bytes(32)
+    r = bytes(32)
+    small(mut k, 9)
+    small(mut u, 9)
+    for i in 0..1000 {
+        if !x25519.exchange(k, u, mut r) { fail("iterated X25519 returned false") }
+        for j in 0..32 {
+            u[j] = k[j]
+            k[j] = r[j]
+        }
+        if i == 0 && !matches(k, "422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079") {
+            fail("RFC 7748 5.2 after one iteration")
+        }
+    }
+    if !matches(k, "684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51") {
+        fail("RFC 7748 5.2 after 1,000 iterations")
+    }
+
+    // RFC 7748 section 6.1 Diffie-Hellman.
+    alice = bytes(32)
+    bob = bytes(32)
+    base = bytes(32)
+    alicePub = bytes(32)
+    bobPub = bytes(32)
+    shared1 = bytes(32)
+    shared2 = bytes(32)
+    load("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a", mut alice)
+    load("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb", mut bob)
+    small(mut base, 9)
+    if !x25519.exchange(alice, base, mut alicePub) ||
+        !matches(alicePub, "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a") {
+        fail("RFC 7748 6.1 Alice public key")
+    }
+    if !x25519.exchange(bob, base, mut bobPub) ||
+        !matches(bobPub, "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f") {
+        fail("RFC 7748 6.1 Bob public key")
+    }
+    secret = "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+    if !x25519.exchange(alice, bobPub, mut shared1) || !matches(shared1, secret) {
+        fail("RFC 7748 6.1 shared secret computed by Alice")
+    }
+    if !x25519.exchange(bob, alicePub, mut shared2) || !matches(shared2, secret) {
+        fail("RFC 7748 6.1 shared secret computed by Bob")
+    }
+
+    // Low-order peers give an all-zero result: false, with zeros written.
+    zero = bytes(32)
+    one = bytes(32)
+    out = bytes(32)
+    small(mut zero, 0)
+    small(mut one, 1)
+    for i in 0..32 { out[i] = 170 }
+    if x25519.exchange(alice, zero, mut out) { fail("peer u = 0 accepted") }
+    for i in 0..32 {
+        if out[i] != 0 { fail("peer u = 0 did not write a zero result") }
+    }
+    for i in 0..32 { out[i] = 170 }
+    if x25519.exchange(bob, one, mut out) { fail("peer u = 1 accepted") }
+    for i in 0..32 {
+        if out[i] != 0 { fail("peer u = 1 did not write a zero result") }
+    }
+
+    // Short buffers are rejected and leave the output untouched.
+    shortScalar = bytes(31)
+    for i in 0..31 { shortScalar[i] = alice[i] }
+    for i in 0..32 { out[i] = 170 }
+    if x25519.exchange(shortScalar, base, mut out) { fail("31-byte scalar accepted") }
+    shortPeer = bytes(31)
+    for i in 0..31 { shortPeer[i] = base[i] }
+    if x25519.exchange(alice, shortPeer, mut out) { fail("31-byte peer accepted") }
+    for i in 0..32 {
+        if out[i] != 170 { fail("rejected call wrote output") }
+    }
+    shortOut = bytes(31)
+    if x25519.exchange(alice, base, mut shortOut) { fail("31-byte output accepted") }
+}

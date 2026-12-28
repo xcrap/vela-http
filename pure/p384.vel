@@ -1,0 +1,437 @@
+// ECDSA signing and verification, using the public P-384 parameters in NIST
+// SP 800-186. TLS 1.3 uses ecdsa_secp384r1_sha384. X.509 can also pair
+// this curve with SHA-256 or SHA-512. The caller selects the digest from
+// the authenticated AlgorithmIdentifier or CertificateVerify scheme.
+import cert
+import rsader
+import rsaops
+import rsapad
+import sha256
+import linuxsys
+
+// A field element is twelve little-endian 32-bit limbs. The first 400
+// words hold the P-384 state. Reuse the fixed-width Montgomery operations
+// and their scratch slots starting at rsaops.slot(7). setup switches the
+// R and R^2 constants from the subgroup order to the field prime.
+fn prime() -> u64 { return 0 }
+fn order() -> u64 { return 16 }
+fn curveB() -> u64 { return 32 }
+fn generator() -> u64 { return 44 }
+fn peer() -> u64 { return 68 }
+fn acc() -> u64 { return 92 }
+fn rValue() -> u64 { return 128 }
+fn sValue() -> u64 { return 140 }
+fn firstScalar() -> u64 { return 152 }
+fn secondScalar() -> u64 { return 164 }
+fn inverse() -> u64 { return 176 }
+fn exponent() -> u64 { return 188 }
+fn tmp(i: u64) -> u64 { return 200 + i * 12 }
+
+fn constant(mut w: u64[], at: u64, hex: string) -> bool {
+    if hex.len != 96 { return false }
+    for i in 0..12 {
+        value = 0
+        for j in 0..8 {
+            v = sha256.hexDigit(hex[i * 8 + j])
+            if v > 15 { return false }
+            value = value * 16 + v
+        }
+        w[at + 11 - i] = value
+    }
+    return true
+}
+
+fn zero(w: u64[], at: u64) -> bool {
+    x = 0
+    for i in 0..12 { x = x | w[at + i] }
+    return x == 0
+}
+
+fn add(mut w: u64[], out: u64, a: u64, b: u64) {
+    addMod(mut w, out, a, b, prime())
+}
+
+fn addMod(mut w: u64[], out: u64, a: u64, b: u64, modulus: u64) {
+    carry = 0
+    for i in 0..12 {
+        sum = w[a + i] + w[b + i] + carry
+        w[out + i] = sum & 0xffffffff
+        carry = sum >> 32
+    }
+    rsaops.once(mut w, out, out, carry, modulus, 12)
+}
+
+fn sub(mut w: u64[], out: u64, a: u64, b: u64) {
+    rsaops.subtract(mut w, out, a, b, prime(), 12)
+}
+
+fn mul(mut w: u64[], out: u64, a: u64, b: u64) {
+    rsaops.mont(mut w, out, a, b, prime(), 12)
+}
+
+// a^(m-2), in Montgomery form. Both public moduli have low word >= 2.
+fn invert(mut w: u64[], a: u64, m: u64) {
+    rsaops.copyWords(mut w, exponent(), m, 12)
+    w[exponent()] = w[exponent()] - 2
+    rsaops.copyWords(mut w, inverse(), rsaops.slot(10), 12)
+    for k in 0..384 {
+        i = 383 - k
+        rsaops.mont(mut w, inverse(), inverse(), inverse(), m, 12)
+        if ((w[exponent() + (i >> 5)] >> (i & 31)) & 1) != 0 {
+            rsaops.mont(mut w, inverse(), inverse(), a, m, 12)
+        }
+    }
+}
+
+fn onCurve(mut w: u64[], x: u64) -> bool {
+    y = x + 12
+    lhs = tmp(0)
+    rhs = tmp(1)
+    three = tmp(2)
+    mul(mut w, lhs, y, y)
+    mul(mut w, rhs, x, x)
+    mul(mut w, rhs, rhs, x)
+    add(mut w, three, x, x)
+    add(mut w, three, three, x)
+    sub(mut w, rhs, rhs, three)
+    add(mut w, rhs, rhs, curveB())
+    return rsaops.same(w, lhs, rhs, 12)
+}
+
+fn setupOrder(mut w: u64[]) -> bool {
+    return constant(mut w, order(), "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973")
+}
+
+fn setupField(mut w: u64[]) -> bool {
+    if !constant(mut w, prime(), "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff") ||
+        !constant(mut w, curveB(), "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef") {
+        return false
+    }
+    rsaops.setup(mut w, prime(), 12)
+    mul(mut w, curveB(), curveB(), rsaops.slot(11))
+    return true
+}
+
+// The cofactor is one. An uncompressed, finite point in the field that
+// satisfies the curve equation is in the required prime-order group.
+fn loadPoint(mut w: u64[], key: u8[]) -> bool {
+    if key.len < 97 || key[0] != 4 || !setupField(mut w) { return false }
+    for i in 0..2 {
+        at = peer() + i * 12
+        rsaops.readWords(mut w, at, 12, key, 1 + i * 48, 48)
+        if !rsaops.below(w, at, prime(), 12) { return false }
+        mul(mut w, at, at, rsaops.slot(11))
+    }
+    return onCurve(mut w, peer())
+}
+
+// Jacobian accumulator (X, Y, Z). Its coordinates represent X/Z^2 and
+// Y/Z^3. Z = 0 denotes infinity. The fixed curve coefficient is -3.
+fn twice(mut w: u64[]) {
+    x = acc()
+    y = x + 12
+    z = x + 24
+    delta = tmp(0)
+    gamma = tmp(1)
+    beta = tmp(2)
+    alpha = tmp(3)
+    a = tmp(4)
+    b = tmp(5)
+    mul(mut w, delta, z, z)
+    mul(mut w, gamma, y, y)
+    mul(mut w, beta, x, gamma)
+    sub(mut w, a, x, delta)
+    add(mut w, b, x, delta)
+    mul(mut w, alpha, a, b)
+    add(mut w, a, alpha, alpha)
+    add(mut w, alpha, a, alpha)
+    mul(mut w, z, y, z)
+    add(mut w, z, z, z)
+    mul(mut w, x, alpha, alpha)
+    add(mut w, a, beta, beta)
+    add(mut w, a, a, a)
+    add(mut w, b, a, a)
+    sub(mut w, x, x, b)
+    sub(mut w, a, a, x)
+    mul(mut w, y, alpha, a)
+    mul(mut w, b, gamma, gamma)
+    for i in 0..3 { add(mut w, b, b, b) }
+    sub(mut w, y, y, b)
+}
+
+// Add an affine point to the Jacobian accumulator. Public verification
+// handles the exceptional cases here. The fixed-base private routine
+// below masks infinity and only selects sums of distinct finite points.
+fn plus(mut w: u64[], point: u64, fixed: bool) {
+    x = acc()
+    y = x + 12
+    z = x + 24
+    if !fixed && zero(w, z) {
+        rsaops.copyWords(mut w, x, point, 24)
+        rsaops.copyWords(mut w, z, rsaops.slot(10), 12)
+        return
+    }
+    zz = tmp(0)
+    h = tmp(1)
+    r = tmp(2)
+    hh = tmp(3)
+    hhh = tmp(4)
+    v = tmp(5)
+    t = tmp(6)
+    mul(mut w, zz, z, z)
+    mul(mut w, h, point, zz)
+    sub(mut w, h, h, x)
+    mul(mut w, r, point + 12, z)
+    mul(mut w, r, r, zz)
+    sub(mut w, r, r, y)
+    if !fixed && zero(w, h) {
+        if zero(w, r) { twice(mut w) }
+        else { rsaops.clearWords(mut w, z, 12) }
+        return
+    }
+    mul(mut w, hh, h, h)
+    mul(mut w, hhh, h, hh)
+    mul(mut w, v, x, hh)
+    mul(mut w, x, r, r)
+    sub(mut w, x, x, hhh)
+    add(mut w, t, v, v)
+    sub(mut w, x, x, t)
+    sub(mut w, t, v, x)
+    mul(mut w, t, r, t)
+    mul(mut w, y, y, hhh)
+    sub(mut w, y, t, y)
+    mul(mut w, z, z, h)
+}
+
+fn setupGenerator(mut w: u64[]) -> bool {
+    g = generator()
+    if !constant(mut w, g, "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7") ||
+        !constant(mut w, g + 12, "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f") {
+        return false
+    }
+    mul(mut w, g, g, rsaops.slot(11))
+    mul(mut w, g + 12, g + 12, rsaops.slot(11))
+    return onCurve(mut w, g)
+}
+
+fn checkPoint(mut w: u64[]) -> bool {
+    if !setupGenerator(mut w) { return false }
+    x = acc()
+    z = acc() + 24
+    rsaops.clearWords(mut w, z, 12)
+    for k in 0..384 {
+        i = 383 - k
+        twice(mut w)
+        if ((w[firstScalar() + (i >> 5)] >> (i & 31)) & 1) != 0 { plus(mut w, generator(), false) }
+        if ((w[secondScalar() + (i >> 5)] >> (i & 31)) & 1) != 0 { plus(mut w, peer(), false) }
+    }
+    if zero(w, z) { return false }
+    invert(mut w, z, prime())
+    mul(mut w, z, inverse(), inverse())
+    mul(mut w, x, x, z)
+    mul(mut w, x, x, rsaops.slot(9))
+    rsaops.once(mut w, x, x, 0, order(), 12)
+    return rsaops.same(w, x, rValue(), 12)
+}
+
+fn scalar(mut w: u64[], out: u64, sig: u8[], pos: u64, stop: u64) -> u64 {
+    v = cert.field(sig, pos, stop, 2)
+    first = rsader.unsigned(sig, v.data, v.end)
+    if first == 0 || v.end - first > 48 { return 0 }
+    rsaops.readWords(mut w, out, 12, sig, first, v.end - first)
+    if !rsaops.below(w, out, order(), 12) { return 0 }
+    return v.end
+}
+
+fn verify(key: u8[], message: u8[], n: u64, signature: u8[], sn: u64, scheme: u64) -> bool {
+    if sn > signature.len || sn < 8 || sn > 104 || n > message.len { return false }
+    digest = bytes(64)
+    len = 48
+    if scheme == 1027 { len = 32 }
+    else if scheme == 1539 { len = 64 }
+    else if scheme != 1283 { return false }
+    w = array(1632)
+    m = order()
+    if !setupOrder(mut w) { return false }
+    seq = cert.field(signature, 0, sn, 48)
+    if seq.end != sn { return false }
+    end = scalar(mut w, rValue(), signature, seq.data, sn)
+    if end == 0 || scalar(mut w, sValue(), signature, end, sn) != sn { return false }
+    if !rsapad.hash(message, n, len, mut digest) { return false }
+    // ECDSA uses the leftmost min(hash bits, order bits) digest bits.
+    if len > 48 { len = 48 }
+    rsaops.readWords(mut w, firstScalar(), 12, digest, 0, len)
+    rsaops.once(mut w, firstScalar(), firstScalar(), 0, m, 12)
+    rsaops.setup(mut w, m, 12)
+    rsaops.mont(mut w, sValue(), sValue(), rsaops.slot(11), m, 12)
+    invert(mut w, sValue(), m)
+    rsaops.mont(mut w, firstScalar(), firstScalar(), inverse(), m, 12)
+    rsaops.mont(mut w, secondScalar(), rValue(), inverse(), m, 12)
+    return loadPoint(mut w, key) && checkPoint(mut w)
+}
+
+// id-ecPublicKey, namedCurve secp384r1 and a zero-unused-bit BIT STRING.
+fn spki(der: u8[], first: u64, stop: u64, mut key: u8[]) -> bool {
+    if key.len < 97 || stop > der.len || first > stop || stop - first != 120 { return false }
+    prefix = [48,118,48,16,6,7,42,134,72,206,61,2,1,6,5,43,129,4,0,34,3,98,0]
+    for i in 0..prefix.len { if der[first + i] != prefix[i] { return false } }
+    for i in 0..97 { key[i] = der[first + prefix.len + i] }
+    w = array(1632)
+    return loadPoint(mut w, key)
+}
+
+fn publicKey(der: u8[], n: u64, mut key: u8[]) -> bool {
+    envelope = cert.field(der, 0, n, 48)
+    if n == 0 || envelope.end != n { return false }
+    tbs = cert.field(der, envelope.data, n, 48)
+    if tbs.end == 0 || tbs.data >= tbs.end { return false }
+    alg = cert.field(der, tbs.end, n, 48)
+    if alg.end == 0 { return false }
+    sig = cert.field(der, alg.end, n, 3)
+    if sig.end != n || sig.end - sig.data < 2 || der[sig.data] != 0 { return false }
+    pos = tbs.data
+    if der[pos] == 160 {
+        version = cert.field(der, pos, tbs.end, 160)
+        if version.end == 0 { return false }
+        pos = version.end
+    }
+    serial = cert.field(der, pos, tbs.end, 2)
+    if serial.data == serial.end { return false }
+    pos = serial.end
+    for i in 0..4 {
+        field = cert.field(der, pos, tbs.end, 48)
+        if field.end == 0 { return false }
+        pos = field.end
+    }
+    info = cert.field(der, pos, tbs.end, 48)
+    return spki(der, pos, info.end, mut key)
+}
+
+// Private-key operations. Scalar bits only select between the doubled
+// point and its sum with G. Neither addresses nor loop counts depend on
+// those bits. The doubled prefix is an even integer below the group order,
+// so it cannot be 1. Adding G can reach infinity at order - 1 only when
+// the current bit is zero, in which case that sum is discarded.
+fn choose(mut w: u64[], out: u64, source: u64, count: u64, mask: u64) {
+    for i in 0..count {
+        w[out + i] = w[out + i] ^ ((w[out + i] ^ w[source + i]) & mask)
+    }
+}
+
+fn basePoint(mut w: u64[], scalarAt: u64) -> bool {
+    if !setupField(mut w) || !setupGenerator(mut w) { return false }
+    x = acc()
+    y = acc() + 12
+    z = acc() + 24
+    saved = tmp(8)
+    rsaops.clearWords(mut w, x, 36)
+    for k in 0..384 {
+        i = 383 - k
+        twice(mut w)
+        rsaops.copyWords(mut w, saved, x, 36)
+        bits = 0
+        for j in 0..12 { bits = bits | w[z + j] }
+        infinity = 0 - ((bits - 1) >> 63)
+        plus(mut w, generator(), true)
+        choose(mut w, x, generator(), 24, infinity)
+        choose(mut w, z, rsaops.slot(10), 12, infinity)
+        bit = (w[scalarAt + (i >> 5)] >> (i & 31)) & 1
+        choose(mut w, x, saved, 36, bit - 1)
+    }
+    if zero(w, z) { return false }
+    invert(mut w, z, prime())
+    mul(mut w, z, inverse(), inverse())
+    mul(mut w, x, x, z)
+    mul(mut w, z, z, inverse())
+    mul(mut w, y, y, z)
+    if !onCurve(mut w, x) { return false }
+    mul(mut w, x, x, rsaops.slot(9))
+    mul(mut w, y, y, rsaops.slot(9))
+    return true
+}
+
+fn readSecret(mut w: u64[], at: u64, seed: u8[]) -> bool {
+    if seed.len != 48 { return false }
+    rsaops.readWords(mut w, at, 12, seed, 0, 48)
+    return !zero(w, at) && rsaops.below(w, at, order(), 12)
+}
+
+fn derive(seed: u8[], mut key: u8[]) -> bool {
+    if key.len < 97 { return false }
+    w = array(1632)
+    ok = setupOrder(mut w) && readSecret(mut w, firstScalar(), seed) && basePoint(mut w, firstScalar())
+    if ok {
+        key[0] = 4
+        for i in 0..96 {
+            index = acc() + (i / 48) * 12 + 11 - ((i % 48) / 4)
+            key[1 + i] = (w[index] >> (24 - (i & 3) * 8)) & 255
+        }
+    }
+    rsaops.clearWords(mut w, 0, w.len)
+    return ok
+}
+
+fn integer(w: u64[], at: u64, mut der: u8[], pos: u64) -> u64 {
+    v = bytes(48)
+    rsaops.writeWords(w, at, mut v, 48)
+    first = 0
+    while first < 47 && v[first] == 0 { first = first + 1 }
+    pad = v[first] >> 7
+    der[pos] = 2
+    der[pos + 1] = 48 - first + pad
+    der[pos + 2] = 0
+    for i in first..48 { der[pos + 2 + pad + i - first] = v[i] }
+    return pos + 2 + pad + 48 - first
+}
+
+// FIPS 186-5 ECDSA with a fresh uniformly sampled nonce, rejecting zero
+// and values outside the subgroup order. The digest is SHA-384 for TLS.
+fn signature(mut w: u64[], seed: u8[], digest: u8[], mut nonce: u8[], mut der: u8[]) -> u64 {
+    m = order()
+    d = firstScalar()
+    e = secondScalar()
+    r = rValue()
+    s = sValue()
+    k = tmp(12)
+    if !setupOrder(mut w) || !readSecret(mut w, d, seed) { return 0 }
+    rsaops.readWords(mut w, e, 12, digest, 0, 48)
+    rsaops.once(mut w, e, e, 0, m, 12)
+    for attempt in 0..64 {
+        if linuxsys.osRandom(mut nonce, 0) != 48 { return 0 }
+        if readSecret(mut w, k, nonce) {
+            if !basePoint(mut w, k) { return 0 }
+            rsaops.once(mut w, r, acc(), 0, m, 12)
+            if !zero(w, r) {
+                rsaops.setup(mut w, m, 12)
+                rsaops.mont(mut w, k, k, rsaops.slot(11), m, 12)
+                invert(mut w, k, m)
+                rsaops.mont(mut w, s, d, rsaops.slot(11), m, 12)
+                rsaops.mont(mut w, s, r, s, m, 12)
+                addMod(mut w, s, s, e, m)
+                rsaops.mont(mut w, s, s, inverse(), m, 12)
+                if !zero(w, s) {
+                    pos = integer(w, r, mut der, 2)
+                    pos = integer(w, s, mut der, pos)
+                    der[0] = 48
+                    der[1] = pos - 2
+                    return pos
+                }
+            }
+        }
+    }
+    return 0
+}
+
+fn sign(seed: u8[], message: u8[], n: u64, mut out: u8[]) -> u64 {
+    digest = bytes(48)
+    if !rsapad.hash384(message, n, mut digest) { return 0 }
+    w = array(1632)
+    nonce = bytes(48)
+    der = bytes(104)
+    size = signature(mut w, seed, digest, mut nonce, mut der)
+    rsaops.clearWords(mut w, 0, w.len)
+    for i in 0..nonce.len { nonce[i] = 0 }
+    if size == 0 || size > out.len { return 0 }
+    for i in 0..size { out[i] = der[i] }
+    return size
+}

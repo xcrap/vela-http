@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path
+import runpy
 import socket
 import ssl
 import struct
@@ -132,6 +133,7 @@ fn main() {
         if msg.ok || again.ok { fail("expected terminal protocol error") }
         print(msg.error)
     } else {
+        if arg(4) != "" { http.defaultTrust(arg(4))? }
         result = http.wsConnect(arg(2), arg(3), 2000)
         if result.ok { fail("accepted invalid handshake") }
         print(result.error)
@@ -213,12 +215,22 @@ class WebSocket(unittest.TestCase):
 
     @contextmanager
     def client(self, mode, scheme="ws"):
+        extra = []
+        if scheme == "wss":
+            # A configured anchor lets the client start TLS. The untrusted
+            # peer test presents a certificate from a different issuer.
+            trust = self.work / "trust"
+            if not trust.exists():
+                trust.mkdir()
+                helpers = runpy.run_path(str(Path(__file__).with_name("modern.py")))
+                helpers["certificates"](next(helpers["tools"]("openssl")), trust)
+            extra = ["", trust / "ca.pem"]
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             listener.listen()
             listener.settimeout(4)
             port = listener.getsockname()[1]
-            with self.program(mode, f"{scheme}://127.0.0.1:{port}/chat?a=1"):
+            with self.program(mode, f"{scheme}://127.0.0.1:{port}/chat?a=1", *extra):
                 sock, _ = listener.accept()
                 with sock, sock.makefile("rb") as stream:
                     sock.settimeout(4)
@@ -280,7 +292,14 @@ class WebSocket(unittest.TestCase):
         for name in ("wsOpen", "wsAccept", "wsPoll", "wsFlush", "wsWaitAny"):
             self.assertEqual(symbols["http." + name]["file"], "@std/http.vel")
         for name in ("wsOpen", "wsAccept"):
-            self.assertIn("http.wsWireParse", symbols["http." + name]["calls"])
+            self.assertIn("http." + name + "Native", symbols["http." + name]["calls"])
+        self.assertIn("http.hOpenClient", symbols["http.wsOpenNative"]["calls"])
+        for name in ("hOpenClient", "wsAcceptNative"):
+            self.assertIn("http.wsWireHandshake", symbols["http." + name]["calls"])
+        self.assertIn("http.hReceiveRound", symbols["http.wsReadBlob"]["calls"])
+        self.assertIn("http.hReceiveHeader", symbols["http.hReceiveRound"]["calls"])
+        self.assertIn("http.wsWireParse", symbols["http.hReceiveHeader"]["calls"])
+        self.assertIn("http.wsWireWrite", symbols["http.hSendEncode"]["calls"])
         self.assertIn("http.wsReadiness", symbols["http.wsWireParse"]["calls"])
         self.assertIn("http.wsComplete", symbols["http.wsWireParse"]["calls"])
         self.assertIn("http.wsSendError", symbols["http.wsWireWrite"]["calls"])

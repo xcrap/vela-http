@@ -1,0 +1,258 @@
+// TLS 1.3 handshake messages (RFC 8446 section 4, RFC 9001).
+// ClientHello, ServerHello and EncryptedExtensions. Each message starts
+// with its 1-byte type and 3-byte big-endian length. The caller wraps
+// these bytes in TLS records or QUIC CRYPTO frames.
+//
+// The profile uses TLS 1.3 only, TLS_AES_128_GCM_SHA256 (0x1301),
+// X25519 and Ed25519, P-256, P-384 or RSA-PSS signatures. The
+// helloread module parses exactly these layouts.
+//
+// Every writer checks its inputs and the room in out before writing, puts
+// the message at out[0] and returns its total length. It returns 0 and
+// leaves out unchanged for invalid input or too little room.
+//
+// Limits: host and alpn at most 255 bytes, transport parameters at most
+// 4096 bytes and a legacy session id at most 32 bytes. An empty host,
+// empty alpn or zero pn omits that extension.
+
+// Fixed extension sizes in a ClientHello, including their 4-byte headers:
+// supported_groups 8, signature_algorithms 8, key_share 42 and
+// supported_versions 7.
+fn clientFixed() -> u64 {
+    return 65
+}
+
+fn put8(mut out: u8[], at: u64, value: u64) -> u64 {
+    out[at] = value & 255
+    return at + 1
+}
+
+fn put16(mut out: u8[], at: u64, value: u64) -> u64 {
+    out[at] = (value >> 8) & 255
+    out[at + 1] = value & 255
+    return at + 2
+}
+
+fn put24(mut out: u8[], at: u64, value: u64) -> u64 {
+    out[at] = (value >> 16) & 255
+    out[at + 1] = (value >> 8) & 255
+    out[at + 2] = value & 255
+    return at + 3
+}
+
+fn putBytes(mut out: u8[], at: u64, src: u8[], count: u64) -> u64 {
+    for i in 0..count { out[at + i] = src[i] }
+    return at + count
+}
+
+fn putText(mut out: u8[], at: u64, text: string) -> u64 {
+    for i in 0..text.len { out[at + i] = text[i] }
+    return at + text.len
+}
+
+// KeyShareEntry for x25519: group 0x001d, key length 0x0020, 32 key bytes.
+fn putShare(mut out: u8[], at: u64, share: u8[]) -> u64 {
+    pos = put16(mut out, at, 29)
+    pos = put16(mut out, pos, 32)
+    return putBytes(mut out, pos, share, 32)
+}
+
+// application_layer_protocol_negotiation (0x0010) with one protocol name:
+// extension length a + 3, list length a + 1, name length a, name.
+fn putAlpn(mut out: u8[], at: u64, alpn: string) -> u64 {
+    a = alpn.len
+    pos = put16(mut out, at, 16)
+    pos = put16(mut out, pos, a + 3)
+    pos = put16(mut out, pos, a + 1)
+    pos = put8(mut out, pos, a)
+    return putText(mut out, pos, alpn)
+}
+
+// quic_transport_parameters (0x0039) carrying params[0..pn] unchanged.
+fn putParams(mut out: u8[], at: u64, params: u8[], pn: u64) -> u64 {
+    pos = put16(mut out, at, 57)
+    pos = put16(mut out, pos, pn)
+    return putBytes(mut out, pos, params, pn)
+}
+
+// ClientHello with an empty legacy_session_id, one cipher suite and the
+// null compression method. Extensions in order: server_name (if host),
+// supported_groups, signature_algorithms, ALPN (if alpn), key_share,
+// supported_versions and quic_transport_parameters (if pn > 0).
+fn client(random: u8[], share: u8[], host: string, alpn: string, params: u8[], pn: u64,
+    mut out: u8[]) -> u64 {
+    return offer(random, share, host, alpn, params, pn, false, mut out)
+}
+
+fn offer(random: u8[], share: u8[], host: string, alpn: string, params: u8[], pn: u64, ec: bool,
+    mut out: u8[]) -> u64 {
+    h = host.len
+    a = alpn.len
+    if random.len < 32 || share.len < 32 || h > 255 || a > 255 || pn > 4096 ||
+        pn > params.len { return 0 }
+    ext = clientFixed()
+    extra = 0
+    if ec {
+        extra = 16
+        ext = ext + extra
+    }
+    if h > 0 { ext = ext + h + 9 }
+    if a > 0 { ext = ext + a + 7 }
+    if pn > 0 { ext = ext + pn + 4 }
+    // version 2, random 32, session id 1, suites 4, compression 2, ext length 2
+    body = 43 + ext
+    total = 4 + body
+    if total > out.len { return 0 }
+
+    pos = put8(mut out, 0, 1)             // client_hello
+    pos = put24(mut out, pos, body)
+    pos = put16(mut out, pos, 771)        // legacy_version 0x0303
+    pos = putBytes(mut out, pos, random, 32)
+    pos = put8(mut out, pos, 0)           // empty legacy_session_id
+    pos = put16(mut out, pos, 2)          // cipher_suites length
+    pos = put16(mut out, pos, 4865)       // TLS_AES_128_GCM_SHA256 0x1301
+    pos = put8(mut out, pos, 1)           // one compression method
+    pos = put8(mut out, pos, 0)           // null
+    pos = put16(mut out, pos, ext)
+
+    if h > 0 {
+        pos = put16(mut out, pos, 0)      // server_name
+        pos = put16(mut out, pos, h + 5)
+        pos = put16(mut out, pos, h + 3)  // server_name_list length
+        pos = put8(mut out, pos, 0)       // host_name
+        pos = put16(mut out, pos, h)
+        pos = putText(mut out, pos, host)
+    }
+    pos = put16(mut out, pos, 10)         // supported_groups 0x000a
+    pos = put16(mut out, pos, 4)
+    pos = put16(mut out, pos, 2)
+    pos = put16(mut out, pos, 29)         // x25519 0x001d
+    pos = put16(mut out, pos, 13)         // signature_algorithms 0x000d
+    pos = put16(mut out, pos, 4 + extra)
+    pos = put16(mut out, pos, 2 + extra)
+    pos = put16(mut out, pos, 2055)
+    if ec {
+        pos = put16(mut out, pos, 1027)
+        pos = put16(mut out, pos, 1283)
+        // RSA-PSS for CertificateVerify, PKCS#1 also for issuer signatures.
+        pos = put16(mut out, pos, 2052)
+        pos = put16(mut out, pos, 2053)
+        pos = put16(mut out, pos, 2054)
+        pos = put16(mut out, pos, 1025)
+        pos = put16(mut out, pos, 1281)
+        pos = put16(mut out, pos, 1537)
+    }
+    if a > 0 { pos = putAlpn(mut out, pos, alpn) }
+    pos = put16(mut out, pos, 51)         // key_share 0x0033
+    pos = put16(mut out, pos, 38)
+    pos = put16(mut out, pos, 36)         // client_shares length
+    pos = putShare(mut out, pos, share)
+    pos = put16(mut out, pos, 43)         // supported_versions 0x002b
+    pos = put16(mut out, pos, 3)
+    pos = put8(mut out, pos, 2)
+    pos = put16(mut out, pos, 772)        // TLS 1.3 0x0304
+    if pn > 0 { pos = putParams(mut out, pos, params, pn) }
+    if pos != total { return 0 }
+    return total
+}
+
+// ServerHello echoing session[0..sn] as legacy_session_id_echo, selecting
+// TLS_AES_128_GCM_SHA256 and the null compression method, with key_share
+// then supported_versions (the order of RFC 9001 appendix A.3).
+fn server(random: u8[], share: u8[], session: u8[], sn: u64, mut out: u8[]) -> u64 {
+    if random.len < 32 || share.len < 32 || sn > 32 || sn > session.len { return 0 }
+    // version 2, random 32, session id 1 + sn, suite 2, compression 1,
+    // ext length 2, key_share 40 and supported_versions 6.
+    body = 86 + sn
+    total = 4 + body
+    if total > out.len { return 0 }
+
+    pos = put8(mut out, 0, 2)             // server_hello
+    pos = put24(mut out, pos, body)
+    pos = put16(mut out, pos, 771)        // legacy_version 0x0303
+    pos = putBytes(mut out, pos, random, 32)
+    pos = put8(mut out, pos, sn)
+    pos = putBytes(mut out, pos, session, sn)
+    pos = put16(mut out, pos, 4865)       // TLS_AES_128_GCM_SHA256 0x1301
+    pos = put8(mut out, pos, 0)           // null compression
+    pos = put16(mut out, pos, 46)         // extensions length
+    pos = put16(mut out, pos, 51)         // key_share 0x0033
+    pos = put16(mut out, pos, 36)
+    pos = putShare(mut out, pos, share)
+    pos = put16(mut out, pos, 43)         // supported_versions 0x002b
+    pos = put16(mut out, pos, 2)
+    pos = put16(mut out, pos, 772)        // TLS 1.3 0x0304
+    if pos != total { return 0 }
+    return total
+}
+
+// EncryptedExtensions with ALPN (if alpn) then quic_transport_parameters
+// (if pn > 0). With neither the message is 08 000002 0000.
+fn extensions(alpn: string, params: u8[], pn: u64, mut out: u8[]) -> u64 {
+    a = alpn.len
+    if a > 255 || pn > 4096 || pn > params.len { return 0 }
+    ext = 0
+    if a > 0 { ext = ext + a + 7 }
+    if pn > 0 { ext = ext + pn + 4 }
+    body = 2 + ext
+    total = 4 + body
+    if total > out.len { return 0 }
+
+    pos = put8(mut out, 0, 8)             // encrypted_extensions
+    pos = put24(mut out, pos, body)
+    pos = put16(mut out, pos, ext)
+    if a > 0 { pos = putAlpn(mut out, pos, alpn) }
+    if pn > 0 { pos = putParams(mut out, pos, params, pn) }
+    if pos != total { return 0 }
+    return total
+}
+
+// Append psk_key_exchange_modes(psk_dhe_ke) to a fresh ClientHello to
+// request tickets. With a ticket, add early_data and one last extension
+// pre_shared_key. Reserve the binder before the transcript is hashed so
+// length fields include its final length (RFC 8446 section 4.2.11.2).
+fn pskOffer(mut out: u8[], n: u64, ticket: u8[], tn: u64, age: u64) -> u64 {
+    if n < 47 || n > out.len || n > 6000 || tn > 256 || tn > ticket.len { return 0 }
+    total = n + 6
+    if tn != 0 { total = total + 4 + 4 + 8 + tn + 35 }
+    if total > out.len { return 0 }
+    put24(mut out, 1, total - 4)
+    put16(mut out, 45, total - 47)
+    at = put16(mut out, n, 45)
+    at = put16(mut out, at, 2)
+    at = put16(mut out, at, 257)
+    if tn == 0 { return at }
+    at = put16(mut out, at, 42)
+    at = put16(mut out, at, 0)
+    at = put16(mut out, at, 41)
+    at = put16(mut out, at, 43 + tn)
+    at = put16(mut out, at, 6 + tn)
+    at = put16(mut out, at, tn)
+    at = putBytes(mut out, at, ticket, tn)
+    at = put16(mut out, at, age >> 16)
+    at = put16(mut out, at, age)
+    at = put16(mut out, at, 33)
+    at = put8(mut out, at, 32)
+    for i in 0..32 { out[at + i] = 0 }
+    return at + 32
+}
+
+// Select the first (and only) PSK identity together with X25519.
+fn pskSelect(mut out: u8[], n: u64, sn: u64) -> u64 {
+    if sn > 32 || n != 90 + sn || out.len < n + 6 { return 0 }
+    put24(mut out, 1, n + 2)
+    put16(mut out, 42 + sn, n + 6 - 44 - sn)
+    put16(mut out, n, 41)
+    put16(mut out, n + 2, 2)
+    return put16(mut out, n + 4, 0)
+}
+
+// QUIC signals early acceptance only in EncryptedExtensions. No TLS
+// EndOfEarlyData message is sent on a QUIC connection (RFC 9001).
+fn earlyAccept(mut out: u8[], n: u64) -> u64 {
+    if n < 6 || n > 6000 || n + 4 > out.len { return 0 }
+    put24(mut out, 1, n)
+    put16(mut out, 4, n - 2)
+    put16(mut out, n, 42)
+    return put16(mut out, n + 2, 0)
+}

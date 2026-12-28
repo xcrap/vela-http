@@ -1,0 +1,168 @@
+// RFC 8017 signature encodings for the SHA-2 schemes used by TLS and X.509.
+// The TLS PSS profile uses MGF1 with the same digest and hLen salt bytes.
+import sha256
+import sha512
+import linuxsys
+
+fn hashSize(scheme: u64) -> u64 {
+    if scheme == 1025 || scheme == 2052 { return 32 }
+    if scheme == 1281 || scheme == 2053 { return 48 }
+    if scheme == 1537 || scheme == 2054 { return 64 }
+    return 0
+}
+
+// FIPS 180-4, sections 5.3.4 and 6.5. SHA-384 shares the SHA-512 compression
+// function but starts with different constants and emits six state words.
+fn hash384(input: u8[], n: u64, mut out: u8[]) -> bool {
+    if n > input.len || out.len < 48 { return false }
+    k = array(80)
+    if !sha512.roundConstants(mut k) { return false }
+    h = array(8)
+    h[0] = 0xcbbb9d5dc1059ed8
+    h[1] = 0x629a292a367cd507
+    h[2] = 0x9159015a3070dd17
+    h[3] = 0x152fecd8f70e5939
+    h[4] = 0x67332667ffc00b31
+    h[5] = 0x8eb44a8768581511
+    h[6] = 0xdb0c2e0d64f98fa7
+    h[7] = 0x47b5481dbefa4fa4
+    w = array(80)
+    blocks = n / 128
+    for i in 0..blocks { sha512.compress(input, i * 128, k, mut w, mut h) }
+    tail = bytes(256)
+    rest = n % 128
+    for i in 0..rest { tail[i] = input[n - rest + i] }
+    tail[rest] = 128
+    size = 128
+    if rest >= 112 { size = 256 }
+    for i in 0..8 {
+        tail[size - 16 + i] = ((n >> 61) >> (56 - i * 8)) & 255
+        tail[size - 8 + i] = ((n << 3) >> (56 - i * 8)) & 255
+    }
+    for i in 0..size / 128 { sha512.compress(tail, i * 128, k, mut w, mut h) }
+    for i in 0..48 { out[i] = (h[i / 8] >> (56 - (i % 8) * 8)) & 255 }
+    return true
+}
+
+fn hash(data: u8[], n: u64, len: u64, mut digest: u8[]) -> bool {
+    if len == 32 { return sha256.hash(data, n, mut digest) }
+    if len == 48 { return hash384(data, n, mut digest) }
+    return len == 64 && sha512.hash(data, n, mut digest)
+}
+
+// DigestInfo ::= SEQUENCE { AlgorithmIdentifier, OCTET STRING digest }.
+// Check all padding and DER by regenerating the entire encoded message.
+fn v15(digest: u8[], len: u64, k: u64, mut out: u8[]) {
+    oid = 1
+    if len == 48 { oid = 2 }
+    if len == 64 { oid = 3 }
+    prefix = [48,len + 17,48,13,6,9,96,134,72,1,101,3,4,2,oid,5,0,4,len]
+    at = k - len - prefix.len
+    out[0] = 0
+    out[1] = 1
+    for i in 2..at - 1 { out[i] = 255 }
+    out[at - 1] = 0
+    for i in 0..prefix.len { out[at + i] = prefix[i] }
+    for i in 0..len { out[k - len + i] = digest[i] }
+}
+
+// XOR MGF1(seed, n) into the data block. The counter is big endian.
+// No supported RSA modulus needs more than sixteen hash invocations.
+fn mgf(seed: u8[], len: u64, mut block: u8[], first: u64, n: u64) -> bool {
+    input = bytes(68)
+    digest = bytes(64)
+    for i in 0..len { input[i] = seed[i] }
+    pos = 0
+    while pos < n {
+        input[len + 3] = pos / len
+        if !hash(input, len + 4, len, mut digest) { return false }
+        count = len
+        if count > n - pos { count = n - pos }
+        for i in 0..count {
+            at = first + pos + i
+            block[at] = block[at] ^ digest[i]
+        }
+        pos = pos + count
+    }
+    return true
+}
+
+fn pssHash(digest: u8[], salt: u8[], len: u64, mut out: u8[]) -> bool {
+    input = bytes(136)
+    for i in 0..len {
+        input[8 + i] = digest[i]
+        input[8 + len + i] = salt[i]
+    }
+    return hash(input, 8 + len * 2, len, mut out)
+}
+
+// Shift count for the leading byte of EM. At 8 unused bits an entire
+// leading zero octet is outside EM, though still part of the RSA integer.
+fn unused(first: u64) -> u64 {
+    bits = 1
+    v = first
+    while v < 128 && bits < 8 {
+        bits = bits + 1
+        v = v << 1
+    }
+    return bits
+}
+
+fn encode(message: u8[], n: u64, scheme: u64, k: u64, top: u64, mut out: u8[]) -> bool {
+    len = hashSize(scheme)
+    digest = bytes(64)
+    if len == 0 || k < 256 || k > out.len || k > 512 || top == 0 ||
+        !hash(message, n, len, mut digest) { return false }
+    if scheme < 2048 {
+        v15(digest, len, k, mut out)
+        return true
+    }
+    salt = heap(len)
+    seed = bytes(64)
+    if linuxsys.osRandom(mut salt, 0) != len || !pssHash(digest, salt, len, mut seed) { return false }
+    bits = unused(top)
+    first = bits / 8
+    split = k - 1 - len
+    for i in 0..split - len - 1 { out[i] = 0 }
+    out[split - len - 1] = 1
+    for i in 0..len {
+        out[split - len + i] = salt[i]
+        out[split + i] = seed[i]
+    }
+    out[k - 1] = 188
+    if !mgf(seed, len, mut out, first, split - first) { return false }
+    out[0] = out[0] & (255 >> bits)
+    return true
+}
+
+fn check(message: u8[], n: u64, scheme: u64, k: u64, top: u64, em: u8[]) -> bool {
+    len = hashSize(scheme)
+    digest = bytes(64)
+    if len == 0 || k < 256 || k > em.len || k > 512 || top == 0 ||
+        !hash(message, n, len, mut digest) { return false }
+    block = bytes(512)
+    bad = 0
+    if scheme < 2048 {
+        v15(digest, len, k, mut block)
+        for i in 0..k { bad = bad | (block[i] ^ em[i]) }
+        return bad == 0
+    }
+    bits = unused(top)
+    first = bits / 8
+    mask = 255 >> bits
+    if em[k - 1] != 188 || (em[0] & mask) != em[0] { return false }
+    split = k - 1 - len
+    seed = bytes(64)
+    for i in 0..split { block[i] = em[i] }
+    for i in 0..len { seed[i] = em[split + i] }
+    if !mgf(seed, len, mut block, first, split - first) { return false }
+    block[0] = block[0] & mask
+    for i in 0..split - len - 1 { bad = bad | block[i] }
+    bad = bad | (block[split - len - 1] ^ 1)
+    salt = bytes(64)
+    expected = bytes(64)
+    for i in 0..len { salt[i] = block[split - len + i] }
+    if !pssHash(digest, salt, len, mut expected) { return false }
+    for i in 0..len { bad = bad | (seed[i] ^ expected[i]) }
+    return bad == 0
+}

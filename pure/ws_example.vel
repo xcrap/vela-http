@@ -1,0 +1,14 @@
+import sock
+import ws
+
+fn echo(opcode: u64, message: u8[], size: u64, mut reply: u8[]) -> u64 {
+    if (opcode != 1 && opcode != 2) || size > reply.len || size > message.len { return sock.error() }
+    for i in 0..size { reply[i] = message[i] }
+    return size
+}
+
+fn main() {
+    if ws.run(sock.argNumber(1, 8081), sock.argNumber(2, 0), echo) == sock.error() {
+        sock.quit(1)
+    }
+}

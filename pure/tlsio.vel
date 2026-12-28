@@ -1,0 +1,644 @@
+// TLS 1.3 over an already-connected, nonblocking socket. The TCP descriptor
+// remains the caller's. After use, finish the plaintext channel before
+// closing TCP. Check finish even after EOF to detect a truncated stream.
+import sock
+import linuxsys
+import tls
+import tls12
+import helloread
+import hkdf
+import gcm
+
+struct Channel {
+    fd: u64
+    pid: u64
+}
+
+fn unavailable() -> Channel { return Channel(~0, 0) }
+
+fn remaining(deadline: u64) -> u64 {
+    now = sock.now()
+    if now >= deadline { return 0 }
+    return deadline - now
+}
+
+fn exact(fd: u64, deadline: u64, mut data: u8[], count: u64) -> bool {
+    used = 0
+    while used < count {
+        n = sock.read(fd, mut data, used, count - used, remaining(deadline))
+        if n == 0 || n > count - used { return false }
+        used = used + n
+    }
+    return true
+}
+
+fn be16(data: u8[], at: u64) -> u64 { return data[at] * 256 + data[at + 1] }
+
+fn messageSize(data: u8[], at: u64) -> u64 {
+    return 4 + data[at + 1] * 65536 + be16(data, at + 2)
+}
+
+// A direction holds key[0..16], iv[16..28] and a little-endian sequence
+// number. Each traffic secret change starts a fresh record sequence.
+fn epoch(state: u8[], server: bool, app: bool, mut traffic: u8[]) -> bool {
+    secret = bytes(32)
+    empty = bytes(1)
+    iv = bytes(12)
+    if traffic.len != 36 || !tls.secret(state, server, app, mut secret) { return false }
+    if !hkdf.label(secret, "key", empty, 0, mut traffic, 16) ||
+        !hkdf.label(secret, "iv", empty, 0, mut iv, 12) { return false }
+    for i in 0..12 { traffic[16 + i] = iv[i] }
+    sock.pack(mut traffic, 28, 0, 8)
+    return true
+}
+
+// Apply the RFC 8446 nonce construction. Keep each AES-GCM epoch below
+// 2^24 records, including any KeyUpdate and close alerts.
+fn material(mut traffic: u8[], mut key: u8[], mut nonce: u8[]) -> bool {
+    if traffic.len != 36 { return false }
+    sequence = sock.unpack(traffic, 28)
+    if sequence >= 16777216 { return false }
+    for i in 0..16 { key[i] = traffic[i] }
+    for i in 0..12 { nonce[i] = traffic[16 + i] }
+    for i in 0..8 { nonce[11 - i] = nonce[11 - i] ^ traffic[28 + i] }
+    sock.pack(mut traffic, 28, sequence + 1, 8)
+    return true
+}
+
+fn prefix(mut out: u8[], kind: u64, n: u64) {
+    out[0] = kind
+    out[1] = 3
+    out[2] = 3
+    out[3] = n / 256
+    out[4] = n % 256
+}
+
+// Append the inner content type, authenticate the five-byte outer header,
+// and return a complete record ready for partial writes. No padding on send.
+fn seal(mut traffic: u8[], kind: u64, mut plain: u8[], n: u64, mut wire: u8[]) -> u64 {
+    if n > 16384 || n >= plain.len || n + 22 > wire.len { return 0 }
+    key = bytes(16)
+    nonce = bytes(12)
+    aad = bytes(5)
+    prefix(mut aad, 23, n + 17)
+    plain[n] = kind
+    if !material(mut traffic, mut key, mut nonce) ||
+        !gcm.seal(key, nonce, aad, 5, plain, n + 1, mut wire) { return 0 }
+    for i in 0..n + 17 { wire[n + 21 - i] = wire[n + 16 - i] }
+    for i in 0..5 { wire[i] = aad[i] }
+    return n + 22
+}
+
+// On error kind is zero and size is the fatal alert description. Use 0
+// for I/O failures and alerts already reported by the peer.
+struct Frame {
+    kind: u64
+    size: u64
+}
+
+fn decrypt(mut traffic: u8[], header: u8[], wire: u8[], mut plain: u8[]) -> Frame {
+    if header.len != 5 || header[0] != 23 || header[1] != 3 || header[2] != 3 { return Frame(0, 10) }
+    size = be16(header, 3)
+    // The complete inner plaintext, including type and padding, is capped
+    // at 16385 bytes. AES-GCM contributes a further 16 tag bytes.
+    if size < 17 || size > 16401 || size > wire.len || size - 16 > plain.len { return Frame(0, 22) }
+    key = bytes(16)
+    nonce = bytes(12)
+    if !material(mut traffic, mut key, mut nonce) ||
+        !gcm.open(key, nonce, header, 5, wire, size, mut plain) { return Frame(0, 20) }
+    end = size - 16
+    while end != 0 && plain[end - 1] == 0 { end = end - 1 }
+    if end == 0 { return Frame(0, 10) }
+    n = end - 1
+    kind = plain[n]
+    if n > 16384 { return Frame(0, 22) }
+    if (kind == 21 && n == 2) || (kind == 22 && n != 0) || kind == 23 { return Frame(kind, n) }
+    return Frame(0, 10)
+}
+
+fn alert(fd: u64, code: u64, encrypted: bool, mut tx: u8[]) {
+    if code == 0 { return }
+    wire = bytes(32)
+    n = 7
+    if encrypted {
+        data = bytes(3)
+        data[0] = 2
+        data[1] = code
+        n = seal(mut tx, 21, mut data, 2, mut wire)
+    } else {
+        prefix(mut wire, 21, 2)
+        wire[5] = 2
+        wire[6] = code
+    }
+    if n != 0 { sock.send(fd, wire, 0, n, 500) }
+}
+
+// Send handshake bytes in bounded fragments. Never coalesce a plaintext
+// Hello with encrypted handshake data across a key boundary.
+fn sendFlight(fd: u64, deadline: u64, mut tx: u8[], encrypted: bool, data: u8[], start: u64, end: u64) -> bool {
+    if start >= end || end > data.len { return false }
+    plain = heap(16385)
+    wire = heap(16406)
+    at = start
+    while at < end {
+        n = end - at
+        if n > 16384 { n = 16384 }
+        total = n + 5
+        if encrypted {
+            if !linuxsys.copy(mut plain, 0, data, at, n) { return false }
+            total = seal(mut tx, 22, mut plain, n, mut wire)
+        } else {
+            prefix(mut wire, 22, n)
+            if !linuxsys.copy(mut wire, 5, data, at, n) { return false }
+        }
+        if total == 0 || sock.send(fd, wire, 0, total, remaining(deadline)) != total { return false }
+        at = at + n
+    }
+    return true
+}
+
+// Compatibility CCS is ignored only after ClientHello has been sent or
+// received and before the peer's Finished, under the handshake deadline.
+fn helloHeader(fd: u64, deadline: u64, afterClientHello: bool, mut head: u8[]) -> bool {
+    dummy = bytes(1)
+    while exact(fd, deadline, mut head, 5) {
+        if head[0] == 22 { return true }
+        if !afterClientHello || head[0] != 20 || be16(head, 3) != 1 ||
+            !exact(fd, deadline, mut dummy, 1) || dummy[0] != 1 { return false }
+    }
+    return false
+}
+
+fn readHello(fd: u64, deadline: u64, afterClientHello: bool, mut msg: u8[]) -> u64 {
+    head = bytes(5)
+    used = 0
+    while used < msg.len {
+        if !helloHeader(fd, deadline, afterClientHello, mut head) { return 0 }
+        n = be16(head, 3)
+        if n == 0 || n > 16384 || n > msg.len - used { return 0 }
+        at = used
+        used = used + n
+        while at < used {
+            part = sock.read(fd, mut msg, at, used - at, remaining(deadline))
+            if part == 0 || part > used - at { return 0 }
+            at = at + part
+        }
+        if used >= 4 {
+            size = messageSize(msg, 0)
+            if size > msg.len || used > size { return 0 }
+            if used == size { return size }
+        }
+    }
+    return 0
+}
+
+// Only protected handshake messages contribute to this flight's transcript.
+fn receiveFlight(fd: u64, deadline: u64, server: bool, alpn: string, host: string, pin: u8[],
+    mut state: u8[], mut rx: u8[], mut tx: u8[], seed: u8[], der: u8[], issuer: u8[],
+    mut peerDer: u8[]) -> u64 {
+    header = bytes(5)
+    wire = heap(16401)
+    plain = heap(16385)
+    queue = heap(81920)
+    msg = heap(65536)
+    reply = heap(32768)
+    peer = bytes(4096)
+    used = 0
+    while true {
+        if !exact(fd, deadline, mut header, 5) { return 0 }
+        n = be16(header, 3)
+        if n == 0 || n > wire.len { return 22 }
+        if !exact(fd, deadline, mut wire, n) { return 0 }
+        if header[0] != 20 || n != 1 || wire[0] != 1 {
+            frame = decrypt(mut rx, header, wire, mut plain)
+            if frame.kind == 0 { return frame.size }
+            if frame.kind == 21 { return 0 }
+            if frame.kind != 22 { return 10 }
+            if !linuxsys.copy(mut queue, used, plain, 0, frame.size) { return 22 }
+            used = used + frame.size
+            at = 0
+            while used - at >= 4 && messageSize(queue, at) <= used - at {
+                size = messageSize(queue, at)
+                if !linuxsys.copy(mut msg, 0, queue, at, size) { return 50 }
+                at = at + size
+                if server {
+                    step = tls.serverAuthMessage(mut state, msg, size, issuer, mut peerDer)
+                    if step == 0 { return 51 }
+                    if step == 2 {
+                        if at != used { return 10 }
+                        return 256
+                    }
+                } else {
+                    result = tls.clientFlightAuth(mut state, msg, size, alpn, host, pin,
+                        mut peer, mut reply, seed, der)
+                    if result == 0 { return 40 }
+                    if result > 1 {
+                        if at != used { return 10 }
+                        if !sendFlight(fd, deadline, mut tx, true, reply, 0, result) { return 0 }
+                        return 256
+                    }
+                }
+            }
+            if used - at >= 4 && messageSize(queue, at) > msg.len { return 50 }
+            used = used - at
+            if at != 0 {
+                for i in 0..used { queue[i] = queue[at + i] }
+            }
+        }
+    }
+    return 0
+}
+
+// NewSessionTicket is optional. Validate the structure but never store a
+// ticket or enable early data. The bridge only accepts full handshakes.
+fn ticket(data: u8[], start: u64, end: u64) -> bool {
+    if end - start < 18 { return false }
+    i = start + 13 + data[start + 12]
+    if i + 2 > end { return false }
+    n = be16(data, i)
+    i = i + 2 + n
+    if n == 0 || i + 2 > end || be16(data, i) != end - i - 2 { return false }
+    i = i + 2
+    while i < end {
+        if i + 4 > end { return false }
+        i = i + 4 + be16(data, i + 2)
+    }
+    return i == end
+}
+
+struct Post {
+    used: u64
+    change: u64
+}
+
+// A KeyUpdate must end its record. Reassemble other post-handshake
+// fragments without exposing them on the application descriptor.
+fn postHandshake(server: bool, plain: u8[], n: u64, mut pending: u8[], have: u64) -> Post {
+    bad = Post(0, 3)
+    if !linuxsys.copy(mut pending, have, plain, 0, n) { return bad }
+    used = have + n
+    at = 0
+    while used - at >= 4 && messageSize(pending, at) <= used - at {
+        end = at + messageSize(pending, at)
+        if pending[at] == 24 {
+            if end != at + 5 || end != used || pending[at + 4] > 1 { return bad }
+            return Post(0, 1 + pending[at + 4])
+        }
+        if pending[at] != 4 || server || !ticket(pending, at, end) { return bad }
+        at = end
+    }
+    if used - at >= 4 && messageSize(pending, at) > 65536 { return bad }
+    if at != 0 {
+        for i in 0..used - at { pending[i] = pending[at + i] }
+    }
+    return Post(used - at, 0)
+}
+
+// Each side buffers a single record. A short read, blocked write or partial
+// TLS header on one side must not prevent progress in the other direction.
+struct Reader {
+    used: u64
+    first: u64
+    end: u64
+    post: u64
+    closed: bool
+    acknowledge: bool
+    error: u64
+    progress: u64
+}
+
+fn readFailed(code: u64) -> Reader {
+    return Reader(0, 0, 0, 0, false, false, code, 0)
+}
+
+fn receive(fd: u64, local: u64, server: bool, reader: Reader, mut state: u8[], mut rx: u8[],
+    mut head: u8[], mut wire: u8[], mut plain: u8[], mut pending: u8[]) -> Reader {
+    r = reader
+    if r.closed || r.acknowledge { return r }
+    if r.first < r.end {
+        n = sock.kWrite(local, plain, r.first, r.end - r.first)
+        if n == ~0 - 1 { return r }
+        if n == 0 || n > r.end - r.first { return readFailed(256) }
+        r.first = r.first + n
+        r.progress = r.progress + n
+        return r
+    }
+    if r.used < 5 {
+        n = sock.kRead(fd, mut head, r.used, 5 - r.used)
+        if n == ~0 - 1 { return r }
+        // Preserve the difference between a transport EOF at a record
+        // boundary and any partial record, alert, or authentication failure.
+        if n == 0 && r.used == 0 && r.post == 0 { return readFailed(257) }
+        if n == 0 || n > 5 - r.used { return readFailed(256) }
+        r.used = r.used + n
+        r.progress = r.progress + n
+        if r.used < 5 { return r }
+        if head[0] != 23 || head[1] != 3 || head[2] != 3 { return readFailed(10) }
+        if be16(head, 3) < 17 || be16(head, 3) > wire.len { return readFailed(22) }
+    }
+    need = be16(head, 3) + 5 - r.used
+    n = sock.kRead(fd, mut wire, r.used - 5, need)
+    if n == ~0 - 1 { return r }
+    if n == 0 || n > need { return readFailed(256) }
+    r.used = r.used + n
+    r.progress = r.progress + n
+    if n < need { return r }
+    r.used = 0
+    frame = decrypt(mut rx, head, wire, mut plain)
+    if frame.kind == 0 { return readFailed(frame.size) }
+    if frame.kind == 22 {
+        post = postHandshake(server, plain, frame.size, mut pending, r.post)
+        if post.change == 3 { return readFailed(10) }
+        r.post = post.used
+        if post.change != 0 {
+            if !tls.update(mut state, !server) || !epoch(state, !server, true, mut rx) { return readFailed(80) }
+            r.acknowledge = post.change == 2
+        }
+    } else if r.post != 0 {
+        return readFailed(10)
+    } else if frame.kind == 21 {
+        // user_canceled is advisory. Only close_notify authenticates EOF.
+        if plain[1] == 90 { return r }
+        if plain[1] != 0 { return readFailed(256) }
+        linuxsys.osShutdown(local, 1)
+        r.closed = true
+    } else {
+        r.first = 0
+        r.end = frame.size
+    }
+    return r
+}
+
+struct Writer {
+    first: u64
+    end: u64
+    closing: bool
+    progress: u64
+}
+
+fn transmit(fd: u64, local: u64, server: bool, writer: Writer, acknowledge: bool,
+    mut state: u8[], mut tx: u8[], mut plain: u8[], mut wire: u8[]) -> Writer {
+    w = writer
+    failed = Writer(0, ~0, false, 0)
+    if w.first == w.end {
+        w.first = 0
+        if acknowledge || sock.unpack(tx, 28) >= 16777215 {
+            // KeyUpdate itself uses the current sending key.
+            plain[0] = 24
+            plain[1] = 0
+            plain[2] = 0
+            plain[3] = 1
+            plain[4] = 0
+            w.end = seal(mut tx, 22, mut plain, 5, mut wire)
+            if !tls.update(mut state, server) || !epoch(state, server, true, mut tx) { return failed }
+        } else {
+            n = sock.kRead(local, mut plain, 0, 16384)
+            if n == ~0 - 1 { return writer }
+            if n > 16384 { return failed }
+            if n == 0 {
+                plain[0] = 1
+                plain[1] = 0
+                w.end = seal(mut tx, 21, mut plain, 2, mut wire)
+                w.closing = true
+            } else {
+                w.end = seal(mut tx, 23, mut plain, n, mut wire)
+            }
+        }
+        if w.end == 0 { return failed }
+    }
+    // RFC 8446 section 6.1 permits a peer to close its read side without
+    // waiting for our close_notify. Preserve this distinction until the
+    // relay can check that it authenticated the peer's own closure alert.
+    // The syscall layer reports EPIPE, ECONNRESET and ENOTCONN with Linux numbers.
+    sent = linuxsys.osWrite(fd, wire, w.first, w.end - w.first)
+    if w.closing && (sent == 0 - 32 || sent == 0 - 104 || sent == 0 - 107) {
+        return Writer(0, ~0, true, 0)
+    }
+    n = sock.normalize(sent)
+    if n == ~0 - 1 { return w }
+    if n == 0 || n > w.end - w.first { return failed }
+    w.first = w.first + n
+    w.progress = w.progress + n
+    return w
+}
+
+fn relayCode(fd: u64, local: u64, server: bool, mut state: u8[], mut rx: u8[], mut tx: u8[]) -> u64 {
+    head = bytes(5)
+    incoming = heap(16401)
+    decrypted = heap(16385)
+    pending = heap(81920)
+    outgoing = heap(16406)
+    payload = heap(16385)
+    r = Reader(0, 0, 0, 0, false, false, 0, 0)
+    w = Writer(0, 0, false, 0)
+    idle = sock.now()
+    written = idle
+    answering = false
+    while true {
+        beforeRead = r.progress
+        beforeWrite = w.progress
+        ready = w.first == w.end
+        if ready && r.acknowledge { answering = true }
+        w = transmit(fd, local, server, w, r.acknowledge, mut state, mut tx, mut payload, mut outgoing)
+        if w.end == ~0 {
+            // All application data was written before the closing record.
+            if w.closing && r.closed { return 0 }
+            return 1
+        }
+        if ready { r.acknowledge = false }
+        if w.closing && w.first == w.end {
+            linuxsys.osShutdown(fd, 1)
+            return 0
+        }
+        // Service the local writer (including EOF) between consecutive
+        // KeyUpdate requests, even if the peer always has more data ready.
+        if answering {
+            if w.first == w.end { answering = false }
+        } else if !w.closing {
+            r = receive(fd, local, server, r, mut state, mut rx, mut head, mut incoming, mut decrypted, mut pending)
+        }
+        if r.error != 0 {
+            if r.error == 257 && w.first == w.end { return 2 }
+            if r.error < 256 && w.first == w.end { alert(fd, r.error, true, mut tx) }
+            return 1
+        }
+        now = sock.now()
+        if ready || w.progress != beforeWrite { written = now }
+        if now - written > 10000 { return 1 }
+        if r.progress != beforeRead || w.progress != beforeWrite {
+            idle = now
+        } else {
+            if now - idle > 30000 { return 1 }
+            // osPoll handles one descriptor. Sleep only when neither side
+            // advanced and always retry both after a bounded poll slice.
+            if w.first < w.end {
+                sock.kWait(fd, 1, 4)
+            } else if r.first < r.end {
+                sock.kWait(local, 1, 4)
+            } else {
+                sock.kWait(local, 0, 4)
+            }
+        }
+    }
+    return 1
+}
+
+// Fork only after the handshake has authenticated the peer. Neither the
+// application nor a second worker ever encrypts under this connection's keys.
+fn bridge(fd: u64, server: bool, mut state: u8[], mut rx: u8[], mut tx: u8[]) -> Channel {
+    if !epoch(state, !server, true, mut rx) || !epoch(state, server, true, mut tx) { return unavailable() }
+    return startRelay(fd, server, mut state, mut rx, mut tx)
+}
+
+// Internal process setup. Use client or server to authenticate and set keys.
+fn startRelay(fd: u64, server: bool, mut state: u8[], mut rx: u8[], mut tx: u8[]) -> Channel {
+    pair = bytes(8)
+    if linuxsys.osSocketPair(mut pair) != 0 { return unavailable() }
+    raw = sock.unpack(pair, 0)
+    local = sock.socketDescriptor(raw & 4294967295)
+    remote = sock.socketDescriptor(raw >> 32)
+    if local == ~0 || remote == ~0 {
+        sock.close(local)
+        sock.close(remote)
+        return unavailable()
+    }
+    parent = linuxsys.osPid()
+    pid = linuxsys.osFork()
+    if pid == 0 {
+        sock.close(local)
+        code = 1
+        if linuxsys.osParentSignal(1, 9, 0, 0, 0) == 0 && linuxsys.osParent() == parent {
+            code = relayCode(fd, remote, server, mut state, mut rx, mut tx)
+        }
+        sock.close(remote)
+        sock.close(fd)
+        sock.quit(code)
+        return unavailable()
+    }
+    sock.close(remote)
+    if pid > 2147483647 {
+        sock.close(local)
+        return unavailable()
+    }
+    return Channel(local, pid)
+}
+
+// Finish exactly once. Half-close the local writer so queued bytes drain
+// before close_notify, then collect only this channel's child, retrying EINTR.
+fn finish(channel: Channel) -> bool {
+    return finishMessage(channel, false)
+}
+
+// Only protocols with a verified message boundary can distinguish a fully
+// received message from truncation when a peer omits close_notify.
+fn finishMessage(channel: Channel, complete: bool) -> bool {
+    if channel.fd > 2147483647 || channel.pid == 0 || channel.pid > 2147483647 { return false }
+    linuxsys.osShutdown(channel.fd, 1)
+    status = bytes(4)
+    result = linuxsys.osWait(channel.pid, mut status)
+    while result == 0 - 4 { result = linuxsys.osWait(channel.pid, mut status) }
+    sock.close(channel.fd)
+    return result == channel.pid && status[0] == 0 && (status[1] == 0 || (complete && status[1] == 2))
+}
+
+fn client(fd: u64, host: string, alpn: string, pin: u8[]) -> Channel {
+    empty = heap(0)
+    return clientAuth(fd, host, alpn, pin, empty, empty, sock.now() + 15000)
+}
+
+fn clientAuth(fd: u64, host: string, alpn: string, pin: u8[], seed: u8[], der: u8[],
+              deadline: u64) -> Channel {
+    if fd > 2147483647 || pin.len < 32 { return unavailable() }
+    if (seed.len != 0 || der.len != 0) && !tls.keyMatches(seed, der, der.len) { return unavailable() }
+    issuer = heap(0)
+    unused = bytes(1)
+    state = heap(131072)
+    rx = bytes(36)
+    tx = bytes(36)
+    empty = bytes(1)
+    msg = heap(32768)
+    sent = tls.clientHello(mut state, host, alpn, empty, 0, mut msg)
+    if !sendFlight(fd, deadline, mut tx, false, msg, 0, sent) { return unavailable() }
+    n = readHello(fd, deadline, true, mut msg)
+    if n == 0 || !tls.clientServerHello(mut state, msg, n) ||
+        !epoch(state, true, false, mut rx) || !epoch(state, false, false, mut tx) {
+        if n != 0 { alert(fd, 40, false, mut tx) }
+        return unavailable()
+    }
+    result = receiveFlight(fd, deadline, false, alpn, host, pin, mut state, mut rx, mut tx,
+        seed, der, issuer, mut unused)
+    if result != 256 {
+        alert(fd, result, true, mut tx)
+        return unavailable()
+    }
+    return bridge(fd, false, mut state, mut rx, mut tx)
+}
+
+fn server(fd: u64, alpn: string, seed: u8[], der: u8[], dn: u64) -> Channel {
+    selected = array(1)
+    return negotiate(fd, alpn, seed, der, dn, mut selected)
+}
+
+// A hosted endpoint can negotiate HTTP/2 or HTTP/1.1 on the same socket.
+// Only choose a protocol explicitly offered in a valid ClientHello.
+fn negotiate(fd: u64, protocol: string, seed: u8[], der: u8[], dn: u64, mut selected: u64[]) -> Channel {
+    issuer = heap(0)
+    unused = bytes(1)
+    return negotiateAuth(fd, protocol, seed, der, dn, mut selected, issuer, mut unused)
+}
+
+fn negotiateAuth(fd: u64, protocol: string, seed: u8[], der: u8[], dn: u64, mut selected: u64[],
+                 issuer: u8[], mut peerDer: u8[]) -> Channel {
+    if selected.len == 0 { return unavailable() }
+    selected[0] = 0
+    if fd > 2147483647 || seed.len < 32 || dn == 0 || dn > der.len || dn > 16384 { return unavailable() }
+    deadline = sock.now() + 15000
+    state = heap(131072)
+    rx = bytes(36)
+    tx = bytes(36)
+    empty = bytes(1)
+    peer = bytes(4096)
+    msg = heap(65536)
+    flight = heap(32768)
+    info = array(1)
+    n = readHello(fd, deadline, false, mut msg)
+    if n == 0 { return unavailable() }
+    alpn = protocol
+    // The freestanding entry points also use this path. Compare the
+    // literal bytes without pulling in the hosted text runtime.
+    if protocol.len == 4 && protocol[0] == 104 && protocol[1] == 116 &&
+       protocol[2] == 116 && protocol[3] == 112 {
+        scheme = tls.identityScheme(seed, der, dn)
+        if tls12.offered(msg, n, scheme) {
+            fallback = tls12.accept(fd, deadline, msg, n, seed, der, dn, mut selected, issuer, mut peerDer)
+            return Channel(fallback.fd, fallback.pid)
+        }
+        share = bytes(32)
+        session = bytes(32)
+        parsed = array(2)
+        alpn = ""
+        if helloread.accepts(msg, n, "h2", scheme, mut share, mut session, mut peer, mut parsed) {
+            alpn = "h2"
+            selected[0] = 2
+        } else if helloread.accepts(msg, n, "http/1.1", scheme, mut share, mut session, mut peer, mut parsed) {
+            alpn = "http/1.1"
+            selected[0] = 1
+        }
+    }
+    if issuer.len != 0 && !tls.requestClientIdentity(mut state) { return unavailable() }
+    total = tls.serverFlight(mut state, msg, n, alpn, empty, 0, seed, der, dn, mut peer, mut flight, mut info)
+    if total == 0 || !epoch(state, true, false, mut tx) || !epoch(state, false, false, mut rx) {
+        alert(fd, 40, false, mut tx)
+        return unavailable()
+    }
+    if !sendFlight(fd, deadline, mut tx, false, flight, 0, info[0]) ||
+        !sendFlight(fd, deadline, mut tx, true, flight, info[0], total) ||
+        !epoch(state, true, true, mut tx) { return unavailable() }
+    result = receiveFlight(fd, deadline, true, alpn, "", empty, mut state, mut rx, mut tx,
+        seed, der, issuer, mut peerDer)
+    if result != 256 {
+        alert(fd, result, true, mut tx)
+        return unavailable()
+    }
+    return bridge(fd, true, mut state, mut rx, mut tx)
+}

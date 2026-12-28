@@ -1,0 +1,802 @@
+import linuxsys
+import cert
+import p384
+import certnames
+import ed25519
+import p256
+import rsa
+import rsaalg
+import constraints
+import crl
+import ocsp
+import certfetch
+import sock
+
+// Build a bounded path from the leaf through the peer's unordered list.
+// Only local certificates may terminate it. Exact DER name matching and
+// authority key identifiers select candidates, never establish trust.
+
+// Byte offsets recorded by hChainLayout, all into the same certificate:
+//  0, 1   TBSCertificate, first header byte and end
+//  2, 3   serialNumber contents
+//  4, 5   TBS signature AlgorithmIdentifier, first header byte and end
+//  6, 7   issuer Name, first header byte and end
+//  8, 9   validity contents
+// 10, 11  subject Name, first header byte and end
+// 12, 13  subjectPublicKeyInfo, first header byte and end
+// 14      extensions [3], first header byte (it ends with the TBS)
+// 15, 16  outer signatureAlgorithm, first header byte and end
+// 17, 18  signatureValue BIT STRING contents, unused-bits byte first
+//
+// Extension facts recorded by hChainExtensions, three words per extension:
+// contents of the extnValue OCTET STRING (first, end) and 0 when absent,
+// 1 when present and noncritical or 2 when present and critical.
+//  0 subjectAltName, 3 subjectKeyIdentifier, 6 authorityKeyIdentifier,
+//  9 basicConstraints, 12 keyUsage, 15 extKeyUsage, 18 nameConstraints
+
+fn hostChain(leaf: u8[], issuer: u8[], host: string, utc: u64) -> bool {
+    return checkChain(leaf, issuer, host, utc, false)
+}
+
+fn clientChain(leaf: u8[], issuer: u8[], utc: u64) -> bool {
+    return checkChain(leaf, issuer, "", utc, true)
+}
+
+fn checkChain(leaf: u8[], issuer: u8[], host: string, utc: u64, client: bool) -> bool {
+    empty = bytes(1)
+    offsets = array(1)
+    return signedBy(leaf, issuer, host, utc, client, 0, leaf, empty, offsets, 0)
+}
+
+// Match the issuer name before allocating and verifying a candidate. The
+// selected certificate is fully decoded and checked again by signedBy.
+fn named(der: u8[], start: u64, end: u64, subject: u8[], a: u64, b: u64) -> bool {
+    outer = cert.field(der, start, end, 48)
+    if outer.end != end { return false }
+    body = cert.field(der, outer.data, end, 48)
+    version = cert.field(der, body.data, body.end, 160)
+    serial = cert.field(der, version.end, body.end, 2)
+    alg = cert.field(der, serial.end, body.end, 48)
+    issuer = cert.field(der, alg.end, body.end, 48)
+    period = cert.field(der, issuer.end, body.end, 48)
+    name = cert.field(der, period.end, body.end, 48)
+    return name.end != 0 && hChainSame(der, period.end, name.end, subject, a, b)
+}
+
+fn path(leaf: u8[], peers: u8[], n: u64, store: u8[], host: string, now: u64, client: bool) -> bool {
+    if store.len > 32 && store[0] == 254 {
+        offset = sock.unpack(store, 24)
+        if store[1] != 1 || store[2] > 2 || store[3] > 2 || offset < 40 ||
+            offset > 1_048_616 || offset >= store.len || store.len - offset > 1_048_576 { return false }
+        anchors = heap(store.len - offset)
+        policy = heap(offset)
+        return linuxsys.copy(mut anchors, 0, store, offset, anchors.len) &&
+            linuxsys.copy(mut policy, 0, store, 0, offset) &&
+            configured(leaf, peers, n, anchors, host, now, client, policy)
+    }
+    empty = bytes(32)
+    return configured(leaf, peers, n, store, host, now, client, empty)
+}
+
+fn configured(leaf: u8[], peers: u8[], n: u64, store: u8[], host: string, now: u64, client: bool, policy: u8[]) -> bool {
+    if n > peers.len || n > 65536 || store.len == 0 || store.len > 1_048_576 { return false }
+    offsets = array(10)
+    count = 0
+    pos = 0
+    while pos < n {
+        entry = cert.field(peers, pos, n, 48)
+        if entry.end <= pos || entry.end - pos > 16384 || count >= 9 { return false }
+        count = count + 1
+        offsets[count] = entry.end
+        pos = entry.end
+    }
+    // Validate the entire local store even if its first entry matches.
+    pos = 0
+    roots = 0
+    exact = false
+    while pos < store.len {
+        anchor = cert.field(store, pos, store.len, 48)
+        if anchor.end <= pos || anchor.end - pos > 16384 || roots >= 512 { return false }
+        if !client && hChainSame(store, pos, anchor.end, leaf, 0, leaf.len) { exact = true }
+        roots = roots + 1
+        pos = anchor.end
+    }
+    if exact {
+        lp = array(19)
+        if !hChainLayout(leaf, mut lp) { return false }
+        points = certfetch.extension(leaf, lp, false)
+        aia = certfetch.extension(leaf, lp, true)
+        if policy[2] == 0 || (policy[2] == 2 && points.end == 0 && !certfetch.advertisesOCSP(leaf, aia)) { return certnames.valid(leaf, leaf.len, host, now) }
+    }
+    // Try all local paths first. Only a second pass may extend the peer
+    // list with fetched certificates. Keep one budget across both passes.
+    budget = array(5)
+    budget[0] = 32
+    budget[2] = 12
+    if policy[3] != 0 {
+        budget[3] = sock.now() + 5000
+        deadline = sock.unpack(policy, 32)
+        if deadline != 0 && deadline < budget[3] { budget[3] = deadline }
+    }
+    if visit(leaf, leaf, peers, offsets, count, store, host, now, client, 0, 0, policy, mut budget) { return true }
+    if policy[3] == 0 || budget[4] != 0 || count == 9 { return false }
+    budget[1] = 4
+    return visit(leaf, leaf, peers, offsets, count, store, host, now, client, 0, 0, policy, mut budget)
+}
+
+// Backtrack over alternate issuers. A bit per peer entry prevents cycles,
+// and the shared candidate budget also bounds work for duplicate names.
+fn visit(child: u8[], endpoint: u8[], peers: u8[], offsets: u64[], count: u64, store: u8[], host: string,
+    now: u64, client: bool, depth: u64, used: u64, policy: u8[], mut budget: u64[]) -> bool {
+    layout = array(19)
+    if depth > 8 || budget[0] == 0 || !hChainLayout(child, mut layout) { return false }
+    pos = 0
+    while pos < store.len {
+        entry = cert.field(store, pos, store.len, 48)
+        if entry.end <= pos { return false }
+        if named(store, pos, entry.end, child, layout[6], layout[7]) {
+            if budget[0] == 0 { return false }
+            budget[0] = budget[0] - 1
+            anchor = heap(entry.end - pos)
+            if !linuxsys.copy(mut anchor, 0, store, pos, anchor.len) { return false }
+            if signedBy(child, anchor, host, now, client, depth, endpoint, peers, offsets, used) {
+                if statusOK(child, layout, anchor, policy, now, mut budget) { return true }
+                budget[4] = 1
+            }
+        }
+        pos = entry.end
+    }
+    if depth >= 8 { return false }
+    for i in 0..count {
+        first = offsets[i]
+        end = offsets[i + 1]
+        if (used & (1 << i)) == 0 && named(peers, first, end, child, layout[6], layout[7]) {
+            if budget[0] == 0 { return false }
+            budget[0] = budget[0] - 1
+            parent = heap(end - first)
+            if !linuxsys.copy(mut parent, 0, peers, first, parent.len) { return false }
+            if signedBy(child, parent, host, now, client, depth, endpoint, peers, offsets, used) &&
+                visit(parent, endpoint, peers, offsets, count, store, host, now, client, depth + 1,
+                    used | (1 << i), policy, mut budget) {
+                if statusOK(child, layout, parent, policy, now, mut budget) { return true }
+                budget[4] = 1
+            }
+        }
+    }
+    if budget[1] == 0 || count >= 9 || budget[4] != 0 { return false }
+    aia = certfetch.extension(child, layout, true)
+    for i in 0..4 {
+        uri = certfetch.location(child, aia, 2, i)
+        if uri.end == 0 || budget[1] == 0 || budget[0] == 0 { return false }
+        budget[1] = budget[1] - 1
+        data = heap(16384)
+        size = certfetch.get(child, uri, policy, budget[3], mut data)
+        ranges = array(10)
+        added = certfetch.issuers(data, size, mut ranges)
+        at = offsets[count]
+        if added != 0 && count + added <= 9 && at + ranges[added] - ranges[0] <= 65536 {
+            // Append the complete unordered set to the untrusted peers
+            // before following any edge. Only the original store can
+            // terminate the path, even if the CMS includes a root.
+            more = heap(at + ranges[added] - ranges[0])
+            ends = array(10)
+            for j in 0..count + 1 { ends[j] = offsets[j] }
+            for j in 1..added + 1 { ends[count + j] = at + ranges[j] - ranges[0] }
+            if !linuxsys.copy(mut more, 0, peers, 0, at) ||
+                !linuxsys.copy(mut more, at, data, ranges[0], more.len - at) { return false }
+            for j in count..count + added {
+                if named(more, ends[j], ends[j + 1], child, layout[6], layout[7]) {
+                    if budget[0] == 0 { return false }
+                    budget[0] = budget[0] - 1
+                    parent = heap(ends[j + 1] - ends[j])
+                    if !linuxsys.copy(mut parent, 0, more, ends[j], parent.len) { return false }
+                    if signedBy(child, parent, host, now, client, depth, endpoint, more, ends, used) &&
+                        visit(parent, endpoint, more, ends, count + added, store, host, now, client, depth + 1,
+                            used | (1 << j), policy, mut budget) {
+                        if statusOK(child, layout, parent, policy, now, mut budget) { return true }
+                        budget[4] = 1
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    return false
+}
+
+fn crlStatus(data: u8[], child: u8[], lp: u64[], issuer: u8[], now: u64) -> u64 {
+    p = array(19)
+    status = crl.inspect(data, child, lp, now, mut p)
+    if status == 0 { return 0 }
+    ip = array(19)
+    ef = array(21)
+    if !hChainLayout(issuer, mut ip) || !hChainExtensions(issuer, ip[14], ip[1], mut ef) ||
+        !hChainAuthority(data, p, issuer, ef, ip, true) { return 0 }
+    bits = cert.field(issuer, ef[12], ef[13], 3)
+    if bits.end - bits.data < 2 || (issuer[bits.data + 1] & 2) == 0 ||
+        !signatureOK(data, p, issuer) { return 0 }
+    return status
+}
+
+// Require current signed evidence for every non-anchor on a verified
+// path. Mode 2 requires evidence for certificates advertising a CRL or OCSP.
+fn statusOK(child: u8[], lp: u64[], issuer: u8[], policy: u8[], now: u64, mut budget: u64[]) -> bool {
+    if policy[2] == 0 { return true }
+    points = certfetch.extension(child, lp, false)
+    pos = 40
+    clear = false
+    while pos < policy.len {
+        entry = cert.field(policy, pos, policy.len, 48)
+        if entry.end <= pos { return false }
+        data = heap(entry.end - pos)
+        if !linuxsys.copy(mut data, 0, policy, pos, data.len) { return false }
+        status = crlStatus(data, child, lp, issuer, now)
+        if status == 2 { return false }
+        if status == 1 { clear = true }
+        pos = entry.end
+    }
+    if clear { return true }
+    aia = certfetch.extension(child, lp, true)
+    if policy[2] == 2 && points.end == 0 && !certfetch.advertisesOCSP(child, aia) { return true }
+    if policy[3] == 0 { return false }
+    for i in 0..4 {
+        uri = certfetch.location(child, points, 0, i)
+        if uri.end == 0 || budget[2] == 0 {
+            return checkResponder(child, lp, issuer, policy, aia, mut budget)
+        }
+        budget[2] = budget[2] - 1
+        buf = heap(1_048_576)
+        n = certfetch.get(child, uri, policy, budget[3], mut buf)
+        if n > 0 {
+            data = heap(n)
+            if !linuxsys.copy(mut data, 0, buf, 0, n) { return false }
+            status = crlStatus(data, child, lp, issuer, now)
+            if status != 0 { return status == 1 }
+        }
+    }
+    return checkResponder(child, lp, issuer, policy, aia, mut budget)
+}
+
+fn checkResponder(child: u8[], lp: u64[], issuer: u8[], policy: u8[], aia: cert.Field, mut budget: u64[]) -> bool {
+    responder = certfetch.location(child, aia, 1, 0)
+    if responder.end == 0 || budget[2] == 0 { return false }
+    ip = array(19)
+    ef = array(21)
+    if !hChainLayout(issuer, mut ip) || !hChainExtensions(issuer, ip[14], ip[1], mut ef) { return false }
+    request = bytes(512)
+    count = ocsp.request(child, lp, issuer, ip, mut request)
+    if count == 0 { return false }
+    for i in 0..4 {
+        uri = certfetch.location(child, aia, 1, i)
+        if uri.end == 0 || budget[2] == 0 { return false }
+        budget[2] = budget[2] - 1
+        buf = heap(1_048_576)
+        n = certfetch.exchange(child, uri, policy, budget[3], request, count, mut buf)
+        if n != 0 {
+            data = heap(n)
+            p = array(19)
+            if !linuxsys.copy(mut data, 0, buf, 0, n) { return false }
+            now = cert.utcNow()
+            status = ocsp.inspect(data, child, lp, issuer, ip, now, mut p)
+            if status != 0 && responderOK(data, p, issuer, ip, ef, now) { return status == 1 }
+        }
+    }
+    return false
+}
+
+// No delegated paths beyond one certificate issued by this exact CA.
+// The CertID always uses the issuer, even when the response key differs.
+fn responderOK(data: u8[], p: u64[], issuer: u8[], ip: u64[], ef: u64[], now: u64) -> bool {
+    if p[8] == 0 {
+        bits = cert.field(issuer, ef[12], ef[13], 3)
+        return bits.end - bits.data >= 2 && (issuer[bits.data + 1] & 128) != 0 && signatureOK(data, p, issuer)
+    }
+    signer = heap(p[9] - p[8])
+    sp = array(19)
+    sf = array(21)
+    if !linuxsys.copy(mut signer, 0, data, p[8], signer.len) || !hChainLayout(signer, mut sp) ||
+        !hChainExtensions(signer, sp[14], sp[1], mut sf) || sp[11] - sp[10] <= 2 ||
+        !hChainSame(signer, sp[6], sp[7], issuer, ip[10], ip[11]) ||
+        ocsp.responder(data, p[6], p[7], signer, sp) != p[7] ||
+        !certnames.period(signer, sp[8], sp[9], now) || !certnames.period(signer, sp[8], sp[9], p[10]) {
+        return false
+    }
+    if ef[5] == 0 || sf[8] == 0 || !hChainAuthority(signer, sf, issuer, ef, ip, true) { return false }
+    aki = cert.field(signer, sf[6], sf[7], 48)
+    if signer[aki.data] != 128 || !hChainSubjectKey(signer, sf) || sf[2] == 2 || sf[20] != 0 ||
+        sf[11] == 0 || !hChainBasic(signer, sf, false) || sf[14] == 0 || !hChainUsage(signer, sf, false) ||
+        !ocsp.signingPurpose(signer, sf[15], sf[16]) || !ocsp.noCheck(signer, sp[14], sp[1]) ||
+        (ef[20] != 0 && !allowedNames(issuer, ef, signer)) { return false }
+    return signatureOK(signer, sp, issuer) && signatureOK(data, p, signer)
+}
+
+fn signedBy(leaf: u8[], issuer: u8[], host: string, utc: u64, client: bool, depth: u64,
+    endpoint: u8[], peers: u8[], offsets: u64[], used: u64) -> bool {
+    lp = array(19)
+    ip = array(19)
+    lf = array(21)
+    ef = array(21)
+    if !hChainLayout(leaf, mut lp) || !hChainLayout(issuer, mut ip) { return false }
+    if !hChainExtensions(leaf, lp[14], lp[1], mut lf) ||
+        !hChainExtensions(issuer, ip[14], ip[1], mut ef) { return false }
+
+    // The leaf names the anchor exactly. An empty issuer Name never matches.
+    if lp[7] - lp[6] <= 2 || !hChainSame(leaf, lp[6], lp[7], issuer, ip[10], ip[11]) { return false }
+    if !certnames.period(leaf, lp[8], lp[9], utc) || !certnames.period(issuer, ip[8], ip[9], utc) {
+        return false
+    }
+
+    if !hChainBasic(issuer, ef, true) || !allowsDepth(issuer, ef, depth) ||
+        !hChainUsage(issuer, ef, true) || !hChainPurpose(issuer, ef, client) ||
+        !hChainSubjectKey(issuer, ef) || ef[2] == 2 ||
+        !hChainAuthority(issuer, ef, issuer, ef, ip, false) { return false }
+
+    if ef[20] != 0 {
+        if !allowedNames(issuer, ef, endpoint) { return false }
+        for i in 0..offsets.len - 1 {
+            if (used & (1 << i)) != 0 {
+                below = heap(offsets[i + 1] - offsets[i])
+                if !linuxsys.copy(mut below, 0, peers, offsets[i], below.len) ||
+                    !allowedNames(issuer, ef, below) { return false }
+            }
+        }
+    }
+
+    // Only the leaf authenticates the endpoint. Every subsequent child was
+    // validated as a CA by the previous edge, including its path length.
+    if !hChainAuthority(leaf, lf, issuer, ef, ip, true) { return false }
+    if depth == 0 {
+        if lf[20] != 0 || !hChainBasic(leaf, lf, false) || !hChainUsage(leaf, lf, false) ||
+            !hChainPurpose(leaf, lf, client) || !hChainSubjectKey(leaf, lf) { return false }
+        if client {
+            if lp[11] - lp[10] == 2 || lf[2] == 2 { return false }
+        } else {
+            if lf[2] == 0 || (lp[11] - lp[10] == 2 && lf[2] != 2) ||
+                !hChainNames(leaf, lf[0], lf[1], host) { return false }
+        }
+    }
+
+    // The configured trust anchor is an input to validation. A root's own
+    // signature is outside the path. Verify every child, including each CA.
+    return signatureOK(leaf, lp, issuer)
+}
+
+fn signatureOK(leaf: u8[], lp: u64[], issuer: u8[]) -> bool {
+    ec = bytes(65)
+    if cert.p256Key(issuer, issuer.len, mut ec) { return ecSigned(leaf, lp, ec) }
+    key = bytes(32)
+    if cert.publicKey(issuer, issuer.len, mut key) { return hChainSigned(leaf, lp, key) }
+    wide = bytes(97)
+    if p384.publicKey(issuer, issuer.len, mut wide) {
+        header = [48,10,6,8,42,134,72,206,61,4,3]
+        if lp[16] - lp[15] != 12 || !hChainSame(leaf, lp[15], lp[15] + 11, header, 0, 11) ||
+            lp[18] <= lp[17] + 1 { return false }
+        kind = leaf[lp[16] - 1]
+        if kind < 2 || kind > 4 { return false }
+        count = lp[1] - lp[0]
+        length = lp[18] - lp[17] - 1
+        signed = heap(count)
+        proof = bytes(104)
+        return linuxsys.copy(mut signed, 0, leaf, lp[0], count) &&
+            linuxsys.copy(mut proof, 0, leaf, lp[17] + 1, length) &&
+            p384.verify(wide, signed, count, proof, length, (kind + 2) * 256 + 3)
+    }
+    scheme = rsaalg.algorithm(leaf, lp[15], lp[16])
+    if scheme == 0 || lp[18] <= lp[17] + 1 { return false }
+    size = lp[1] - lp[0]
+    sn = lp[18] - lp[17] - 1
+    message = heap(size)
+    signature = bytes(512)
+    modulus = bytes(520)
+    return rsa.publicKey(issuer, issuer.len, mut modulus) &&
+        linuxsys.copy(mut message, 0, leaf, lp[0], size) &&
+        linuxsys.copy(mut signature, 0, leaf, lp[17] + 1, sn) &&
+        rsa.verify(modulus, message, size, signature, sn, scheme)
+}
+
+fn allowedNames(issuer: u8[], facts: u64[], subject: u8[]) -> bool {
+    layout = array(19)
+    extensions = array(21)
+    return hChainLayout(subject, mut layout) &&
+        hChainExtensions(subject, layout[14], layout[1], mut extensions) &&
+        constraints.permitted(issuer, facts[18], facts[19], subject, extensions[0], extensions[1])
+}
+
+// hChainBasic already validated the encoding. Count every intermediate,
+// conservatively including self-issued rollover certificates.
+fn allowsDepth(der: u8[], facts: u64[], depth: u64) -> bool {
+    seq = cert.field(der, facts[9], facts[10], 48)
+    flag = cert.field(der, seq.data, seq.end, 1)
+    if flag.end == seq.end { return true }
+    limit = cert.field(der, flag.end, seq.end, 2)
+    return limit.end > limit.data && (limit.end - limit.data > 1 || der[limit.data] >= depth)
+}
+
+// Strict X.509 v3 framing: one certificate filling der, version 2, a positive
+// serial of at most 20 octets, matching inner and outer signature algorithms,
+// well-formed Names and key information, no unique identifiers, a present
+// extensions field ending the TBS and a signature BIT STRING without unused bits.
+fn hChainLayout(der: u8[], mut p: u64[]) -> bool {
+    n = der.len
+    if n < 2 || n > 65536 || p.len < 19 { return false }
+    whole = cert.field(der, 0, n, 48)
+    if whole.end != n { return false }
+    tbs = cert.field(der, whole.data, n, 48)
+    if tbs.end == 0 { return false }
+    stated = cert.field(der, tbs.data, tbs.end, 160)
+    if stated.end - stated.data != 3 || der[stated.data] != 2 || der[stated.data + 1] != 1 ||
+        der[stated.data + 2] != 2 { return false }
+    serial = cert.field(der, stated.end, tbs.end, 2)
+    width = serial.end - serial.data
+    if serial.end == 0 || width == 0 || width > 20 || der[serial.data] > 127 ||
+        (der[serial.data] == 0 && (width == 1 || der[serial.data + 1] < 128)) { return false }
+    algorithm = cert.field(der, serial.end, tbs.end, 48)
+    if algorithm.end == 0 || !hChainAlgorithm(der, serial.end, algorithm.end) { return false }
+    named = cert.field(der, algorithm.end, tbs.end, 48)
+    if named.end == 0 || !hChainName(der, algorithm.end, named.end) { return false }
+    validity = cert.field(der, named.end, tbs.end, 48)
+    if validity.end == 0 { return false }
+    subject = cert.field(der, validity.end, tbs.end, 48)
+    if subject.end == 0 || !hChainName(der, validity.end, subject.end) { return false }
+    spki = cert.field(der, subject.end, tbs.end, 48)
+    if spki.end == 0 || !hChainKeyInfo(der, subject.end, spki.end) { return false }
+    extensions = cert.field(der, spki.end, tbs.end, 163)
+    if extensions.end != tbs.end { return false }
+    signer = cert.field(der, tbs.end, n, 48)
+    if signer.end == 0 || !hChainAlgorithm(der, tbs.end, signer.end) ||
+        !hChainSame(der, serial.end, algorithm.end, der, tbs.end, signer.end) { return false }
+    sealed = cert.field(der, signer.end, n, 3)
+    if sealed.end != n || sealed.data == n || der[sealed.data] != 0 { return false }
+    p[0] = whole.data
+    p[1] = tbs.end
+    p[2] = serial.data
+    p[3] = serial.end
+    p[4] = serial.end
+    p[5] = algorithm.end
+    p[6] = algorithm.end
+    p[7] = named.end
+    p[8] = validity.data
+    p[9] = validity.end
+    p[10] = validity.end
+    p[11] = subject.end
+    p[12] = subject.end
+    p[13] = spki.end
+    p[14] = spki.end
+    p[15] = tbs.end
+    p[16] = signer.end
+    p[17] = sealed.data
+    p[18] = sealed.end
+    return true
+}
+
+// A single-byte, low-number tag inside der[at..limit]. Multi-byte tags are
+// never valid in the structures read here.
+fn hChainTag(der: u8[], at: u64, limit: u64) -> bool {
+    return at < limit && limit <= der.len && (der[at] & 31) != 31
+}
+
+fn hChainSame(a: u8[], first: u64, stop: u64, b: u8[], other: u64, otherStop: u64) -> bool {
+    if stop < first || otherStop < other || stop > a.len || otherStop > b.len ||
+        stop - first != otherStop - other { return false }
+    for i in 0..stop - first {
+        if a[first + i] != b[other + i] { return false }
+    }
+    return true
+}
+
+// AlgorithmIdentifier: an OID and at most one parameters element.
+fn hChainAlgorithm(der: u8[], first: u64, stop: u64) -> bool {
+    seq = cert.field(der, first, stop, 48)
+    if seq.end != stop { return false }
+    id = cert.field(der, seq.data, stop, 6)
+    if !certnames.oid(der, id) { return false }
+    if id.end == stop { return true }
+    if !hChainTag(der, id.end, stop) { return false }
+    params = cert.field(der, id.end, stop, der[id.end])
+    return params.end == stop
+}
+
+// id-Ed25519 (1.3.101.112) with absent parameters, byte for byte.
+fn hChainEdwards(der: u8[], first: u64, stop: u64) -> bool {
+    expected = [48, 5, 6, 3, 43, 101, 112]
+    if stop > der.len || first > stop || stop - first != expected.len { return false }
+    for i in 0..expected.len {
+        if der[first + i] != expected[i] { return false }
+    }
+    return true
+}
+
+// SubjectPublicKeyInfo: an AlgorithmIdentifier and a nonempty BIT STRING
+// without unused bits.
+fn hChainKeyInfo(der: u8[], first: u64, stop: u64) -> bool {
+    seq = cert.field(der, first, stop, 48)
+    if seq.end != stop { return false }
+    algorithm = cert.field(der, seq.data, stop, 48)
+    if algorithm.end == 0 || !hChainAlgorithm(der, seq.data, algorithm.end) { return false }
+    bits = cert.field(der, algorithm.end, stop, 3)
+    return bits.end == stop && bits.end - bits.data >= 2 && der[bits.data] == 0
+}
+
+// Name: SEQUENCE OF nonempty SET OF { OID, one value }. Empty is allowed here.
+fn hChainName(der: u8[], first: u64, stop: u64) -> bool {
+    name = cert.field(der, first, stop, 48)
+    if name.end != stop { return false }
+    at = name.data
+    while at < stop {
+        rdn = cert.field(der, at, stop, 49)
+        if rdn.end == 0 || rdn.data == rdn.end { return false }
+        pos = rdn.data
+        while pos < rdn.end {
+            pair = cert.field(der, pos, rdn.end, 48)
+            if pair.end == 0 { return false }
+            kind = cert.field(der, pair.data, pair.end, 6)
+            if !certnames.oid(der, kind) || !hChainTag(der, kind.end, pair.end) { return false }
+            item = cert.field(der, kind.end, pair.end, der[kind.end])
+            if item.end != pair.end { return false }
+            pos = pair.end
+        }
+        at = rdn.end
+    }
+    return true
+}
+
+// Fact slot for a 2.5.29.x extension code, or 21 when it is not processed.
+fn hChainSlot(code: u64) -> u64 {
+    if code == 17 { return 0 }
+    if code == 14 { return 3 }
+    if code == 35 { return 6 }
+    if code == 19 { return 9 }
+    if code == 15 { return 12 }
+    if code == 37 { return 15 }
+    if code == 30 { return 18 }
+    return 21
+}
+
+// Extensions: a nonempty list, unique well-formed OIDs, DER BOOLEAN
+// criticality and nonempty values. Unknown critical extensions fail.
+fn hChainExtensions(der: u8[], first: u64, stop: u64, mut facts: u64[]) -> bool {
+    if facts.len < 21 { return false }
+    for i in 0..21 { facts[i] = 0 }
+    wrapper = cert.field(der, first, stop, 163)
+    if wrapper.end != stop { return false }
+    list = cert.field(der, wrapper.data, stop, 48)
+    if list.end != stop || list.data == stop { return false }
+    seen = array(64)
+    count = 0
+    at = list.data
+    while at < stop {
+        entry = cert.field(der, at, stop, 48)
+        if entry.end == 0 { return false }
+        id = cert.field(der, entry.data, entry.end, 6)
+        if !certnames.oid(der, id) || !certnames.unique(der, entry.data, id, mut seen, count) { return false }
+        count = count + 1
+        pos = id.end
+        critical = 0
+        if pos < entry.end && der[pos] == 1 {
+            flag = cert.field(der, pos, entry.end, 1)
+            if flag.end == 0 || flag.end - flag.data != 1 || der[flag.data] != 255 { return false }
+            critical = 1
+            pos = flag.end
+        }
+        content = cert.field(der, pos, entry.end, 4)
+        if content.end != entry.end || content.data == content.end { return false }
+        code = 0
+        if id.end - id.data == 3 && der[id.data] == 85 && der[id.data + 1] == 29 {
+            code = der[id.data + 2]
+        }
+        slot = hChainSlot(code)
+        if slot < 21 {
+            facts[slot] = content.data
+            facts[slot + 1] = content.end
+            facts[slot + 2] = critical + 1
+        } else if critical == 1 { return false }
+        at = entry.end
+    }
+    return true
+}
+
+// basicConstraints. An authority needs a critical extension asserting cA
+// with an optional nonnegative, minimally encoded pathLenConstraint. An end
+// entity may only carry the DER default: an empty SEQUENCE.
+fn hChainBasic(der: u8[], facts: u64[], authority: bool) -> bool {
+    if facts[11] == 0 { return !authority }
+    stop = facts[10]
+    seq = cert.field(der, facts[9], stop, 48)
+    if seq.end != stop { return false }
+    if !authority { return seq.data == stop }
+    if facts[11] != 2 { return false }
+    flag = cert.field(der, seq.data, stop, 1)
+    if flag.end == 0 || flag.end - flag.data != 1 || der[flag.data] != 255 { return false }
+    if flag.end == stop { return true }
+    limit = cert.field(der, flag.end, stop, 2)
+    size = limit.end - limit.data
+    return limit.end == stop && size > 0 && size <= 8 && der[limit.data] < 128 &&
+        (der[limit.data] != 0 || size == 1 || der[limit.data + 1] >= 128)
+}
+
+// keyUsage as a DER named bit list: at most two octets, no trailing zero
+// bits. An authority needs keyCertSign. An end entity needs
+// digitalSignature and cannot assert keyCertSign without cA.
+fn hChainUsage(der: u8[], facts: u64[], authority: bool) -> bool {
+    if facts[14] == 0 { return !authority }
+    stop = facts[13]
+    bits = cert.field(der, facts[12], stop, 3)
+    size = bits.end - bits.data
+    if bits.end != stop || size < 2 || size > 3 { return false }
+    unused = der[bits.data]
+    last = der[stop - 1]
+    if unused > 7 || ((last >> unused) & 1) != 1 || (last & ((1 << unused) - 1)) != 0 { return false }
+    usage = der[bits.data + 1]
+    if authority { return (usage & 4) != 0 }
+    return (usage & 128) != 0 && (usage & 4) == 0
+}
+
+// extKeyUsage, when present, must list id-kp-serverAuth.
+fn hChainPurpose(der: u8[], facts: u64[], client: bool) -> bool {
+    return facts[17] == 0 || certnames.usage(der, facts[15], facts[16], client)
+}
+
+// subjectKeyIdentifier, when present, is one nonempty OCTET STRING.
+fn hChainSubjectKey(der: u8[], facts: u64[]) -> bool {
+    if facts[5] == 0 { return true }
+    id = cert.field(der, facts[3], facts[4], 4)
+    return id.end == facts[4] && id.data < id.end
+}
+
+// authorityKeyIdentifier ::= SEQUENCE { [0] keyIdentifier, [1]
+// authorityCertIssuer, [2] authorityCertSerialNumber }, each optional, the
+// last two together, and never empty. With check set, each present value
+// must identify the anchor: its subjectKeyIdentifier when it has one, its
+// own issuer Name and its serialNumber.
+fn hChainAuthority(der: u8[], facts: u64[], anchor: u8[], af: u64[], ap: u64[], check: bool) -> bool {
+    if facts[8] == 0 { return true }
+    stop = facts[7]
+    list = cert.field(der, facts[6], stop, 48)
+    if list.end != stop || list.data == stop { return false }
+    at = list.data
+    if der[at] == 128 {
+        id = cert.field(der, at, stop, 128)
+        if id.end == 0 || id.data == id.end { return false }
+        if check && af[5] != 0 {
+            own = cert.field(anchor, af[3], af[4], 4)
+            if own.end != af[4] || !hChainSame(der, id.data, id.end, anchor, own.data, own.end) { return false }
+        }
+        at = id.end
+    }
+    named = false
+    if at < stop && der[at] == 161 {
+        issuers = cert.field(der, at, stop, 161)
+        if issuers.end == 0 || !hChainDirectory(der, issuers.data, issuers.end, anchor, ap[6], ap[7], check) {
+            return false
+        }
+        named = true
+        at = issuers.end
+    }
+    numbered = false
+    if at < stop && der[at] == 130 {
+        serial = cert.field(der, at, stop, 130)
+        if serial.end == 0 || serial.data == serial.end { return false }
+        if check && !hChainSame(der, serial.data, serial.end, anchor, ap[2], ap[3]) { return false }
+        numbered = true
+        at = serial.end
+    }
+    return at == stop && named == numbered
+}
+
+// GeneralName tags: otherName, rfc822Name, dNSName, x400Address,
+// directoryName, ediPartyName, URI, iPAddress and registeredID.
+fn hChainGeneral(tag: u64) -> bool {
+    return tag == 160 || tag == 129 || tag == 130 || tag == 163 || tag == 164 ||
+        tag == 165 || tag == 134 || tag == 135 || tag == 136
+}
+
+// Nonempty GeneralNames holding a directoryName. With check set, the first
+// directoryName must equal the Name at anchor[first..stop].
+fn hChainDirectory(der: u8[], first: u64, stop: u64, anchor: u8[], nameFirst: u64, nameStop: u64,
+    check: bool) -> bool {
+    if first >= stop { return false }
+    at = first
+    found = false
+    while at < stop {
+        if !hChainTag(der, at, stop) || !hChainGeneral(der[at]) { return false }
+        entry = cert.field(der, at, stop, der[at])
+        if entry.end == 0 || entry.data == entry.end { return false }
+        if der[at] == 164 && !found {
+            if !hChainName(der, entry.data, entry.end) { return false }
+            if check && !hChainSame(der, entry.data, entry.end, anchor, nameFirst, nameStop) { return false }
+            found = true
+        }
+        at = entry.end
+    }
+    return found
+}
+
+// subjectAltName for the reference identity. A DNS host matches a dNSName
+// ignoring ASCII case, or a wildcard that is exactly the leftmost label of a
+// name with at least three labels. IP addresses match only iPAddress entries
+// of their own family. Malformed or duplicate entries reject the leaf.
+fn hChainNames(der: u8[], first: u64, stop: u64, host: string) -> bool {
+    reference = heap(253)
+    kind = certnames.reference(host, mut reference)
+    if kind == 0 { return false }
+    size = certnames.referenceSize(host, kind)
+    list = cert.field(der, first, stop, 48)
+    if list.end != stop || list.data == stop { return false }
+    seen = array(128)
+    count = 0
+    at = list.data
+    matched = false
+    while at < stop {
+        if !hChainTag(der, at, stop) || !hChainGeneral(der[at]) { return false }
+        tag = der[at]
+        entry = cert.field(der, at, stop, tag)
+        if entry.end == 0 || !certnames.unique(der, at, entry, mut seen, count) { return false }
+        width = entry.end - entry.data
+        if tag == 130 {
+            wild = width > 2 && der[entry.data] == '*' && der[entry.data + 1] == '.'
+            if wild {
+                if !certnames.dnsName(der, entry.data + 2, entry.end) { return false }
+                if kind == 130 && hChainWildcard(der, entry.data + 2, entry.end, reference, size) {
+                    matched = true
+                }
+            } else {
+                if !certnames.dnsName(der, entry.data, entry.end) { return false }
+                if kind == 130 && width == size && certnames.equal(der, entry.data, reference, 0, size, true) {
+                    matched = true
+                }
+            }
+        } else if tag == 135 {
+            if width != 4 && width != 16 { return false }
+            if kind == 135 && width == size && certnames.equal(der, entry.data, reference, 0, size, false) {
+                matched = true
+            }
+        }
+        count = count + 1
+        at = entry.end
+    }
+    return matched
+}
+
+// der[first..stop] is the valid DNS suffix after "*.". It needs two labels.
+// The wildcard stands for the host's whole first label, which is nonempty.
+fn hChainWildcard(der: u8[], first: u64, stop: u64, reference: u8[], n: u64) -> bool {
+    if first >= stop || n > reference.len { return false }
+    dotted = false
+    for i in first..stop {
+        if der[i] == '.' { dotted = true }
+    }
+    if !dotted { return false }
+    label = 0
+    while label < n && reference[label] != '.' { label = label + 1 }
+    if label == 0 || label >= n { return false }
+    rest = n - label - 1
+    return rest == stop - first && certnames.equal(der, first, reference, label + 1, rest, true)
+}
+
+// Verify the exact TBSCertificate bytes against a 64-byte Ed25519 signature
+// made with key. Both algorithm fields must be id-Ed25519.
+fn hChainSigned(der: u8[], p: u64[], key: u8[]) -> bool {
+    if !hChainEdwards(der, p[4], p[5]) || !hChainEdwards(der, p[15], p[16]) ||
+        p[18] - p[17] != 65 || p[1] <= p[0] { return false }
+    size = p[1] - p[0]
+    message = heap(size)
+    signature = heap(64)
+    if !linuxsys.copy(mut message, 0, der, p[0], size) || !linuxsys.copy(mut signature, 0, der, p[17] + 1, 64) {
+        return false
+    }
+    return ed25519.verify(key, message, size, signature)
+}
+
+// ecdsa-with-SHA256 with absent parameters. Verify the complete, encoded
+// TBSCertificate including tag and length exactly as received.
+fn ecSigned(der: u8[], pos: u64[], key: u8[]) -> bool {
+    alg = [48,10,6,8,42,134,72,206,61,4,3,2]
+    if !hChainSame(der, pos[4], pos[5], alg, 0, alg.len) ||
+        !hChainSame(der, pos[15], pos[16], alg, 0, alg.len) || pos[18] <= pos[17] + 1 { return false }
+    n = pos[1] - pos[0]
+    sn = pos[18] - pos[17] - 1
+    msg = heap(n)
+    sig = bytes(72)
+    return linuxsys.copy(mut msg, 0, der, pos[0], n) &&
+        linuxsys.copy(mut sig, 0, der, pos[17] + 1, sn) && p256.verify(key, msg, n, sig, sn)
+}

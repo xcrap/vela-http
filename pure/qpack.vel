@@ -1,0 +1,516 @@
+import huff
+import hpack
+import qtable
+
+// RFC 9204 QPACK field sections and stream instructions. Fields are
+// flattened as in hpack: one name length byte, the name, a two-byte
+// big-endian value length, then the value. Both entry points return the
+// number of bytes written, or 0 for invalid input or insufficient space.
+
+// Input and output offsets after one string. Zero next means invalid.
+struct QStep {
+    next: u64
+    out: u64
+}
+
+// RFC 9204 Appendix A. Each entry is the name, one space, then the value.
+// Names never contain a space, so the first space separates the two.
+fn qEntry(i: u64) -> string {
+    if i == 0 { return ":authority " }
+    if i == 1 { return ":path /" }
+    if i == 2 { return "age 0" }
+    if i == 3 { return "content-disposition " }
+    if i == 4 { return "content-length 0" }
+    if i == 5 { return "cookie " }
+    if i == 6 { return "date " }
+    if i == 7 { return "etag " }
+    if i == 8 { return "if-modified-since " }
+    if i == 9 { return "if-none-match " }
+    if i == 10 { return "last-modified " }
+    if i == 11 { return "link " }
+    if i == 12 { return "location " }
+    if i == 13 { return "referer " }
+    if i == 14 { return "set-cookie " }
+    if i == 15 { return ":method CONNECT" }
+    if i == 16 { return ":method DELETE" }
+    if i == 17 { return ":method GET" }
+    if i == 18 { return ":method HEAD" }
+    if i == 19 { return ":method OPTIONS" }
+    if i == 20 { return ":method POST" }
+    if i == 21 { return ":method PUT" }
+    if i == 22 { return ":scheme http" }
+    if i == 23 { return ":scheme https" }
+    if i == 24 { return ":status 103" }
+    if i == 25 { return ":status 200" }
+    if i == 26 { return ":status 304" }
+    if i == 27 { return ":status 404" }
+    if i == 28 { return ":status 503" }
+    if i == 29 { return "accept */*" }
+    if i == 30 { return "accept application/dns-message" }
+    if i == 31 { return "accept-encoding gzip, deflate, br" }
+    if i == 32 { return "accept-ranges bytes" }
+    if i == 33 { return "access-control-allow-headers cache-control" }
+    if i == 34 { return "access-control-allow-headers content-type" }
+    if i == 35 { return "access-control-allow-origin *" }
+    if i == 36 { return "cache-control max-age=0" }
+    if i == 37 { return "cache-control max-age=2592000" }
+    if i == 38 { return "cache-control max-age=604800" }
+    if i == 39 { return "cache-control no-cache" }
+    if i == 40 { return "cache-control no-store" }
+    if i == 41 { return "cache-control public, max-age=31536000" }
+    if i == 42 { return "content-encoding br" }
+    if i == 43 { return "content-encoding gzip" }
+    if i == 44 { return "content-type application/dns-message" }
+    if i == 45 { return "content-type application/javascript" }
+    if i == 46 { return "content-type application/json" }
+    if i == 47 { return "content-type application/x-www-form-urlencoded" }
+    if i == 48 { return "content-type image/gif" }
+    if i == 49 { return "content-type image/jpeg" }
+    if i == 50 { return "content-type image/png" }
+    if i == 51 { return "content-type text/css" }
+    if i == 52 { return "content-type text/html; charset=utf-8" }
+    if i == 53 { return "content-type text/plain" }
+    if i == 54 { return "content-type text/plain;charset=utf-8" }
+    if i == 55 { return "range bytes=0-" }
+    if i == 56 { return "strict-transport-security max-age=31536000" }
+    if i == 57 { return "strict-transport-security max-age=31536000; includesubdomains" }
+    if i == 58 { return "strict-transport-security max-age=31536000; includesubdomains; preload" }
+    if i == 59 { return "vary accept-encoding" }
+    if i == 60 { return "vary origin" }
+    if i == 61 { return "x-content-type-options nosniff" }
+    if i == 62 { return "x-xss-protection 1; mode=block" }
+    if i == 63 { return ":status 100" }
+    if i == 64 { return ":status 204" }
+    if i == 65 { return ":status 206" }
+    if i == 66 { return ":status 302" }
+    if i == 67 { return ":status 400" }
+    if i == 68 { return ":status 403" }
+    if i == 69 { return ":status 421" }
+    if i == 70 { return ":status 425" }
+    if i == 71 { return ":status 500" }
+    if i == 72 { return "accept-language " }
+    if i == 73 { return "access-control-allow-credentials FALSE" }
+    if i == 74 { return "access-control-allow-credentials TRUE" }
+    if i == 75 { return "access-control-allow-headers *" }
+    if i == 76 { return "access-control-allow-methods get" }
+    if i == 77 { return "access-control-allow-methods get, post, options" }
+    if i == 78 { return "access-control-allow-methods options" }
+    if i == 79 { return "access-control-expose-headers content-length" }
+    if i == 80 { return "access-control-request-headers content-type" }
+    if i == 81 { return "access-control-request-method get" }
+    if i == 82 { return "access-control-request-method post" }
+    if i == 83 { return "alt-svc clear" }
+    if i == 84 { return "authorization " }
+    if i == 85 { return "content-security-policy script-src 'none'; object-src 'none'; base-uri 'none'" }
+    if i == 86 { return "early-data 1" }
+    if i == 87 { return "expect-ct " }
+    if i == 88 { return "forwarded " }
+    if i == 89 { return "if-range " }
+    if i == 90 { return "origin " }
+    if i == 91 { return "purpose prefetch" }
+    if i == 92 { return "server " }
+    if i == 93 { return "timing-allow-origin *" }
+    if i == 94 { return "upgrade-insecure-requests 1" }
+    if i == 95 { return "user-agent " }
+    if i == 96 { return "x-forwarded-for " }
+    if i == 97 { return "x-frame-options deny" }
+    if i == 98 { return "x-frame-options sameorigin" }
+    return ""
+}
+
+// Offset of the space that ends an entry's name.
+fn qSplit(e: string) -> u64 {
+    i = 0
+    while i < e.len && e[i] != ' ' { i = i + 1 }
+    return i
+}
+
+// Append e[first..stop] after a length header of `wide` bytes.
+fn qPutText(mut output: u8[], at: u64, e: string, first: u64, stop: u64, wide: u64) -> u64 {
+    if first > stop || stop > e.len { return 0 }
+    count = stop - first
+    pos = hpack.lengthPrefix(mut output, at, wide, count)
+    if pos == 0 { return 0 }
+    for k in 0..count { output[pos + k] = e[first + k] }
+    return pos + count
+}
+
+// Append src[first..first + count] after its length header. A name must be
+// nonempty, at most 255 bytes and free of uppercase ASCII. A value fits in
+// 65535 bytes.
+fn qPutBytes(mut output: u8[], at: u64, src: u8[], first: u64, count: u64, name: bool) -> u64 {
+    if first > src.len || count > src.len - first { return 0 }
+    if name {
+        if count == 0 || count > 255 { return 0 }
+        for k in 0..count {
+            c = src[first + k]
+            if c >= 'A' && c <= 'Z' { return 0 }
+        }
+        return hpack.emit(mut output, at, 1, src, first, count)
+    }
+    return hpack.emit(mut output, at, 2, src, first, count)
+}
+
+// Read a string whose length uses `bits` prefix bits, with the Huffman flag
+// just above them, and append it to the output with its length header.
+fn qString(input: u8[], n: u64, pos: u64, bits: u64, mut scratch: u8[],
+           mut output: u8[], at: u64, name: bool) -> QStep {
+    bad = QStep(0, 0)
+    size = hpack.readInt(input, n, pos, bits)
+    if size.end == 0 || size.value > n - size.end { return bad }
+    stop = size.end + size.value
+    out = 0
+    if (input[pos] & (1 << bits)) != 0 {
+        // huff.decode reports an error as the largest u64.
+        count = huff.decode(input, size.end, stop, mut scratch)
+        if count > scratch.len { return bad }
+        out = qPutBytes(mut output, at, scratch, 0, count, name)
+    } else {
+        out = qPutBytes(mut output, at, input, size.end, size.value, name)
+    }
+    if out == 0 { return bad }
+    return QStep(stop, out)
+}
+
+// The encoder stream may end in the middle of any instruction. A zero
+// result means malformed, all-ones means incomplete, and any other value
+// is the first byte following one fully applied instruction.
+fn literalEnd(data: u8[], pos: u64, n: u64, bits: u64) -> u64 {
+    length = hpack.readInt(data, n, pos, bits)
+    if length.end == 0 {
+        if qtable.partial(data, pos, n) { return ~0 }
+        return 0
+    }
+    if length.value > qtable.streamWindow() { return 0 }
+    if length.value > n - length.end { return ~0 }
+    return length.end + length.value
+}
+
+fn instruction(mut table: u8[], data: u8[], pos: u64, n: u64) -> u64 {
+    b = data[pos]
+    bits = 5
+    if b >= 128 { bits = 6 }
+    index = hpack.readInt(data, n, pos, bits)
+    if index.end == 0 {
+        if qtable.partial(data, pos, n) { return ~0 }
+        return 0
+    }
+    if b >= 32 && b < 64 {
+        if !qtable.resize(mut table, index.value, 0) { return 0 }
+        return index.end
+    }
+    field = bytes(4096)
+    scratch = bytes(4096)
+    at = index.end
+    out = 0
+    if b >= 192 {
+        if index.value > 98 { return 0 }
+        e = qEntry(index.value)
+        out = qPutText(mut field, 0, e, 0, qSplit(e), 1)
+    } else if b >= 64 && b < 128 {
+        end = literalEnd(data, pos, n, 5)
+        if end == ~0 || end == 0 { return end }
+        name = qString(data, n, pos, 5, mut scratch, mut field, 0, true)
+        at = name.next
+        out = name.out
+    } else {
+        // Relative to the latest insertion. Copy first because this entry
+        // might itself be evicted by the new insertion or duplicate.
+        if index.value >= qtable.count(table) { return 0 }
+        target = qtable.locate(table, qtable.count(table) - index.value - 1)
+        if target == 0 { return 0 }
+        count = table[target] + 1
+        if b < 32 { count = qtable.entrySize(table, target) }
+        out = qPutRaw(mut field, 0, table, target, count)
+    }
+    if out == 0 || out > field.len { return 0 }
+    if b >= 64 {
+        end = literalEnd(data, at, n, 7)
+        if end == ~0 || end == 0 { return end }
+        value = qString(data, n, at, 7, mut scratch, mut field, out, false)
+        if value.next == 0 { return 0 }
+        out = value.out
+        at = value.next
+    }
+    if !qtable.insert(mut table, field, 0, out) { return 0 }
+    return at
+}
+
+fn instructions(mut table: u8[], data: u8[], first: u64, stop: u64) -> bool {
+    if table.len < qtable.size() || first > stop || stop > data.len || stop - first > qtable.streamWindow() { return false }
+    pos = first + qtable.consumed(table)
+    if pos > stop { return false }
+    while pos < stop {
+        next = instruction(mut table, data, pos, stop)
+        if next == ~0 { return true }
+        if next <= pos || next > stop { return false }
+        pos = next
+        qtable.consume(mut table, pos - first)
+    }
+    return true
+}
+
+// RFC 9204 section 4.5.1.1. Accept at most one wrapped window around
+// TotalNumberOfInserts. A required count in the future blocks the stream.
+fn required(encoded: u64, total: u64) -> u64 {
+    if encoded == 0 { return 0 }
+    entries = qtable.capacity() / 32
+    range = entries * 2
+    if encoded > range { return ~0 }
+    ceiling = total + entries
+    result = ceiling / range * range + encoded - 1
+    if result > ceiling {
+        if result <= range { return ~0 }
+        result = result - range
+    }
+    if result == 0 { return ~0 }
+    return result
+}
+
+fn decode(input: u8[], n: u64, mut output: u8[]) -> u64 {
+    return decodeRange(input, 0, n, mut output)
+}
+
+// Stateless callers retain the static codec and reject dynamic references.
+fn decodeRange(input: u8[], start: u64, n: u64, mut output: u8[]) -> u64 {
+    empty = bytes(1)
+    return section(empty, input, start, n, mut output)
+}
+
+// A bounded output is the flattened field list. Zero means malformed or
+// empty and all-ones means wait for more data on the encoder stream.
+fn section(table: u8[], input: u8[], start: u64, n: u64, mut output: u8[]) -> u64 {
+    if start >= n || n > input.len { return 0 }
+    insert = hpack.readInt(input, n, start, 8)
+    if insert.end == 0 { return 0 }
+    delta = hpack.readInt(input, n, insert.end, 7)
+    if delta.end == 0 { return 0 }
+    total = 0
+    if table.len >= qtable.size() { total = qtable.count(table) }
+    else if insert.value != 0 || delta.value != 0 { return 0 }
+    need = required(insert.value, total)
+    if need == ~0 { return 0 }
+    base = need + delta.value
+    if input[insert.end] >= 128 {
+        if delta.value >= need { return 0 }
+        base = need - delta.value - 1
+    }
+    if need > total { return ~0 }
+    scratch = bytes(8192)
+    pos = delta.end
+    out = 0
+    highest = 0
+    while pos < n {
+        b = input[pos]
+        indexed = b >= 128 || (b >= 16 && b < 32)
+        if b >= 32 && b < 64 {
+            name = qString(input, n, pos, 3, mut scratch, mut output, out, true)
+            if name.next == 0 { return 0 }
+            pos = name.next
+            out = name.out
+        } else {
+            bits = 4
+            known = b >= 64 && (b & 16) != 0
+            if b >= 128 {
+                bits = 6
+                known = (b & 64) != 0
+            }
+            if b < 16 { bits = 3 }
+            index = hpack.readInt(input, n, pos, bits)
+            if index.end == 0 { return 0 }
+            pos = index.end
+            if known {
+                if index.value > 98 { return 0 }
+                e = qEntry(index.value)
+                cut = qSplit(e)
+                out = qPutText(mut output, out, e, 0, cut, 1)
+                if out == 0 { return 0 }
+                if indexed {
+                    out = qPutText(mut output, out, e, cut + 1, e.len, 2)
+                    if out == 0 { return 0 }
+                }
+            } else {
+                // Both relative and post-base representations can name a
+                // whole entry or just its name, followed by a literal value.
+                absolute = base + index.value
+                if b >= 64 {
+                    if index.value >= base { return 0 }
+                    absolute = base - index.value - 1
+                }
+                if absolute >= need { return 0 }
+                if absolute + 1 > highest { highest = absolute + 1 }
+                at = qtable.locate(table, absolute)
+                if at == 0 { return 0 }
+                count = table[at] + 1
+                if indexed { count = qtable.entrySize(table, at) }
+                out = qPutRaw(mut output, out, table, at, count)
+                if out > output.len { return 0 }
+            }
+        }
+        if !indexed {
+            value = qString(input, n, pos, 7, mut scratch, mut output, out, false)
+            if value.next == 0 { return 0 }
+            pos = value.next
+            out = value.out
+        }
+    }
+    if highest != need { return 0 }
+    return out
+}
+
+// Compare data[first..stop] with e[lo..hi].
+fn qSame(data: u8[], first: u64, stop: u64, e: string, lo: u64, hi: u64) -> bool {
+    if first > stop || stop > data.len || lo > hi || hi > e.len { return false }
+    count = stop - first
+    if count != hi - lo { return false }
+    for k in 0..count {
+        if data[first + k] != e[lo + k] { return false }
+    }
+    return true
+}
+
+// Encoders return output.len + 1 when out of space and propagate it.
+fn qPutInt(mut output: u8[], at: u64, bits: u64, flags: u64, value: u64) -> u64 {
+    end = hpack.putInt(mut output, at, bits, flags, value)
+    if end == 0 { return output.len + 1 }
+    return end
+}
+
+fn qPutRaw(mut output: u8[], at: u64, src: u8[], first: u64, count: u64) -> u64 {
+    if at > output.len || count > output.len - at || first > src.len || count > src.len - first {
+        return output.len + 1
+    }
+    for k in 0..count { output[at + k] = src[first + k] }
+    return at + count
+}
+
+fn encode(input: u8[], n: u64, mut output: u8[]) -> u64 {
+    empty = bytes(1)
+    commands = bytes(1)
+    result = encodeSection(mut empty, 0, input, n, mut output, mut commands, 0)
+    return result.out
+}
+
+// Restrict dynamic indexing to common, reusable response metadata. In
+// particular, cookies, credentials and arbitrary application fields never
+// enter this table. Never index a value that varies by caller by default.
+fn reusable(input: u8[], first: u64, size: u64) -> bool {
+    return hpack.sameText(input, first, size, "server") ||
+        hpack.sameText(input, first, size, "content-type") ||
+        hpack.sameText(input, first, size, "content-encoding") ||
+        hpack.sameText(input, first, size, "content-language") ||
+        hpack.sameText(input, first, size, "strict-transport-security") ||
+        hpack.sameText(input, first, size, "cache-control") ||
+        hpack.sameText(input, first, size, "vary")
+}
+
+fn addEntry(mut table: u8[], input: u8[], pos: u64, n: u64, mut commands: u8[], budget: u64) -> u64 {
+    cap = qtable.maximum(table)
+    if n > 240 || qtable.cost(table) + n + 29 > cap { return 0 }
+    end = 0
+    if qtable.limit(table) == 0 { end = qPutInt(mut commands, 0, 5, 32, cap) }
+    size = input[pos]
+    value = n - size - 3
+    end = qPutInt(mut commands, end, 5, 64, size)
+    end = qPutRaw(mut commands, end, input, pos + 1, size)
+    end = qPutInt(mut commands, end, 7, 0, value)
+    end = qPutRaw(mut commands, end, input, pos + size + 3, value)
+    if end > commands.len || end > budget { return 0 }
+    if !qtable.resize(mut table, cap, 0) || !qtable.insert(mut table, input, pos, n) { return 0 }
+    return end
+}
+
+// One-pass encoder. At most one new entry per stream keeps the encoder
+// stream below 4096 bytes. n and stream here refer to
+// flattened bytes and request ordinal (the QUIC ID divided by four).
+// QStep.next counts encoder-stream bytes, QStep.out the field section.
+fn encodeSection(mut table: u8[], stream: u64, input: u8[], n: u64, mut output: u8[],
+    mut commands: u8[], budget: u64) -> QStep {
+    bad = QStep(0, 0)
+    if n > input.len || output.len < 2 || stream >= 16 { return bad }
+    dynamic = table.len >= qtable.size() && qtable.maximum(table) >= 33
+    allow = dynamic && qtable.canBlock(table)
+    base = 0
+    if dynamic {
+        if qtable.outstanding(table, stream) != 0 { return bad }
+        base = qtable.count(table)
+    }
+    output[0] = 0
+    output[1] = 0
+    out = 2
+    highest = 0
+    written = 0
+    pos = 0
+    while pos < n {
+        size = input[pos]
+        first = pos + 1
+        if size == 0 || size > n - first || n - first - size < 2 { return bad }
+        mark = first + size
+        count = input[mark] * 256 + input[mark + 1]
+        start = mark + 2
+        if count > n - start { return bad }
+        for k in first..mark {
+            if input[k] >= 'A' && input[k] <= 'Z' { return bad }
+        }
+        // Prefer an exact match, else the first entry with the same name.
+        exact = 99
+        named = 99
+        i = 0
+        while i < 99 && exact == 99 {
+            e = qEntry(i)
+            cut = qSplit(e)
+            if qSame(input, first, mark, e, 0, cut) {
+                if named == 99 { named = i }
+                if qSame(input, start, start + count, e, cut + 1, e.len) { exact = i }
+            }
+            i = i + 1
+        }
+        ref = 0
+        if dynamic && exact == 99 && reusable(input, first, size) {
+            width = size + 3 + count
+            ref = qtable.matchField(table, input, pos, width)
+            if ref == 0 && written == 0 && budget > 0 {
+                written = addEntry(mut table, input, pos, width, mut commands, budget)
+                if written != 0 { ref = qtable.count(table) }
+            }
+            if !allow && ref > qtable.known(table) { ref = 0 }
+        }
+        if ref != 0 {
+            if ref > highest { highest = ref }
+            if ref > base { out = qPutInt(mut output, out, 4, 16, ref - base - 1) }
+            else { out = qPutInt(mut output, out, 6, 128, base - ref) }
+        } else if exact < 99 {
+            // Indexed field line, static: 11xxxxxx.
+            out = qPutInt(mut output, out, 6, 192, exact)
+        } else {
+            if named < 99 {
+                // Literal with static name reference, N=0: 0101xxxx.
+                out = qPutInt(mut output, out, 4, 80, named)
+            } else {
+                // Literal with literal name, N=0 and H=0: 00100xxx.
+                out = qPutInt(mut output, out, 3, 32, size)
+                out = qPutRaw(mut output, out, input, first, size)
+            }
+            // Value without Huffman coding: 0xxxxxxx.
+            out = qPutInt(mut output, out, 7, 0, count)
+            out = qPutRaw(mut output, out, input, start, count)
+        }
+        if out > output.len { return bad }
+        pos = start + count
+    }
+    if highest != 0 {
+        // With at most 16 insertions these prefixes always occupy one byte.
+        if highest > 16 || base > 16 || qtable.modulus(table) == 0 { return bad }
+        output[0] = highest % qtable.modulus(table) + 1
+        if highest > base { output[1] = 128 + highest - base - 1 }
+        else { output[1] = base - highest }
+        qtable.track(mut table, stream, highest)
+    }
+    return QStep(written, out)
+}
+
+fn requiredCount(table: u8[], data: u8[], pos: u64, stop: u64) -> u64 {
+    encoded = hpack.readInt(data, stop, pos, 8)
+    if table.len < qtable.size() || encoded.end == 0 { return ~0 }
+    return required(encoded.value, qtable.count(table))
+}

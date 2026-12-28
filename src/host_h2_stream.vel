@@ -1,0 +1,268 @@
+// HTTP/2 streams use the same request table as HTTP/1. A local socket pair
+// separates the handler's blocking API from the connection's flow control.
+// Only the supervisor writes to the peer. Words 15..18 on a stream hold its
+// connection, stream number, second socket, and send window. Blob fields 10
+// and 11 hold partial reply frames and input for a streaming reader.
+fn hhStream(id: u64) -> bool { return slotText(id, 9) == "HTTP/2" }
+
+fn hhBody(id: u64) -> Result<Blob> {
+    empty = bytes(4)
+    if slotGet(id, 12) == 6 { return snapshot(empty, 0, 0) }
+    fd = slotGet(id, 0)
+    deadline = slotGet(id, 3)
+    if !h2.exact(fd, mut empty, 4, deadline) { return failure("incomplete HTTP body") }
+    n = h2.word(empty, 0)
+    if n > 16384 { return failure("invalid HTTP/2 payload") }
+    if n == 0 {
+        if !h2.exact(fd, mut empty, 4, deadline) { return failure("incomplete HTTP trailers") }
+        size = h2.word(empty, 0)
+        if size > 65636 { return failure("HTTP field list too large") }
+        fields = heap(size)
+        if !h2.exact(fd, mut fields, size, deadline) { return failure("incomplete HTTP trailers") }
+        slotSave(id, 4, fields)
+        slotSet(id, 12, 6)
+        return snapshot(empty, 0, 0)
+    }
+    part = heap(n)
+    if !h2.exact(fd, mut part, n, deadline) { return failure("incomplete HTTP body") }
+    return success(freeze(part))
+}
+
+fn hhWrite(id: u64, data: u8[], last: bool, deadline: u64) -> bool {
+    fd = slotGet(id, 0)
+    number = slotGet(id, 16)
+    at = 0
+    if data.len == 0 && last { return h2.sendUntil(fd, h2.Frame(0, 1, number, 0), data, 0, deadline) }
+    while at < data.len {
+        n = data.len - at
+        if n > 16384 { n = 16384 }
+        flags = 0
+        if last && at + n == data.len { flags = 1 }
+        if !h2.sendUntil(fd, h2.Frame(0, flags, number, n), data, at, deadline) { return false }
+        at = at + n
+    }
+    return true
+}
+
+fn hhReply(id: u64, status: u64, fields: u8[], data: u8[], length: u64, stream: bool) -> Result {
+    block = bytes(16384)
+    sized = !stream && status != 204 && status != 304
+    size = hhEncode(status, fields, length, sized, mut block)
+    if size == 0 { return failure("HTTP response headers too large") }
+    flags = 4
+    if !stream && (slotGet(id, 7) != 0 || length == 0) { flags = 5 }
+    s = slotGet(id, 1)
+    if status >= 500 { hsCount(s, 16) }
+    deadline = sock.now() + slotGet(s, 8)
+    frame = h2.Frame(1, flags, slotGet(id, 16), size)
+    if !h2.sendUntil(slotGet(id, 0), frame, block, 0, deadline) { return hsDone(id, false) }
+    if stream {
+        slotSet(id, 9, 1)
+        return success("")
+    }
+    return hsDone(id, flags == 5 || hhWrite(id, data, true, deadline))
+}
+
+fn hhChunk(id: u64, data: u8[], done: bool) -> Result {
+    deadline = sock.now() + slotGet(slotGet(id, 1), 8)
+    if done {
+        frame = h2.Frame(0, 1, slotGet(id, 16), 0)
+        return hsDone(id, h2.sendUntil(slotGet(id, 0), frame, data, 0, deadline))
+    }
+    if !hhWrite(id, data, false, deadline) { return hsDone(id, false) }
+    return success("")
+}
+
+fn hhStatus(conn: u64, number: u64, status: u64) -> bool {
+    fields = bytes(16)
+    n = h2.decimalField(mut fields, 0, ":status", status)
+    block = bytes(32)
+    count = hpack.encode(fields, n, mut block)
+    flags = 5
+    if status == 100 { flags = 4 }
+    return count != 0 && h2.send(slotGet(conn, 0), h2.Frame(1, flags, number, count), block, 0)
+}
+
+fn hhCancel(id: u64, status: u64) {
+    conn = slotGet(id, 15)
+    s = slotGet(id, 1)
+    if status != 0 {
+        if slotGet(id, 9) == 0 { hhStatus(conn, slotGet(id, 16), status) }
+        else { h2.control(slotGet(conn, 0), 3, slotGet(id, 16), 8) }
+        hsCount(s, 14)
+        if status == 408 { hsCount(s, 15) }
+    }
+    if slotGet(id, 2) == 2 && status == 0 {
+        // A reset cancels the I/O, but a handler may be completing work
+        // shared with another request. Let it finish under supervision.
+        sock.close(slotGet(id, 0))
+        slotSet(id, 0, sock.error())
+        slotSet(id, 23, 1)
+        slotSet(id, 15, 0)
+        slotSet(conn, 8, slotGet(conn, 8) - 1)
+    } else if slotGet(id, 2) == 2 { hsReap(s, id, true) }
+    else { hsDrop(id, true) }
+}
+
+fn hhFind(conn: u64, number: u64) -> u64 {
+    p = slotGet(slotGet(conn, 1), 17)
+    while p != 0 {
+        if slotGet(p, 15) == conn && slotGet(p, 16) == number && hhStream(p) { return p }
+        p = slotGet(p, 11)
+    }
+    return 0
+}
+
+fn hhClose(conn: u64) {
+    p = slotGet(slotGet(conn, 1), 17)
+    while p != 0 {
+        next = slotGet(p, 11)
+        if slotGet(p, 15) == conn && hhStream(p) { hhCancel(p, 0) }
+        p = next
+    }
+    hsDrop(conn, true)
+}
+
+fn hhReceiveCredit(id: u64, n: u64) -> bool {
+    if n == 0 { return true }
+    conn = slotGet(id, 15)
+    fd = slotGet(conn, 0)
+    slotSet(id, 22, slotGet(id, 22) + n)
+    return h2.control(fd, 8, 0, n) && h2.control(fd, 8, slotGet(id, 16), n)
+}
+
+fn hhFlush(id: u64) -> bool {
+    data = slotBlob(id, 11)
+    if data.len == 0 { return true }
+    fd = slotGet(id, 17)
+    if fd == sock.error() { fd = slotGet(id, 0) }
+    n = sock.kWrite(fd, data, 0, data.len)
+    if n == sock.error() - 1 { return true }
+    if n == 0 || n > data.len { return false }
+    if n != data.len {
+        rest = snapshot(data, n, data.len - n)
+        if !rest.ok { return false }
+        slotSave(id, 11, rest.value)
+        return true
+    }
+    slotPut(id, 11, "")
+    return hhReceiveCredit(id, 65535 - slotGet(id, 22))
+}
+
+fn hhInput(id: u64, data: u8[], first: u64, n: u64, consumed: u64, done: bool) -> u64 {
+    if slotGet(id, 12) == 6 || consumed > slotGet(id, 22) { return 400 }
+    state = array(6)
+    state[0] = slotGet(id, 20)
+    state[1] = slotGet(id, 14)
+    state[2] = n
+    state[3] = slotGet(id, 28)
+    state[4] = slotGet(id, 29)
+    if done { state[5] = 1 }
+    status = streamProgress(mut state)
+    if status != 0 { return status }
+    slotSet(id, 14, state[1])
+    slotSet(id, 22, slotGet(id, 22) - consumed)
+    s = slotGet(id, 1)
+    if slotGet(id, 21) != 0 {
+        head = bytes(8)
+        if n != 0 {
+            h2.store(mut head, 0, n)
+            if !slotAppend(id, 11, head, 0, 4) || !slotAppend(id, 11, data, first, n) { return 503 }
+        }
+        if done {
+            fields = slotBlob(id, 4)
+            h2.store(mut head, 0, 0)
+            h2.store(mut head, 4, fields.len)
+            if !slotAppend(id, 11, head, 0, 8) || !slotAppend(id, 11, fields, 0, fields.len) { return 503 }
+        }
+        if !hhFlush(id) { return 400 }
+    } else {
+        if !hsBuffer(id, data, first, n, done) { return 503 }
+        if !hhReceiveCredit(id, consumed) { return 400 }
+    }
+    if done { slotSet(id, 12, 6) }
+    if slotGet(id, 2) == 4 && (done || slotGet(id, 21) != 0) {
+        if slotGet(s, 25) != 0 || slotGet(s, 13) >= slotGet(s, 30) { return 503 }
+        slotSet(id, 2, 1)
+        hsCount(s, 12)
+        hsCount(s, 13)
+    }
+    return 0
+}
+
+fn hhCredit(id: u64) -> u64 {
+    remaining = slotGet(id, 18)
+    if remaining > 2147483647 { return 0 }
+    connection = slotGet(slotGet(id, 15), 7)
+    if connection < remaining { return connection }
+    return remaining
+}
+
+// Keep one buffered DATA frame per worker. With no window on this stream
+// we stop polling that worker, but still read frames on the connection.
+fn hhPump(id: u64) -> bool {
+    conn = slotGet(id, 15)
+    fd = slotGet(conn, 0)
+    number = slotGet(id, 16)
+    data = slotBlob(id, 10)
+    if data.len == 0 {
+        payload = bytes(16384)
+        frame = h2.receiveUntil(slotGet(id, 0), mut payload, sock.now() + 1000)
+        if frame.kind > 1 || frame.id != number { return false }
+        if frame.kind == 1 || frame.size == 0 {
+            if !h2.send(fd, frame, payload, 0) { return false }
+            if frame.kind == 1 { slotSet(id, 9, 1) }
+            if (frame.flags & 1) != 0 { slotSet(id, 23, 1) }
+            return true
+        }
+        part = snapshot(payload, 0, frame.size)
+        if !part.ok { return false }
+        data = part.value
+        slotSet(id, 30, frame.flags)
+    }
+    n = hhCredit(id)
+    flags = 0
+    if n >= data.len {
+        n = data.len
+        flags = slotGet(id, 30)
+    }
+    if n != 0 {
+        if !h2.send(fd, h2.Frame(0, flags, number, n), data, 0) { return false }
+        slotSet(id, 18, slotGet(id, 18) - n)
+        slotSet(conn, 7, slotGet(conn, 7) - n)
+    }
+    if n < data.len {
+        rest = snapshot(data, n, data.len - n)
+        if !rest.ok { return false }
+        slotSave(id, 10, rest.value)
+    } else {
+        slotPut(id, 10, "")
+        if (flags & 1) != 0 { slotSet(id, 23, 1) }
+    }
+    return true
+}
+
+fn hhEvents(id: u64) -> u64 {
+    incoming = slotBlob(id, 11)
+    outgoing = slotBlob(id, 10)
+    events = 0
+    if incoming.len > 0 { events = 4 }
+    if outgoing.len == 0 { events = events + 1 }
+    return events
+}
+
+fn hhReady(id: u64) -> bool {
+    outgoing = slotBlob(id, 10)
+    return outgoing.len > 0 && hhCredit(id) != 0
+}
+
+fn hhService(id: u64, events: u64) {
+    if (events & 4) != 0 && !hhFlush(id) { slotPut(id, 11, "") }
+    if (events & 1) != 0 || (events & 24) != 0 || hhReady(id) {
+        if !hhPump(id) {
+            conn = slotGet(id, 15)
+            h2.control(slotGet(conn, 0), 3, slotGet(id, 16), 2)
+            slotSet(id, 23, 1)
+        }
+    }
+}

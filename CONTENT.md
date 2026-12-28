@@ -26,7 +26,7 @@ fields fall back to the full file.
 
 Pass a trusted local path to `http.serveFile(req, path, media)?`. For
 example, map a fixed route to a known file. Never append a request target
-directly to a filesystem path. The file adapter accepts regular files
+directly to a filesystem path. Vela opens regular files
 and rejects a final symlink. Directories in the path must be trusted.
 Publish updates by replacing the file atomically. An open file descriptor
 survives replacement, but in-place edits can change its contents during a read.
@@ -60,7 +60,7 @@ bytes and returns zero at the original end of the file. Only the first
 `n` bytes belong to this read. An offset past the end or an unexpected
 short read fails. Close the handle with `http.closeAsset(file)` even on
 error. Use a mutable buffer of 1 byte to 16 MiB and discard its contents
-after a failed read.
+after a failed read. A process can hold up to 16 open HTTP assets.
 
 ## Choose a content encoding
 
@@ -72,14 +72,14 @@ encoded output must fit the 16 MiB buffered limit. Avoid compressing secrets
 together with user-controlled content.
 
 [Negotiation](src/encoding.vel) uses Accept-Encoding weights, wildcards,
-explicit exclusions and installed encoders. Equal weights favor Zstandard,
+explicit exclusions and the three built-in Vela encoders. Equal weights favor Zstandard,
 then Brotli, then gzip. An absent field selects identity. Replies vary on
 Accept-Encoding. If every available representation is excluded the client
 receives 406. Compression changes a strong ETag such as `"v1"` to
 `W/"v1"`. Identity replies keep the original tag.
 
 - `http.selectEncoding(offer)?` chooses a coding. `http.hasCodec(name)`
-  tests runtime availability. `http.compressBytes(name, data)?` returns a Blob.
+  checks whether Vela recognizes a coding. `http.compressBytes(name, data)?` returns a Blob.
   Use `"gzip"`, `"br"` or `"zstd"` for an encoder.
 - `n = http.compressInto(name, data, mut output)?` writes into a separate
   reusable buffer of 1 byte to 16 MiB. Keep the first `n` bytes or copy
@@ -87,11 +87,9 @@ receives 406. Compression changes a strong ETag such as `"v1"` to
   an error and may contain partial output.
 - `http.textBytes(value)?` converts a string to a Blob.
   `http.bytesText(data)?` requires NUL-free UTF-8.
-- Gzip requires zlib headers when building the runtime and a system zlib
-  at execution. On Debian install `zlib1g-dev` for the headers. Brotli
-  and Zstandard load from `libbrotlienc.so.1` and `libzstd.so.1` on Linux
-  or the Homebrew `brotli` and `zstd` prefixes under `/opt/homebrew` on macOS.
-  Missing encoders are left out of negotiation.
+- Vela implements gzip, Brotli and Zstandard directly. All three are
+  available in the same build. Compression runs synchronously. An input
+  near the size limit can expand beyond the available output buffer.
 
 ## Server-sent events
 
@@ -106,7 +104,9 @@ Use `http.retryEvents(req, milliseconds)?` for the reconnect interval and
 `http.heartbeat(req)?` to send a comment. For resumption, read
 `http.header(req, "Last-Event-ID")?` and have the application select events
 to replay. Finish with `http.finish(req)?`. An open stream occupies its
-handler until it returns. Bound long-lived streams to the worker budget.
+handler until it returns. Plan for one worker process per active event
+stream on a concurrent server. Use HTTP/1.1 or HTTP/2 for long-lived
+streams. The HTTP/3 connection deadline is 10 seconds.
 
 ## Access logs
 
@@ -124,9 +124,10 @@ The trace is local to the server and does not automatically propagate to
 other services.
 
 `http.metrics(server)?` on a direct listener, or `http.metrics(req)?` in a
-handler, returns JSON with connections, accepted connections, requests,
+handler before replying, returns JSON with connections, accepted connections, requests,
 active requests, rejections, timeouts and errors. See [the concurrent listener guide](CONCURRENT.md#observe-a-running-server)
 for its counter definitions.
+Workers inherit a snapshot at dispatch. Counts can lag concurrent activity.
 Keep metrics behind application access controls.
 
 Run `python3 packages/vela-http/tests/content.py` for range, validation and

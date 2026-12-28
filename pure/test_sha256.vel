@@ -1,0 +1,101 @@
+import sha256
+
+// Known answers from FIPS 180-2 Appendix B and the NIST SHA-256 examples:
+// the empty message, "abc", the 448-bit and 896-bit messages and one
+// million repetitions of 'a'.
+
+// Lowercase hex digit value, or 16 for any other byte.
+fn hexDigit(c: u64) -> u64 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    return 16
+}
+
+// Compare the first 32 bytes of digest with 64 lowercase hex digits.
+fn matches(digest: u8[], expected: string) -> bool {
+    if digest.len < 32 || expected.len != 64 { return false }
+    for i in 0..32 {
+        hi = hexDigit(expected[i * 2])
+        lo = hexDigit(expected[i * 2 + 1])
+        if hi > 15 || lo > 15 { return false }
+        value = hi * 16 + lo
+        if digest[i] != value { return false }
+    }
+    return true
+}
+
+// Copy the bytes of a text literal into message and return its length.
+fn load(text: string, mut message: u8[]) -> u64 {
+    if text.len > message.len { fail("message buffer too small") }
+    for i in 0..text.len { message[i] = text[i] }
+    return text.len
+}
+
+fn main() {
+    empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    two = "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    four = "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
+    million = "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+
+    message = bytes(128)
+    digest = bytes(32)
+
+    // Empty message, one padding block.
+    for i in 0..128 { message[i] = 0 }
+    if !sha256.hash(message, 0, mut digest) || !matches(digest, empty) { fail("SHA-256 of the empty message") }
+
+    // "abc", one block.
+    n = load("abc", mut message)
+    if n != 3 { fail("abc length") }
+    if !sha256.hash(message, n, mut digest) || !matches(digest, abc) { fail("SHA-256 of abc") }
+
+    // 448-bit message: 56 bytes leave no room for the length, so the
+    // padding spills into a second block.
+    n = load("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", mut message)
+    if n != 56 { fail("448-bit message length") }
+    if !sha256.hash(message, n, mut digest) || !matches(digest, two) { fail("SHA-256 of the 448-bit message") }
+
+    // Prefixes of the same buffer: its first three bytes are "abc" and its
+    // first zero bytes are the empty message. Bytes past n are ignored.
+    if !sha256.hash(message, 3, mut digest) || !matches(digest, abc) { fail("SHA-256 of a three-byte prefix") }
+    if !sha256.hash(message, 0, mut digest) || !matches(digest, empty) { fail("SHA-256 of an empty prefix") }
+
+    // 896-bit message: one full block from the input, then a 48-byte tail.
+    n = load("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu", mut message)
+    if n != 112 { fail("896-bit message length") }
+    if !sha256.hash(message, n, mut digest) || !matches(digest, four) { fail("SHA-256 of the 896-bit message") }
+
+    // One million 'a' bytes: 15625 full blocks and a separate padding block.
+    big = heap(1_000_000)
+    for i in 0..1_000_000 { big[i] = 'a' }
+    if !sha256.hash(big, 1_000_000, mut digest) || !matches(digest, million) {
+        fail("SHA-256 of one million a")
+    }
+
+    // A larger output keeps its bytes past the 32-byte digest.
+    wide = bytes(40)
+    for i in 0..40 { wide[i] = 165 }
+    n = load("abc", mut message)
+    if !sha256.hash(message, n, mut wide) || !matches(wide, abc) { fail("SHA-256 into a 40-byte output") }
+    for i in 32..40 {
+        if wide[i] != 165 { fail("SHA-256 wrote past 32 bytes") }
+    }
+
+    // Invalid calls return false and leave the output unchanged.
+    for i in 0..40 { wide[i] = 90 }
+    if sha256.hash(message, 129, mut wide) { fail("n beyond the input length") }
+    short = bytes(31)
+    for i in 0..31 { short[i] = 90 }
+    if sha256.hash(message, 3, mut short) { fail("output shorter than 32 bytes") }
+    for i in 0..31 {
+        if short[i] != 90 { fail("failed call changed a short output") }
+    }
+    for i in 0..40 {
+        if wide[i] != 90 { fail("failed call changed the output") }
+    }
+    nothing = bytes(1)
+    nothing[0] = 0
+    if sha256.hash(nothing, 2, mut digest) { fail("n beyond a one-byte input") }
+    if !sha256.hash(nothing, 0, mut digest) || !matches(digest, empty) { fail("empty prefix of a one-byte input") }
+}

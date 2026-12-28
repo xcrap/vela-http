@@ -1,0 +1,89 @@
+import huff
+
+// Decode a whole buffer and compare it with the expected text.
+fn decodes(input: u8[], expected: string) -> bool {
+    out = bytes(64)
+    n = huff.decode(input, 0, input.len, mut out)
+    if n != expected.len { return false }
+    for i in 0..n {
+        if out[i] != expected[i] { return false }
+    }
+    return true
+}
+
+fn main() {
+    bad = 18446744073709551615
+
+    // RFC 7541 C.4 and C.6.
+    www = [0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff]
+    if !decodes(www, "www.example.com") { fail("www.example.com") }
+    noCache = [0xa8, 0xeb, 0x10, 0x64, 0x9c, 0xbf]
+    if !decodes(noCache, "no-cache") { fail("no-cache") }
+    key = [0x25, 0xa8, 0x49, 0xe9, 0x5b, 0xa9, 0x7d, 0x7f]
+    if !decodes(key, "custom-key") { fail("custom-key") }
+    value = [0x25, 0xa8, 0x49, 0xe9, 0x5b, 0xb8, 0xe8, 0xb4, 0xbf]
+    if !decodes(value, "custom-value") { fail("custom-value") }
+    status = [0x64, 0x02]
+    if !decodes(status, "302") { fail("302") }
+    privateText = [0xae, 0xc3, 0x77, 0x1a, 0x4b]
+    if !decodes(privateText, "private") { fail("private") }
+    url = [0x9d, 0x29, 0xad, 0x17, 0x18, 0x63, 0xc7, 0x8f, 0x0b, 0x97, 0xc8, 0xe9, 0xae, 0x82, 0xae, 0x43, 0xd3]
+    if !decodes(url, "https://www.example.com") { fail("https://www.example.com") }
+
+    // Five 5-bit codes leave exactly seven bits of padding.
+    vowels = [0x00, 0xca, 0x63, 0xff]
+    if !decodes(vowels, "0aeio") { fail("seven padding bits") }
+    single = [0x1f]
+    if !decodes(single, "a") { fail("single byte") }
+
+    // Long codes at both ends of the byte range.
+    out = bytes(16)
+    zero = [0xff, 0xc7]
+    n = huff.decode(zero, 0, zero.len, mut out)
+    if n != 1 || out[0] != 0 { fail("symbol 0") }
+    high = [0xff, 0xff, 0xfb, 0xbf]
+    n = huff.decode(high, 0, high.len, mut out)
+    if n != 1 || out[0] != 255 { fail("symbol 255") }
+
+    // A range inside a larger buffer.
+    framed = [0x00, 0x82, 0x64, 0x02, 0xff]
+    n = huff.decode(framed, 2, 4, mut out)
+    if n != 3 || out[0] != '3' || out[1] != '0' || out[2] != '2' { fail("nonzero start") }
+
+    // Empty ranges decode to nothing.
+    if huff.decode(framed, 2, 2, mut out) != 0 { fail("empty range") }
+    if huff.decode(framed, 5, 5, mut out) != 0 { fail("empty range at end") }
+
+    // Invalid ranges.
+    if huff.decode(framed, 3, 2, mut out) != bad { fail("start after stop") }
+    if huff.decode(framed, 0, 6, mut out) != bad { fail("stop beyond input") }
+    if huff.decode(framed, 6, 6, mut out) != bad { fail("start beyond input") }
+
+    // Padding bits that are not all ones.
+    zeros = [0x18]
+    if huff.decode(zeros, 0, zeros.len, mut out) != bad { fail("zero padding") }
+    mixed = [0xa8, 0xeb, 0x10, 0x64, 0x9c, 0xbe]
+    if huff.decode(mixed, 0, mixed.len, mut out) != bad { fail("mixed padding") }
+
+    // Eight or more bits of padding.
+    padded = [0x64, 0x02, 0xff]
+    if huff.decode(padded, 0, padded.len, mut out) != bad { fail("eight padding bits") }
+    overPadded = [0xae, 0xc3, 0x77, 0x1a, 0x4b, 0xff]
+    if huff.decode(overPadded, 0, overPadded.len, mut out) != bad { fail("extra padding byte") }
+    if huff.decode(framed, 2, 5, mut out) != bad { fail("padding after offset") }
+
+    // EOS must never appear in a string.
+    eos = [0xff, 0xff, 0xff, 0xff]
+    if huff.decode(eos, 0, eos.len, mut out) != bad { fail("EOS") }
+    eosAfter = [0x1f, 0xff, 0xff, 0xff, 0xfc]
+    if huff.decode(eosAfter, 0, eosAfter.len, mut out) != bad { fail("EOS after symbol") }
+
+    // Output capacity, including the exact boundary.
+    exact = bytes(15)
+    if huff.decode(www, 0, www.len, mut exact) != 15 { fail("exact output") }
+    if exact[0] != 'w' || exact[14] != 'm' { fail("exact output bytes") }
+    tight = bytes(14)
+    if huff.decode(www, 0, www.len, mut tight) != bad { fail("output one byte short") }
+    small = bytes(4)
+    if huff.decode(www, 0, www.len, mut small) != bad { fail("small output") }
+}

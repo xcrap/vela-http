@@ -1,0 +1,200 @@
+import aes
+
+// Value of one hexadecimal digit, or 16 for any other byte.
+fn nibble(c: u64) -> u64 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10 }
+    return 16
+}
+
+// Decode a hex literal into out[0..text.len / 2].
+fn unhex(text: string, mut out: u8[]) -> bool {
+    if text.len % 2 != 0 || text.len / 2 > out.len { return false }
+    for i in 0..text.len / 2 {
+        hi = nibble(text[2 * i])
+        lo = nibble(text[2 * i + 1])
+        if hi > 15 || lo > 15 { return false }
+        out[i] = hi * 16 + lo
+    }
+    return true
+}
+
+// Compare got[at..] with the bytes spelled by a hex literal.
+fn sameHex(got: u8[], at: u64, text: string) -> bool {
+    if text.len % 2 != 0 { return false }
+    n = text.len / 2
+    if at > got.len || n > got.len - at { return false }
+    for i in 0..n {
+        hi = nibble(text[2 * i])
+        lo = nibble(text[2 * i + 1])
+        if hi > 15 || lo > 15 { return false }
+        if got[at + i] != hi * 16 + lo { return false }
+    }
+    return true
+}
+
+// Expand key, encrypt one block and compare with the expected ciphertext.
+fn encrypts(key: string, plain: string, cipher: string) -> bool {
+    k = bytes(16)
+    p = bytes(16)
+    if key.len != 32 || plain.len != 32 || !unhex(key, mut k) || !unhex(plain, mut p) { return false }
+    round = bytes(176)
+    if !aes.expand(k, mut round) { return false }
+    out = bytes(16)
+    if !aes.block(round, p, mut out) { return false }
+    return sameHex(out, 0, cipher)
+}
+
+fn main() {
+    fieldChecks()
+    sboxChecks()
+    expansionChecks()
+    cipherChecks()
+    ecbChecks()
+    negativeChecks()
+}
+
+// FIPS-197 section 4.2: {57} * {83} = {c1}, and section 4.2.1:
+// xtime chain {57} {ae} {47} {8e} {07} and {57} * {13} = {fe}.
+fn fieldChecks() {
+    if aes.gmul(87, 131) != 193 { fail("{57} * {83} = {c1}") }
+    if aes.gmul(131, 87) != 193 { fail("{83} * {57} = {c1}") }
+    if aes.gmul(87, 19) != 254 { fail("{57} * {13} = {fe}") }
+    if aes.xtime(87) != 174 { fail("xtime({57}) = {ae}") }
+    if aes.xtime(174) != 71 { fail("xtime({ae}) = {47}") }
+    if aes.xtime(71) != 142 { fail("xtime({47}) = {8e}") }
+    if aes.xtime(142) != 7 { fail("xtime({8e}) = {07}") }
+    if aes.gmul(87, 0) != 0 || aes.gmul(0, 87) != 0 { fail("product with zero") }
+    if aes.gmul(87, 1) != 87 { fail("product with one") }
+
+    // x^254 inverts every nonzero element and maps zero to zero.
+    if aes.inverse(0) != 0 { fail("inverse of zero") }
+    for x in 1..256 {
+        if aes.gmul(x, aes.inverse(x)) != 1 { fail("x * x^254 = 1") }
+    }
+}
+
+// FIPS-197 Figure 7 entries and the section 5.1.1 example S({53}) = {ed}.
+fn sboxChecks() {
+    if aes.sbox(0) != 99 { fail("S({00}) = {63}") }
+    if aes.sbox(1) != 124 { fail("S({01}) = {7c}") }
+    if aes.sbox(83) != 237 { fail("S({53}) = {ed}") }
+    if aes.sbox(255) != 22 { fail("S({ff}) = {16}") }
+
+    // The S-box is a permutation of the 256 byte values.
+    seen = bytes(256)
+    for x in 0..256 {
+        y = aes.sbox(x)
+        if y > 255 { fail("S-box output above one byte") }
+        if seen[y] != 0 { fail("S-box repeats an output") }
+        seen[y] = 1
+    }
+}
+
+// FIPS-197 Appendix A.1, key 2b7e151628aed2a6abf7158809cf4f3c.
+fn expansionChecks() {
+    key = bytes(16)
+    if !unhex("2b7e151628aed2a6abf7158809cf4f3c", mut key) { fail("A.1 key literal") }
+    round = bytes(176)
+    if !aes.expand(key, mut round) { fail("A.1 expansion") }
+    if !sameHex(round, 0, "2b7e151628aed2a6abf7158809cf4f3c") { fail("A.1 w[0..4]") }
+    if !sameHex(round, 16, "a0fafe1788542cb123a339392a6c7605") { fail("A.1 w[4..8]") }
+    if !sameHex(round, 144, "ac7766f319fadc2128d12941575c006e") { fail("A.1 w[36..40]") }
+    if !sameHex(round, 160, "d014f9a8c9ee2589e13f0cc8b6630ca6") { fail("A.1 w[40..44]") }
+
+    // A longer schedule buffer keeps its tail. A longer key uses 16 bytes.
+    wide = bytes(192)
+    for i in 176..192 { wide[i] = 165 }
+    longKey = bytes(32)
+    for i in 0..16 { longKey[i] = key[i] }
+    for i in 16..32 { longKey[i] = 255 }
+    if !aes.expand(longKey, mut wide) { fail("expansion into a wider buffer") }
+    if !sameHex(wide, 160, "d014f9a8c9ee2589e13f0cc8b6630ca6") { fail("wide schedule last round key") }
+    for i in 176..192 {
+        if wide[i] != 165 { fail("expansion wrote past 176 bytes") }
+    }
+}
+
+// FIPS-197 Appendix B and Appendix C.1.
+fn cipherChecks() {
+    if !encrypts("2b7e151628aed2a6abf7158809cf4f3c", "3243f6a8885a308d313198a2e0370734",
+        "3925841d02dc09fbdc118597196a0b32") {
+        fail("FIPS-197 Appendix B")
+    }
+    if !encrypts("000102030405060708090a0b0c0d0e0f", "00112233445566778899aabbccddeeff",
+        "69c4e0d86a7b0430d8cdb78070b4c55a") {
+        fail("FIPS-197 Appendix C.1")
+    }
+}
+
+// Encrypt one hex block with an existing schedule into a 32-byte buffer
+// and require the expected ciphertext and an untouched second half.
+fn ecbBlock(round: u8[], plain: string, cipher: string) -> bool {
+    one = bytes(16)
+    if plain.len != 32 || !unhex(plain, mut one) { return false }
+    out = bytes(32)
+    if !aes.block(round, one, mut out) { return false }
+    for i in 16..32 {
+        if out[i] != 0 { return false }
+    }
+    return sameHex(out, 0, cipher)
+}
+
+// NIST SP 800-38A F.1.1 ECB-AES128.Encrypt: four blocks, one schedule.
+fn ecbChecks() {
+    key = bytes(16)
+    if !unhex("2b7e151628aed2a6abf7158809cf4f3c", mut key) { fail("F.1.1 key literal") }
+    round = bytes(176)
+    if !aes.expand(key, mut round) { fail("F.1.1 expansion") }
+    if !ecbBlock(round, "6bc1bee22e409f96e93d7e117393172a", "3ad77bb40d7a3660a89ecaf32466ef97") {
+        fail("F.1.1 block 1")
+    }
+    if !ecbBlock(round, "ae2d8a571e03ac9c9eb76fac45af8e51", "f5d3d58503b9699de785895a96fdbaaf") {
+        fail("F.1.1 block 2")
+    }
+    if !ecbBlock(round, "30c81c46a35ce411e5fbc1191a0a52ef", "43b1cd7f598ece23881b00e3ed030688") {
+        fail("F.1.1 block 3")
+    }
+    if !ecbBlock(round, "f69f2445df4f9b17ad2b417be66c3710", "7b0c785e27e8ad3f8223207104725dd4") {
+        fail("F.1.1 block 4")
+    }
+}
+
+// Short buffers are rejected and leave every destination untouched.
+fn negativeChecks() {
+    key = bytes(16)
+    if !unhex("2b7e151628aed2a6abf7158809cf4f3c", mut key) { fail("negative key literal") }
+    round = bytes(176)
+    if !aes.expand(key, mut round) { fail("negative expansion") }
+
+    shortKey = bytes(15)
+    if aes.expand(shortKey, mut round) { fail("15-byte key accepted") }
+    if !sameHex(round, 160, "d014f9a8c9ee2589e13f0cc8b6630ca6") { fail("rejected key changed the schedule") }
+
+    shortRound = bytes(175)
+    if aes.expand(key, mut shortRound) { fail("175-byte schedule accepted") }
+    for i in 0..175 {
+        if shortRound[i] != 0 { fail("rejected schedule was written") }
+    }
+
+    input = bytes(16)
+    if !unhex("3243f6a8885a308d313198a2e0370734", mut input) { fail("negative input literal") }
+    out = bytes(16)
+    for i in 0..16 { out[i] = 90 }
+    if aes.block(shortRound, input, mut out) { fail("block with a short schedule") }
+    shortInput = bytes(15)
+    if aes.block(round, shortInput, mut out) { fail("block with a 15-byte input") }
+    for i in 0..16 {
+        if out[i] != 90 { fail("rejected block changed out") }
+    }
+    shortOut = bytes(15)
+    if aes.block(round, input, mut shortOut) { fail("block with a 15-byte output") }
+    for i in 0..15 {
+        if shortOut[i] != 0 { fail("rejected block wrote a short output") }
+    }
+
+    // The schedule is only borrowed: the same one still gives Appendix B.
+    if !aes.block(round, input, mut out) { fail("block after rejections") }
+    if !sameHex(out, 0, "3925841d02dc09fbdc118597196a0b32") { fail("Appendix B after rejections") }
+}

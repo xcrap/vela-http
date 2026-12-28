@@ -1,0 +1,43 @@
+import certfetch
+import sock
+
+fn check(ip: u64) {
+    if certfetch.publicAddress(ip) { fail("non-public certificate destination") }
+}
+
+fn main() {
+    check(0)
+    check(0x0affffff)
+    check(0x64400000)
+    check(0x647fffff)
+    check(0x7f000001)
+    check(0xa9fea9fe)
+    check(0xa83f8110)
+    check(0xac100000)
+    check(0xac1fffff)
+    check(0xc0000001)
+    check(0xc00002ff)
+    check(0xc0586300)
+    check(0xc0a80001)
+    check(0xc6120000)
+    check(0xc613ffff)
+    check(0xc6336401)
+    check(0xcb0071ff)
+    check(0xe0000000)
+    check(0xffffffff)
+    if !certfetch.publicAddress(0x643fffff) || !certfetch.publicAddress(0x64800000) ||
+        !certfetch.publicAddress(0xac0fffff) || !certfetch.publicAddress(0xac200000) {
+        fail("filtered a public address at range boundary")
+    }
+    policy = bytes(32)
+    policy[3] = 2
+    sock.pack(mut policy, 4, 8080, 2)
+    sock.pack(mut policy, 8, 0x7f000001, 8)
+    host = [49,50,55,46,48,46,48,46,49]
+    if certfetch.destination(host, 0, host.len, 8080, policy, 0) != 0x7f000001 ||
+        certfetch.destination(host, 0, host.len, 80, policy, 0) != ~0 {
+        fail("certificate fetch origin port")
+    }
+    policy[3] = 1
+    if certfetch.destination(host, 0, host.len, 80, policy, 0) != ~0 { fail("public loopback") }
+}

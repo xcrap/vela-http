@@ -154,7 +154,7 @@ fn responseBody(raw: string) -> string {
 }
 
 // Keep the public options string composable. Decode it once, before creating
-// a native job. No network activity or file opens happen during validation.
+// a transfer job. No network activity or file opens happen during validation.
 struct ClientSettings {
     mode: u64
     protocol: string
@@ -184,8 +184,7 @@ fn strongValidator(tag: string) -> bool {
     return true
 }
 
-// Only an HTTP authority is permitted. An empty explicit proxy disables
-// the environment proxy. libcurl still parses the host and port itself.
+// Only an HTTP or HTTPS authority is permitted. An empty proxy is direct.
 fn proxyAddress(url: string) -> bool {
     if url == "" { return true }
     start = 7
@@ -307,10 +306,16 @@ fn clientPlan(q: Request, byteBody: bool) -> Result<ClientSettings> {
     if plan.protocol == "HTTP/3" && (!secure || plan.proxy != "") {
         return failure("HTTP/3 requires direct HTTPS")
     }
-    if !secure && (plan.ca != "" || plan.cert != "") { return failure("TLS settings require HTTPS") }
+    proxyTLS = clientNamed(plan.proxy, 0, 8, "https://")
+    if !secure && (plan.cert != "" || (plan.ca != "" && !proxyTLS)) {
+        return failure("TLS settings require HTTPS")
+    }
     body = q.body
     if body.len > 16_777_216 { return failure("HTTP request exceeds 16 MiB") }
-    if q.kind == "json" { json.parse(body)? }
+    if q.kind == "json" {
+        end = json.portableScan(body, json.skip(body, 0), 0)
+        if end == 0 || json.skip(body, end) != body.len { return failure("invalid JSON document") }
+    }
     if plan.mode != 0 && q.output != "" { return failure("choose one HTTP response destination") }
     if plan.etag != "" && (q.method != "GET" || q.output == "" || byteBody ||
         q.kind != "text" || q.body != "") {
@@ -319,7 +324,7 @@ fn clientPlan(q: Request, byteBody: bool) -> Result<ClientSettings> {
     return success(plan)
 }
 
-// The transport only supplies failures which libcurl identifies as transient.
+// The transport classifies transient failures before the retry check.
 // The callback decides based on the current method, including after a redirect.
 // 0 finishes, 1 retries, 2 follows unchanged, 3 follows with a fresh GET.
 fn transferDecision(method: string, status: u64, transient: u64, retries: u64, redirects: u64) -> u64 {
@@ -587,7 +592,7 @@ fn clientResponseHead(status: u64, requested: u64, negotiated: u64,
 }
 
 // A GET redirect drops the old entity and its metadata. Empty fields use
-// a trailing semicolon in the libcurl list. Only examine the field name.
+// a trailing semicolon in the field list. Only examine the field name.
 fn keepRedirectField(data: u8[]) -> bool {
     stop = wireTokenEnd(data, 0, data.len)
     if stop == 0 || stop == data.len || (data[stop] != ':' && data[stop] != ';') { return false }
@@ -595,7 +600,7 @@ fn keepRedirectField(data: u8[]) -> bool {
         !wireMatches(data, 0, stop, "digest", true) && !wireMatches(data, 0, stop, "repr-digest", true)
 }
 
-// Called synchronously by the native transfer loop. The borrowed wire data
+// Called synchronously by the transfer loop. The borrowed wire data
 // and transfer state are only valid for the duration of this call.
 fn clientPolicy(data: u8[], info: u64[], event: u64) -> Result<u64> {
     if event == 0 && info.len == 2 { return clientResponseLine(data, info[0] != 0, info[1]) }

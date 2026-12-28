@@ -1,0 +1,92 @@
+// The QUIC supervisor is the sole writer to the handler's body socket.
+// A four-byte little-endian length precedes each piece. Only a zero length
+// after a validated FIN means end of body. A socket EOF means truncation.
+fn hqBody(id: u64) -> Result<Blob> {
+    prefix = bytes(4)
+    if slotGet(id, 31) == 1 { return snapshot(prefix, 0, 0) }
+    if slotGet(id, 31) != 0 { return failure("incomplete HTTP/3 body") }
+    fd = slotGet(id, 0)
+    deadline = slotGet(id, 3)
+    if deadline == 0 { deadline = sock.now() + 5000 }
+    // A failed or partial read poisons the cursor before a retry can
+    // mistake the next four payload bytes for a length prefix.
+    slotSet(id, 31, 2)
+    if !h2.exact(fd, mut prefix, 4, deadline) { return failure("incomplete HTTP/3 body") }
+    n = prefix[0] + prefix[1] * 256 + prefix[2] * 65536 + prefix[3] * 16777216
+    if n > 65536 { return failure("invalid HTTP/3 body length") }
+    if n == 0 {
+        slotSet(id, 31, 1)
+        slotSet(id, 12, 6)
+        return snapshot(prefix, 0, 0)
+    }
+    part = heap(n)
+    if !h2.exact(fd, mut part, n, deadline) { return failure("incomplete HTTP/3 body") }
+    slotSet(id, 31, 0)
+    return success(freeze(part))
+}
+
+fn hqPiece(fd: u64, buf: u8[], offset: u64, count: u64, deadline: u64) -> bool {
+    if count > 65536 || offset > buf.len || count > buf.len - offset { return false }
+    prefix = bytes(4)
+    sock.pack(mut prefix, 0, count, 4)
+    if sock.send(fd, prefix, 0, 4, client.remaining(deadline)) != 4 { return false }
+    return count == 0 || sock.send(fd, buf, offset, count, client.remaining(deadline)) == count
+}
+
+// The available contiguous prefix grows monotonically from start to end.
+// State holds declared length (or ~0), body limit, next unread position,
+// delivered DATA bytes, pending DATA and extension lengths, terminal state
+// (0 active, 1 finished, 2 failed) and the number of parsed frame headers.
+fn hqFeed(fd: u64, buf: u8[], start: u64, end: u64, finished: bool, mut state: u64[]) -> bool {
+    if state.len < 8 || start > end || end > buf.len { return false }
+    if state[6] != 0 { return state[6] == 1 && finished && end == state[2] }
+    state[6] = 2
+    if state[0] != ~0 && state[0] > state[1] { return false }
+    if state[2] == 0 { state[2] = start }
+    if state[2] < start || state[2] > end || state[3] > state[1] ||
+        (state[0] != ~0 && state[3] > state[0]) { return false }
+    deadline = sock.now() + 5000
+    while state[2] < end {
+        at = state[2]
+        if state[4] != 0 {
+            count = state[4]
+            if count > end - at { count = end - at }
+            if count > 65536 { count = 65536 }
+            if !hqPiece(fd, buf, at, count, deadline) { return false }
+            state[2] = at + count
+            state[3] = state[3] + count
+            state[4] = state[4] - count
+        } else if state[5] != 0 {
+            skip = state[5]
+            if skip > end - at { skip = end - at }
+            state[2] = at + skip
+            state[5] = state[5] - skip
+        } else {
+            // Commit neither varint until both are available. A split
+            // frame header can be resumed from exactly the same position.
+            kind = h3.varint_field(buf, end, at)
+            length = h3.varint_field(buf, end, at + kind.size)
+            if kind.size == 0 || length.size == 0 {
+                if finished { return false }
+                state[6] = 0
+                return true
+            }
+            if kind.value == 0 {
+                if length.value > state[1] - state[3] ||
+                    (state[0] != ~0 && length.value > state[0] - state[3]) { return false }
+                state[4] = length.value
+            } else {
+                if kind.value <= 9 || kind.value == 13 { return false }
+                state[5] = length.value
+            }
+            state[2] = at + kind.size + length.size
+            state[7] = state[7] + 1
+        }
+    }
+    if finished {
+        if state[4] != 0 || state[5] != 0 || (state[0] != ~0 && state[3] != state[0]) { return false }
+        if !hqPiece(fd, buf, end, 0, deadline) { return false }
+        state[6] = 1
+    } else { state[6] = 0 }
+    return true
+}

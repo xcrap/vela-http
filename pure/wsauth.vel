@@ -1,0 +1,153 @@
+// RFC 6455 server handshake value. A client sends Sec-WebSocket-Key, the
+// Base64 form of a 16-byte nonce. The server replies with
+// Sec-WebSocket-Accept = Base64(SHA-1(key + GUID)).
+//
+// accept borrows the 24 key octets exactly as received and writes the
+// 28-byte accept value at the start of output. It returns 28. It returns 0
+// without writing anything when the key is not a canonical Base64 nonce or
+// output holds fewer than 28 bytes.
+//
+// The helpers below serve only this fixed 60-byte message. They are not a
+// general SHA-1 or Base64 interface.
+
+fn accept(key: u8[], mut output: u8[]) -> u64 {
+    if key.len != 24 || output.len < 28 || !acceptNonce(key) { return 0 }
+    digest = bytes(20)
+    if !acceptDigest(key, mut digest) { return 0 }
+    return acceptText(digest, mut output)
+}
+
+// Standard alphabet only. 64 marks a byte outside it, including '='.
+fn acceptDigit(c: u64) -> u64 {
+    if c >= 'A' && c <= 'Z' { return c - 'A' }
+    if c >= 'a' && c <= 'z' { return c - 'a' + 26 }
+    if c >= '0' && c <= '9' { return c - '0' + 52 }
+    if c == '+' { return 62 }
+    if c == '/' { return 63 }
+    return 64
+}
+
+// 22 characters carry 132 bits for a 128-bit nonce, so the last one keeps
+// only two significant bits and its low four bits must be zero. Exactly
+// two padding bytes follow.
+fn acceptNonce(key: u8[]) -> bool {
+    if key.len != 24 || key[22] != '=' || key[23] != '=' { return false }
+    for i in 0..21 {
+        if acceptDigit(key[i]) == 64 { return false }
+    }
+    last = acceptDigit(key[21])
+    return last != 64 && (last & 15) == 0
+}
+
+// Rotate a 32-bit word held in a u64.
+fn acceptRotate(x: u64, n: u64) -> u64 {
+    v = x & 4_294_967_295
+    if n == 0 || n >= 32 { return v }
+    return ((v << n) | (v >> (32 - n))) & 4_294_967_295
+}
+
+// SHA-1 over the key followed by the protocol GUID. The 60-byte message
+// pads to two 64-byte blocks: 0x80, zeros, then the bit length 480 as a
+// big-endian 64-bit value. Sums are reduced modulo 2^32 with a mask.
+fn acceptDigest(key: u8[], mut digest: u8[]) -> bool {
+    guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    if key.len != 24 || guid.len != 36 || digest.len < 20 { return false }
+    message = bytes(128)
+    for i in 0..24 { message[i] = key[i] }
+    for i in 0..36 { message[24 + i] = guid[i] }
+    message[60] = 128
+    for i in 61..128 { message[i] = 0 }
+    message[126] = 1                 // 480 = 0x01e0
+    message[127] = 224
+
+    mask = 4_294_967_295
+    w = array(80)
+    h0 = 1_732_584_193               // 0x67452301
+    h1 = 4_023_233_417               // 0xefcdab89
+    h2 = 2_562_383_102               // 0x98badcfe
+    h3 = 271_733_878                 // 0x10325476
+    h4 = 3_285_377_520               // 0xc3d2e1f0
+    for block in 0..2 {
+        start = block * 64
+        for t in 0..16 {
+            p = start + t * 4
+            w[t] = (message[p] << 24) | (message[p + 1] << 16) | (message[p + 2] << 8) | message[p + 3]
+        }
+        for t in 16..80 {
+            w[t] = acceptRotate(w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16], 1)
+        }
+        a = h0
+        b = h1
+        c = h2
+        d = h3
+        e = h4
+        for t in 0..80 {
+            f = b ^ c ^ d
+            k = 1_859_775_393        // 0x6ed9eba1, rounds 20..39
+            if t < 20 {
+                f = d ^ (b & (c ^ d))
+                k = 1_518_500_249    // 0x5a827999
+            } else if t >= 40 && t < 60 {
+                f = (b & c) | (d & (b | c))
+                k = 2_400_959_708    // 0x8f1bbcdc
+            } else if t >= 60 {
+                k = 3_395_469_782    // 0xca62c1d6
+            }
+            temp = (acceptRotate(a, 5) + f + e + k + w[t]) & mask
+            e = d
+            d = c
+            c = acceptRotate(b, 30)
+            b = a
+            a = temp
+        }
+        h0 = (h0 + a) & mask
+        h1 = (h1 + b) & mask
+        h2 = (h2 + c) & mask
+        h3 = (h3 + d) & mask
+        h4 = (h4 + e) & mask
+    }
+
+    // Emit h0..h4 as big-endian bytes.
+    for i in 0..20 {
+        word = h0
+        if i >= 16 {
+            word = h4
+        } else if i >= 12 {
+            word = h3
+        } else if i >= 8 {
+            word = h2
+        } else if i >= 4 {
+            word = h1
+        }
+        digest[i] = (word >> ((3 - (i % 4)) * 8)) & 255
+    }
+    return true
+}
+
+// Padded Base64 of the 20-byte digest: six full groups and a final
+// two-byte group, 28 characters in all.
+fn acceptText(digest: u8[], mut output: u8[]) -> u64 {
+    if digest.len != 20 || output.len < 28 { return 0 }
+    return base64(digest, 20, mut output)
+}
+
+fn base64(digest: u8[], count: u64, mut output: u8[]) -> u64 {
+    if count > digest.len || count > 20 || output.len < (count + 2) / 3 * 4 { return 0 }
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    i = 0
+    j = 0
+    while i < count {
+        bits = digest[i] << 16
+        if i + 1 < count { bits = bits | (digest[i + 1] << 8) }
+        if i + 2 < count { bits = bits | digest[i + 2] }
+        output[j] = alphabet[bits >> 18]
+        output[j + 1] = alphabet[(bits >> 12) & 63]
+        output[j + 2] = '='
+        output[j + 3] = '='
+        if i + 1 < count { output[j + 2] = alphabet[(bits >> 6) & 63] }
+        if i + 2 < count { output[j + 3] = alphabet[bits & 63] }
+        i = i + 3
+        j = j + 4
+    }
+    return j
+}

@@ -1,0 +1,700 @@
+import helloread
+
+// Known answers: the ServerHello of RFC 9001 appendix A.3, the ClientHello
+// of RFC 9001 appendix A.2 and the EncryptedExtensions of RFC 8448
+// section 3. Further messages follow the layout written by hello.vel and
+// use only published values: the RFC 9001 A.2 client random and transport
+// parameters and Alice's X25519 public key from RFC 7748 section 6.1. Each
+// remaining case breaks one rule of RFC 8446 or of this reader's profile.
+
+// Lowercase hex digit value, or 16 for any other byte.
+fn hexDigit(c: u64) -> u64 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    return 16
+}
+
+// Write the bytes spelled by lowercase hex text at out[at]. Return the
+// offset just past them.
+fn put(mut out: u8[], at: u64, text: string) -> u64 {
+    if (text.len & 1) != 0 { fail("odd hex literal") }
+    count = text.len / 2
+    if at > out.len || count > out.len - at { fail("test buffer too small") }
+    for i in 0..count {
+        hi = hexDigit(text[i * 2])
+        lo = hexDigit(text[i * 2 + 1])
+        if hi > 15 || lo > 15 { fail("invalid hex literal") }
+        out[at + i] = hi * 16 + lo
+    }
+    return at + count
+}
+
+// True when data[at..] begins with the bytes spelled by hex text.
+fn same(data: u8[], at: u64, text: string) -> bool {
+    count = text.len / 2
+    if (text.len & 1) != 0 || at > data.len || count > data.len - at { return false }
+    for i in 0..count {
+        hi = hexDigit(text[i * 2])
+        lo = hexDigit(text[i * 2 + 1])
+        if hi > 15 || lo > 15 || data[at + i] != hi * 16 + lo { return false }
+    }
+    return true
+}
+
+// RFC 9001 A.2: the ClientHello random.
+fn clientRandom() -> string {
+    return "ebf8fa56f12939b9584a3896472ec40bb863cfd3e86804fe3a47f06a2b69484c"
+}
+
+// RFC 9001 A.2: the 50 bytes of quic_transport_parameters.
+fn transportParameters() -> string {
+    return "0408ffffffffffffffff05048000ffff07048000ffff0801100104800075300901100f088394c8f03e51570806048000ffff"
+}
+
+// RFC 7748 section 6.1: Alice's public key X25519(a, 9).
+fn alicePublic() -> string {
+    return "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+}
+
+// RFC 9001 A.3: the ServerHello random and X25519 key share.
+fn serverRandom() -> string {
+    return "eefce7f7b37ba1d1632e96677825ddf73988cfc79825df566dc5430b9a045a12"
+}
+
+fn serverShare() -> string {
+    return "9d3c940d89690b84d08a60993c144eca684d1081287c834d5311bcf32bb9da1a"
+}
+
+// RFC 8446 section 4.1.3: the HelloRetryRequest random.
+fn retryRandom() -> string {
+    return "cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c"
+}
+
+// Append ClientHello extensions in the order hello.vel writes them, one
+// mask bit each: 1 server_name "example.com", 2 supported_groups x25519,
+// 4 signature_algorithms ed25519, 8 ALPN "h3", 16 key_share x25519,
+// 32 supported_versions TLS 1.3, 64 quic_transport_parameters.
+fn clientExts(mut out: u8[], at: u64, mask: u64) -> u64 {
+    end = at
+    if (mask & 1) != 0 { end = put(mut out, end, "00000010000e00000b6578616d706c652e636f6d") }
+    if (mask & 2) != 0 { end = put(mut out, end, "000a00040002001d") }
+    if (mask & 4) != 0 { end = put(mut out, end, "000d000400020807") }
+    if (mask & 8) != 0 { end = put(mut out, end, "001000050003026833") }
+    if (mask & 16) != 0 {
+        end = put(mut out, end, "003300260024001d0020")
+        end = put(mut out, end, alicePublic())
+    }
+    if (mask & 32) != 0 { end = put(mut out, end, "002b0003020304") }
+    if (mask & 64) != 0 {
+        end = put(mut out, end, "00390032")
+        end = put(mut out, end, transportParameters())
+    }
+    return end
+}
+
+// 01 | len24 | 0303 | A.2 random | session | suites | compression |
+// ext_len16 | exts[0..en]. The hex fields include their length prefixes.
+fn clientHello(session: string, suites: string, compression: string, exts: u8[], en: u64,
+    mut out: u8[]) -> u64 {
+    at = put(mut out, 4, "0303")
+    at = put(mut out, at, clientRandom())
+    at = put(mut out, at, session)
+    at = put(mut out, at, suites)
+    at = put(mut out, at, compression)
+    if en > exts.len || at + 2 > out.len || en > out.len - at - 2 { fail("ClientHello test buffer") }
+    out[at] = (en >> 8) & 255
+    out[at + 1] = en & 255
+    at = at + 2
+    for i in 0..en { out[at + i] = exts[i] }
+    total = at + en
+    body = total - 4
+    out[0] = 1
+    out[1] = (body >> 16) & 255
+    out[2] = (body >> 8) & 255
+    out[3] = body & 255
+    return total
+}
+
+// 02 | len24 | 0303 | random | session | suite | 00 | ext_len16 | exts[0..en].
+fn serverHello(random: string, session: string, suite: string, exts: u8[], en: u64,
+    mut out: u8[]) -> u64 {
+    at = put(mut out, 4, "0303")
+    at = put(mut out, at, random)
+    at = put(mut out, at, session)
+    at = put(mut out, at, suite)
+    at = put(mut out, at, "00")
+    if en > exts.len || at + 2 > out.len || en > out.len - at - 2 { fail("ServerHello test buffer") }
+    out[at] = (en >> 8) & 255
+    out[at + 1] = en & 255
+    at = at + 2
+    for i in 0..en { out[at + i] = exts[i] }
+    total = at + en
+    body = total - 4
+    out[0] = 2
+    out[1] = (body >> 16) & 255
+    out[2] = (body >> 8) & 255
+    out[3] = body & 255
+    return total
+}
+
+// 08 | len24 | ext_len16 | exts[0..en].
+fn encrypted(exts: u8[], en: u64, mut out: u8[]) -> u64 {
+    if en > exts.len || en + 6 > out.len { fail("EncryptedExtensions test buffer") }
+    body = en + 2
+    out[0] = 8
+    out[1] = (body >> 16) & 255
+    out[2] = (body >> 8) & 255
+    out[3] = body & 255
+    out[4] = (en >> 8) & 255
+    out[5] = en & 255
+    for i in 0..en { out[6 + i] = exts[i] }
+    return en + 6
+}
+
+fn acceptsClient(msg: u8[], n: u64, alpn: string) -> bool {
+    pub = bytes(32)
+    session = bytes(32)
+    params = bytes(1024)
+    info = array(2)
+    return helloread.client(msg, n, alpn, mut pub, mut session, mut params, mut info)
+}
+
+fn acceptsServer(msg: u8[], n: u64) -> bool {
+    pub = bytes(32)
+    return helloread.server(msg, n, mut pub)
+}
+
+fn acceptsExtensions(msg: u8[], n: u64, alpn: string) -> bool {
+    params = bytes(1024)
+    info = array(2)
+    return helloread.extensions(msg, n, alpn, mut params, mut info)
+}
+
+// The standard ClientHello fields with the extensions selected by mask,
+// followed by the extra and tail hex pieces.
+fn clientWith(mask: u64, extra: string, tail: string, alpn: string) -> bool {
+    ext = bytes(512)
+    msg = bytes(512)
+    en = clientExts(mut ext, 0, mask)
+    en = put(mut ext, en, extra)
+    en = put(mut ext, en, tail)
+    m = clientHello("00", "00021301", "0100", ext, en, mut msg)
+    return acceptsClient(msg, m, alpn)
+}
+
+// All standard extensions with different fixed fields.
+fn clientFields(session: string, suites: string, compression: string, alpn: string) -> bool {
+    ext = bytes(512)
+    msg = bytes(512)
+    en = clientExts(mut ext, 0, 127)
+    m = clientHello(session, suites, compression, ext, en, mut msg)
+    return acceptsClient(msg, m, alpn)
+}
+
+// A ServerHello whose extensions are the A.3 key share then first, second.
+fn serverWith(random: string, session: string, suite: string, first: string, second: string) -> bool {
+    ext = bytes(256)
+    msg = bytes(512)
+    en = put(mut ext, 0, "00330024001d0020")
+    en = put(mut ext, en, serverShare())
+    en = put(mut ext, en, first)
+    en = put(mut ext, en, second)
+    m = serverHello(random, session, suite, ext, en, mut msg)
+    return acceptsServer(msg, m)
+}
+
+// EncryptedExtensions holding the ALPN piece, the A.2 transport
+// parameters when params is true, then the extra piece.
+fn extensionsWith(alpnPiece: string, params: bool, extra: string, alpn: string) -> bool {
+    ext = bytes(256)
+    msg = bytes(256)
+    en = put(mut ext, 0, alpnPiece)
+    if params {
+        en = put(mut ext, en, "00390032")
+        en = put(mut ext, en, transportParameters())
+    }
+    en = put(mut ext, en, extra)
+    m = encrypted(ext, en, mut msg)
+    return acceptsExtensions(msg, m, alpn)
+}
+
+fn serverTests() {
+    // RFC 9001 A.3, 90 bytes.
+    sh = bytes(128)
+    n = put(mut sh, 0, "020000560303")              // ServerHello, length 86, legacy_version
+    n = put(mut sh, n, serverRandom())
+    n = put(mut sh, n, "00130100002e")              // empty session echo, 1301, null compression, 46
+    n = put(mut sh, n, "00330024001d0020")          // key_share x25519
+    n = put(mut sh, n, serverShare())
+    n = put(mut sh, n, "002b00020304")              // supported_versions TLS 1.3
+    if n != 90 { fail("ServerHello literal length") }
+    pub = bytes(32)
+    if !helloread.server(sh, n, mut pub) || !same(pub, 0, serverShare()) {
+        fail("RFC 9001 A.3 ServerHello")
+    }
+
+    // The test builder reproduces the literal.
+    ext = bytes(128)
+    msg = bytes(256)
+    en = put(mut ext, 0, "00330024001d0020")
+    en = put(mut ext, en, serverShare())
+    en = put(mut ext, en, "002b00020304")
+    m = serverHello(serverRandom(), "00", "1301", ext, en, mut msg)
+    if m != n { fail("ServerHello builder length") }
+    for i in 0..n {
+        if msg[i] != sh[i] { fail("ServerHello builder bytes") }
+    }
+    if !serverWith(serverRandom(), "00", "1301", "002b00020304", "") { fail("ServerHello builder accepted") }
+
+    // Single violations with consistent lengths.
+    if serverWith(serverRandom(), "00", "1302", "002b00020304", "") { fail("ServerHello suite 1302") }
+    if serverWith(serverRandom(), "00", "1301", "002b00020303", "") { fail("ServerHello version 0303") }
+    if serverWith(serverRandom(), "20ebf8fa56f12939b9584a3896472ec40bb863cfd3e86804fe3a47f06a2b69484c",
+        "1301", "002b00020304", "") { fail("ServerHello with a session echo") }
+    if serverWith(serverRandom(), "00", "1301", "002b00020304", "002b00020304") {
+        fail("ServerHello with a repeated extension")
+    }
+    if serverWith(retryRandom(), "00", "1301", "002b00020304", "") { fail("HelloRetryRequest random") }
+    if serverWith(serverRandom(), "00", "1301", "", "") { fail("ServerHello without supported_versions") }
+    if serverWith(serverRandom(), "00", "1301", "002b0003020304", "") { fail("ClientHello-style versions") }
+    if serverWith(serverRandom(), "00", "1301", "002b00020304", "0a0a0000") { fail("ServerHello GREASE") }
+    if serverWith(serverRandom(), "00", "1301", "002b00020304", "002900020000") { fail("unexpected ServerHello PSK") }
+
+    // A repeated or missing key share, or one for another group.
+    en = put(mut ext, 0, "00330024001d0020")
+    en = put(mut ext, en, serverShare())
+    en = put(mut ext, en, "002b00020304")
+    en = put(mut ext, en, "00330024001d0020")
+    en = put(mut ext, en, serverShare())
+    m = serverHello(serverRandom(), "00", "1301", ext, en, mut msg)
+    if acceptsServer(msg, m) { fail("ServerHello with two key shares") }
+    en = put(mut ext, 0, "002b00020304")
+    m = serverHello(serverRandom(), "00", "1301", ext, en, mut msg)
+    if acceptsServer(msg, m) { fail("ServerHello without key_share") }
+    en = put(mut ext, 0, "0033002400170020")
+    en = put(mut ext, en, serverShare())
+    en = put(mut ext, en, "002b00020304")
+    m = serverHello(serverRandom(), "00", "1301", ext, en, mut msg)
+    if acceptsServer(msg, m) { fail("ServerHello key share for secp256r1") }
+
+    // Truncation, trailing bytes and fixed fields of the A.3 message.
+    for t in 0..n {
+        if acceptsServer(sh, t) { fail("truncated ServerHello") }
+    }
+    sh[n] = 0
+    if acceptsServer(sh, n + 1) { fail("ServerHello with a trailing byte") }
+    sh[3] = 87
+    if acceptsServer(sh, n + 1) { fail("trailing byte outside the extension block") }
+    sh[43] = 47
+    if acceptsServer(sh, n + 1) { fail("trailing byte as a partial extension") }
+    sh[3] = 86
+    sh[43] = 46
+    if acceptsServer(sh, sh.len + 1) { fail("n beyond the ServerHello buffer") }
+    sh[0] = 1
+    if acceptsServer(sh, n) { fail("ServerHello with handshake type 1") }
+    sh[0] = 2
+    sh[5] = 4
+    if acceptsServer(sh, n) { fail("ServerHello legacy_version 0304") }
+    sh[5] = 3
+    sh[41] = 1
+    if acceptsServer(sh, n) { fail("ServerHello compression method 1") }
+    sh[41] = 0
+    short = bytes(31)
+    if helloread.server(sh, n, mut short) { fail("ServerHello into a 31-byte key") }
+    if !acceptsServer(sh, n) { fail("ServerHello restored") }
+}
+
+fn clientTests() {
+    // A ClientHello in the hello.vel layout, written out in full: 195 bytes.
+    lit = bytes(256)
+    n = put(mut lit, 0, "010000bf0303")                              // ClientHello, length 191, legacy_version
+    n = put(mut lit, n, "ebf8fa56f12939b9584a3896472ec40bb863cfd3e86804fe3a47f06a2b69484c")
+    n = put(mut lit, n, "00000213010100")                            // session, suites, compression
+    n = put(mut lit, n, "0094")                                      // 148 extension bytes
+    n = put(mut lit, n, "00000010000e00000b6578616d706c652e636f6d")  // server_name example.com
+    n = put(mut lit, n, "000a00040002001d")                          // supported_groups x25519
+    n = put(mut lit, n, "000d000400020807")                          // signature_algorithms ed25519
+    n = put(mut lit, n, "001000050003026833")                        // ALPN h3
+    n = put(mut lit, n, "003300260024001d0020")                      // key_share x25519
+    n = put(mut lit, n, "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
+    n = put(mut lit, n, "002b0003020304")                            // supported_versions TLS 1.3
+    n = put(mut lit, n, "00390032")                                  // transport parameters, 50 bytes
+    n = put(mut lit, n, "0408ffffffffffffffff05048000ffff07048000ffff0801100104800075300901100f088394c8f03e51570806048000ffff")
+    if n != 195 { fail("ClientHello literal length") }
+
+    pub = bytes(32)
+    session = bytes(32)
+    params = bytes(1024)
+    info = array(2)
+    info[0] = 99
+    info[1] = 99
+    if !helloread.client(lit, n, "h3", mut pub, mut session, mut params, mut info) { fail("ClientHello") }
+    if !same(pub, 0, alicePublic()) { fail("ClientHello key share") }
+    if info[0] != 0 || info[1] != 50 { fail("ClientHello info") }
+    if !same(params, 0, transportParameters()) { fail("ClientHello transport parameters") }
+    info[1] = 99
+    if !helloread.client(lit, n, "", mut pub, mut session, mut params, mut info) || info[1] != 50 {
+        fail("ClientHello without an ALPN requirement")
+    }
+
+    // The test builder reproduces the literal.
+    ext = bytes(512)
+    msg = bytes(512)
+    en = clientExts(mut ext, 0, 127)
+    if en != 148 { fail("ClientHello builder extension length") }
+    m = clientHello("00", "00021301", "0100", ext, en, mut msg)
+    if m != n { fail("ClientHello builder length") }
+    for i in 0..n {
+        if msg[i] != lit[i] { fail("ClientHello builder bytes") }
+    }
+
+    // Truncation, a trailing byte and n past the buffer.
+    for t in 0..n {
+        if acceptsClient(lit, t, "h3") { fail("truncated ClientHello") }
+    }
+    lit[n] = 0
+    if acceptsClient(lit, n + 1, "h3") { fail("ClientHello with a trailing byte") }
+    if acceptsClient(lit, lit.len + 1, "h3") { fail("n beyond the ClientHello buffer") }
+    if acceptsServer(lit, n) { fail("ClientHello read as a ServerHello") }
+
+    // ALPN must match the requested name byte for byte.
+    if acceptsClient(lit, n, "h2") { fail("ClientHello without the requested ALPN") }
+    if acceptsClient(lit, n, "h") { fail("ALPN prefix") }
+    if acceptsClient(lit, n, "h33") { fail("ALPN extension of the offered name") }
+
+    // Fixed fields.
+    if !clientFields("20ebf8fa56f12939b9584a3896472ec40bb863cfd3e86804fe3a47f06a2b69484c",
+        "00021301", "0100", "h3") { fail("32-byte legacy_session_id") }
+    m = clientHello("20ebf8fa56f12939b9584a3896472ec40bb863cfd3e86804fe3a47f06a2b69484c",
+        "00021301", "0100", ext, en, mut msg)
+    if !helloread.client(msg, m, "h3", mut pub, mut session, mut params, mut info) || info[0] != 32 ||
+        !same(session, 0, clientRandom()) { fail("legacy_session_id copy") }
+    if clientFields("21ebf8fa56f12939b9584a3896472ec40bb863cfd3e86804fe3a47f06a2b69484c00",
+        "00021301", "0100", "h3") { fail("33-byte legacy_session_id") }
+    if !clientFields("00", "000413021301", "0100", "h3") { fail("suites 1302 1301") }
+    if clientFields("00", "00021302", "0100", "h3") { fail("suites without 1301") }
+    if clientFields("00", "0000", "0100", "h3") { fail("empty cipher suite list") }
+    if clientFields("00", "0003130113", "0100", "h3") { fail("odd cipher suite list") }
+    if clientFields("00", "00021301", "0101", "h3") { fail("compression method 1") }
+    if clientFields("00", "00021301", "020001", "h3") { fail("two compression methods") }
+    if clientFields("00", "00021301", "00", "h3") { fail("no compression method") }
+    m = clientHello("00", "00021301", "0100", ext, en, mut msg)
+    msg[5] = 1
+    if acceptsClient(msg, m, "h3") { fail("legacy_version 0301") }
+    msg[5] = 3
+    msg[3] = 192
+    if acceptsClient(msg, m, "h3") { fail("handshake length 192") }
+    msg[3] = 191
+    msg[46] = 149
+    if acceptsClient(msg, m, "h3") { fail("extension length 149") }
+    msg[46] = 148
+    if !acceptsClient(msg, m, "h3") { fail("ClientHello restored") }
+
+    // Unknown, repeated and missing extensions.
+    if !clientWith(127, "0a0a0000", "", "h3") { fail("GREASE extension") }
+    if clientWith(127, "0a0a0000", "0a0a0000", "h3") { fail("repeated unknown extension") }
+    if clientWith(127, "000a00040002001d", "", "h3") { fail("repeated supported_groups") }
+    if clientWith(127, "00000010000e00000b6578616d706c652e636f6d", "", "h3") { fail("repeated server_name") }
+    if clientWith(127, "00390032", transportParameters(), "h3") { fail("repeated transport parameters") }
+    if clientWith(127, "0a0a00", "", "h3") { fail("partial extension header") }
+    if clientWith(127, "0a0a0001", "", "h3") { fail("extension body past the block") }
+    if !clientWith(126, "", "", "h3") { fail("server_name is optional") }
+    if clientWith(126, "00000000", "", "h3") { fail("empty server_name offer") }
+    if clientWith(126, "00000006000400000100", "", "h3") { fail("NUL in server_name") }
+    if clientWith(127, "002a0000", "", "h3") { fail("early data") }
+    if clientWith(127, "00290000", "", "h3") { fail("unsupported PSK") }
+    if clientWith(127, "002c0003000101", "", "h3") { fail("first-flight retry cookie") }
+    if clientWith(125, "", "", "h3") { fail("missing supported_groups") }
+    if clientWith(123, "", "", "h3") { fail("missing signature_algorithms") }
+    if clientWith(119, "", "", "h3") { fail("ALPN required for h3") }
+    if !clientWith(119, "", "", "") { fail("ALPN optional without alpn") }
+    if clientWith(111, "", "", "h3") { fail("missing key_share") }
+    if clientWith(95, "", "", "h3") { fail("missing supported_versions") }
+    if clientWith(63, "", "", "h3") { fail("transport parameters required for h3") }
+    m = clientExts(mut ext, 0, 63)
+    m = clientHello("00", "00021301", "0100", ext, m, mut msg)
+    info[1] = 99
+    if !helloread.client(msg, m, "", mut pub, mut session, mut params, mut info) || info[1] != 0 {
+        fail("absent transport parameters")
+    }
+
+    // supported_groups and signature_algorithms.
+    if clientWith(125, "000a000400020017", "", "h3") { fail("supported_groups without x25519") }
+    if !clientWith(125, "000a000600040017001d", "", "h3") { fail("x25519 second in supported_groups") }
+    if clientWith(125, "000a00050002001d00", "", "h3") { fail("supported_groups length mismatch") }
+    if clientWith(125, "000a0003000100", "", "h3") { fail("odd supported_groups list") }
+    if clientWith(123, "000d000400020403", "", "h3") { fail("signature_algorithms without ed25519") }
+    if !clientWith(123, "000d0006000404030807", "", "h3") { fail("ed25519 second in signature_algorithms") }
+    if clientWith(123, "000d000300010807", "", "h3") { fail("signature_algorithms length mismatch") }
+
+    // ALPN lists.
+    if !clientWith(119, "001000080006026832026833", "", "h3") { fail("ALPN list h2 h3 selecting h3") }
+    if !clientWith(119, "001000080006026832026833", "", "h2") { fail("ALPN list h2 h3 selecting h2") }
+    if clientWith(119, "001000050003006833", "", "") { fail("empty ALPN name") }
+    if clientWith(119, "001000050004026833", "", "h3") { fail("ALPN list length mismatch") }
+    if clientWith(119, "0010000400020368", "", "") { fail("ALPN name past its list") }
+    if clientWith(119, "001000020000", "", "") { fail("empty ALPN list") }
+
+    // supported_versions.
+    if clientWith(95, "002b0003020303", "", "h3") { fail("supported_versions without TLS 1.3") }
+    if !clientWith(95, "002b00050403030304", "", "h3") { fail("supported_versions TLS 1.2 and 1.3") }
+    if clientWith(95, "002b000403030403", "", "h3") { fail("odd supported_versions list") }
+    if clientWith(95, "002b000100", "", "h3") { fail("empty supported_versions") }
+
+    // key_share.
+    if clientWith(111, "00330026002400170020", alicePublic(), "h3") { fail("key_share without x25519") }
+    if clientWith(111, "003300260025001d0020", alicePublic(), "h3") { fail("client_shares length mismatch") }
+    if !clientWith(111, "0033002b00290a0a000100001d0020", alicePublic(), "h3") {
+        fail("GREASE key share before x25519")
+    }
+    if clientWith(111, "0033002a00280a0a0000001d0020", alicePublic(), "h3") { fail("empty key_exchange") }
+    en = clientExts(mut ext, 0, 111)
+    en = put(mut ext, en, "0033004a0048001d0020")
+    en = put(mut ext, en, alicePublic())
+    en = put(mut ext, en, "001d0020")
+    en = put(mut ext, en, alicePublic())
+    m = clientHello("00", "00021301", "0100", ext, en, mut msg)
+    if acceptsClient(msg, m, "h3") { fail("repeated x25519 key share") }
+    en = clientExts(mut ext, 0, 111)
+    en = put(mut ext, en, "003300250023001d001f")
+    en = put(mut ext, en, alicePublic())
+    m = clientHello("00", "00021301", "0100", ext, en - 1, mut msg)
+    if acceptsClient(msg, m, "h3") { fail("31-byte x25519 key") }
+    en = clientExts(mut ext, 0, 111)
+    en = put(mut ext, en, "003300270025001d0021")
+    en = put(mut ext, en, alicePublic())
+    en = put(mut ext, en, "00")
+    m = clientHello("00", "00021301", "0100", ext, en, mut msg)
+    if acceptsClient(msg, m, "h3") { fail("33-byte x25519 key") }
+
+    // Output buffers below the documented sizes.
+    shortPub = bytes(31)
+    shortSession = bytes(31)
+    shortParams = bytes(49)
+    shortInfo = array(1)
+    if helloread.client(lit, n, "h3", mut shortPub, mut session, mut params, mut info) { fail("31-byte pub") }
+    if helloread.client(lit, n, "h3", mut pub, mut shortSession, mut params, mut info) { fail("31-byte session") }
+    if helloread.client(lit, n, "h3", mut pub, mut session, mut shortParams, mut info) { fail("49-byte params") }
+    if helloread.client(lit, n, "h3", mut pub, mut session, mut params, mut shortInfo) { fail("one info word") }
+}
+
+// The extension count and transport parameter size limits.
+fn clientLimits() {
+    // Seven standard extensions plus 57 empty private-use types 0xff40..
+    // make 64, which is accepted. A 65th is rejected.
+    ext = bytes(512)
+    msg = bytes(512)
+    en = clientExts(mut ext, 0, 127)
+    for i in 0..57 {
+        ext[en] = 255
+        ext[en + 1] = 64 + i
+        ext[en + 2] = 0
+        ext[en + 3] = 0
+        en = en + 4
+    }
+    m = clientHello("00", "00021301", "0100", ext, en, mut msg)
+    if !acceptsClient(msg, m, "h3") { fail("64 extensions") }
+    ext[en] = 255
+    ext[en + 1] = 64 + 57
+    ext[en + 2] = 0
+    ext[en + 3] = 0
+    m = clientHello("00", "00021301", "0100", ext, en + 4, mut msg)
+    if acceptsClient(msg, m, "h3") { fail("65 extensions") }
+    ext[en + 1] = 64
+    m = clientHello("00", "00021301", "0100", ext, en + 4, mut msg)
+    if acceptsClient(msg, m, "h3") { fail("repeated private-use extension") }
+
+    // An output of 1024 bytes accepts 1024 bytes of parameters and rejects 1025.
+    big = heap(1200)
+    bigMsg = heap(1300)
+    for i in 0..1200 { big[i] = 0 }
+    en = clientExts(mut big, 0, 63)
+    big[en] = 0
+    big[en + 1] = 57
+    big[en + 2] = 4  // 0x0400 = 1024
+    big[en + 3] = 0
+    m = clientHello("00", "00021301", "0100", big, en + 4 + 1024, mut bigMsg)
+    pub = bytes(32)
+    session = bytes(32)
+    params = bytes(1024)
+    info = array(2)
+    if !helloread.client(bigMsg, m, "h3", mut pub, mut session, mut params, mut info) || info[1] != 1024 {
+        fail("1024 bytes of transport parameters")
+    }
+    big[en + 3] = 1  // 1025
+    m = clientHello("00", "00021301", "0100", big, en + 4 + 1025, mut bigMsg)
+    if helloread.client(bigMsg, m, "h3", mut pub, mut session, mut params, mut info) {
+        fail("1025 bytes of transport parameters")
+    }
+}
+
+// RFC 9001 A.2: the client's Initial ClientHello, 241 bytes.
+fn rfcClientHello() {
+    a2 = bytes(256)
+    n = put(mut a2, 0, "010000ed0303")                              // ClientHello, length 237
+    n = put(mut a2, n, clientRandom())
+    n = put(mut a2, n, "00000413011302010000c0")                    // suites 1301 1302, 192 extension bytes
+    n = put(mut a2, n, "00000010000e00000b6578616d706c652e636f6d")  // server_name example.com
+    n = put(mut a2, n, "ff01000100")                                // renegotiation_info
+    n = put(mut a2, n, "000a00080006001d00170018")                  // supported_groups
+    n = put(mut a2, n, "00100007000504616c706e")                    // ALPN "alpn"
+    n = put(mut a2, n, "000500050100000000")                        // status_request
+    n = put(mut a2, n, "003300260024001d0020")                      // key_share x25519
+    n = put(mut a2, n, "9370b2c9caa47fbabaf4559fedba753de171fa71f50f1ce15d43e994ec74d748")
+    n = put(mut a2, n, "002b0003020304")                            // supported_versions
+    sig = n
+    n = put(mut a2, n, "000d0010000e0403050306030203080408050806")  // signature_algorithms
+    n = put(mut a2, n, "002d00020101")                              // psk_key_exchange_modes
+    n = put(mut a2, n, "001c00024001")                              // record_size_limit
+    n = put(mut a2, n, "00390032")                                  // quic_transport_parameters
+    n = put(mut a2, n, transportParameters())
+    if n != 241 { fail("RFC 9001 A.2 ClientHello length") }
+
+    // It offers no Ed25519 signature algorithm, so it is rejected.
+    if acceptsClient(a2, n, "alpn") { fail("RFC 9001 A.2 ClientHello without ed25519") }
+    if acceptsClient(a2, n, "") { fail("RFC 9001 A.2 ClientHello without ed25519 or ALPN") }
+
+    // That is its only conflict: with the last algorithm 0806 changed to
+    // 0807 the message is accepted.
+    if a2[sig + 18] != 8 || a2[sig + 19] != 6 { fail("RFC 9001 A.2 signature offset") }
+    a2[sig + 19] = 7
+    pub = bytes(32)
+    session = bytes(32)
+    params = bytes(1024)
+    info = array(2)
+    if !helloread.client(a2, n, "alpn", mut pub, mut session, mut params, mut info) {
+        fail("RFC 9001 A.2 ClientHello with ed25519")
+    }
+    if !same(pub, 0, "9370b2c9caa47fbabaf4559fedba753de171fa71f50f1ce15d43e994ec74d748") {
+        fail("RFC 9001 A.2 key share")
+    }
+    if info[0] != 0 || info[1] != 50 || !same(params, 0, transportParameters()) {
+        fail("RFC 9001 A.2 transport parameters")
+    }
+    if acceptsClient(a2, n, "h3") { fail("RFC 9001 A.2 offers alpn, not h3") }
+}
+
+fn extensionTests() {
+    // ALPN h3 and the A.2 transport parameters, 69 bytes.
+    ee = bytes(128)
+    n = put(mut ee, 0, "08000041003f")            // EncryptedExtensions, length 65, 63 extension bytes
+    n = put(mut ee, n, "001000050003026833")      // ALPN h3
+    n = put(mut ee, n, "00390032")                // transport parameters, 50 bytes
+    n = put(mut ee, n, transportParameters())
+    if n != 69 { fail("EncryptedExtensions literal length") }
+    params = bytes(1024)
+    info = array(2)
+    if !helloread.extensions(ee, n, "h3", mut params, mut info) || info[0] != 2 || info[1] != 50 ||
+        !same(params, 0, transportParameters()) { fail("EncryptedExtensions") }
+    if acceptsExtensions(ee, n, "") { fail("ALPN without an offered name") }
+    if acceptsExtensions(ee, n, "h2") { fail("EncryptedExtensions ALPN mismatch") }
+    for t in 0..n {
+        if acceptsExtensions(ee, t, "h3") { fail("truncated EncryptedExtensions") }
+    }
+    ee[n] = 0
+    if acceptsExtensions(ee, n + 1, "h3") { fail("EncryptedExtensions with a trailing byte") }
+    if acceptsExtensions(ee, ee.len + 1, "h3") { fail("n beyond the EncryptedExtensions buffer") }
+    if !extensionsWith("001000050003026833", true, "", "h3") { fail("EncryptedExtensions builder") }
+
+    // ALPN h3 alone: transport parameters are required for h3.
+    short = bytes(16)
+    m = put(mut short, 0, "0800000b0009001000050003026833")
+    if acceptsExtensions(short, m, "h3") { fail("h3 without transport parameters") }
+    if !extensionsWith("001000050003026832", false, "", "h2") { fail("h2 needs no transport parameters") }
+
+    // Required and forbidden extensions.
+    if !extensionsWith("", true, "", "") { fail("transport parameters alone") }
+    if extensionsWith("", true, "", "h3") { fail("ALPN required") }
+    if !extensionsWith("", false, "", "") { fail("empty extension list") }
+    if !extensionsWith("", false, "", "http/1.1") { fail("HTTP/1.1 without ALPN") }
+    if extensionsWith("", false, "", "h2") { fail("h2 needs ALPN") }
+    if extensionsWith("001000050003026832", false, "", "http/1.1") { fail("unexpected h2") }
+    if extensionsWith("", false, "", "h3") { fail("empty list for h3") }
+    if extensionsWith("001000050003026833", true, "", "") { fail("unrequested ALPN") }
+    if extensionsWith("001000050003026832", true, "", "h3") { fail("ALPN h2 for h3") }
+    if extensionsWith("001000080006026833026832", true, "", "h3") { fail("ALPN with two names") }
+    if extensionsWith("001000050004026833", true, "", "h3") { fail("ALPN list length mismatch") }
+    if extensionsWith("00100003000100", true, "", "h3") { fail("empty ALPN name") }
+    if !extensionsWith("001000050003026833", true, "00000000", "h3") { fail("empty server_name") }
+    if extensionsWith("001000050003026833", true, "000000020000", "h3") { fail("server_name with a body") }
+    if !extensionsWith("001000050003026833", true, "000a00040002001d", "h3") { fail("supported_groups") }
+    if extensionsWith("001000050003026833", true, "000a0003000100", "h3") { fail("odd supported_groups") }
+    if extensionsWith("001000050003026833", true, "000a00020000", "h3") { fail("empty supported_groups") }
+    if extensionsWith("001000050003026833", true, "0a0a0000", "h3") { fail("GREASE in EncryptedExtensions") }
+    if extensionsWith("001000050003026833", true, "002b00020304", "h3") { fail("supported_versions in EE") }
+    if extensionsWith("001000050003026833", true, "001000050003026833", "h3") { fail("repeated ALPN") }
+    if extensionsWith("001000050003026833", true, "00390000", "h3") { fail("repeated transport parameters") }
+    if extensionsWith("001000050003026833", true, "0000", "h3") { fail("partial extension header") }
+
+    // RFC 8448 section 3: supported_groups, record_size_limit and an empty
+    // server_name, 40 bytes. record_size_limit is not allowed here.
+    rfc = bytes(64)
+    r = put(mut rfc, 0, "080000240022")
+    r = put(mut rfc, r, "000a00140012001d00170018001901000101010201030104")
+    r = put(mut rfc, r, "001c00024001")
+    r = put(mut rfc, r, "00000000")
+    if r != 40 { fail("RFC 8448 EncryptedExtensions length") }
+    if acceptsExtensions(rfc, r, "") { fail("RFC 8448 EncryptedExtensions with record_size_limit") }
+    // The same message without record_size_limit, 34 bytes.
+    r = put(mut rfc, 0, "0800001e001c")
+    r = put(mut rfc, r, "000a00140012001d00170018001901000101010201030104")
+    r = put(mut rfc, r, "00000000")
+    info[0] = 99
+    info[1] = 99
+    if !helloread.extensions(rfc, r, "", mut params, mut info) || info[0] != 0 || info[1] != 0 {
+        fail("RFC 8448 EncryptedExtensions without record_size_limit")
+    }
+    if acceptsExtensions(rfc, r, "h3") { fail("RFC 8448 EncryptedExtensions for h3") }
+    if acceptsServer(rfc, r) || acceptsClient(rfc, r, "") { fail("EncryptedExtensions read as a hello") }
+
+    // An output of 1024 bytes accepts 1024 bytes of parameters and rejects 1025.
+    big = heap(1100)
+    bigMsg = heap(1200)
+    for i in 0..1100 { big[i] = 0 }
+    big[1] = 57
+    big[2] = 4  // 0x0400 = 1024
+    m = encrypted(big, 1028, mut bigMsg)
+    if !helloread.extensions(bigMsg, m, "", mut params, mut info) || info[1] != 1024 {
+        fail("1024 bytes of transport parameters")
+    }
+    big[3] = 1  // 1025
+    m = encrypted(big, 1029, mut bigMsg)
+    if helloread.extensions(bigMsg, m, "", mut params, mut info) { fail("1025 bytes of transport parameters") }
+
+    // Output buffers below the documented sizes.
+    shortParams = bytes(49)
+    shortInfo = array(1)
+    if helloread.extensions(ee, n, "h3", mut shortParams, mut info) { fail("49-byte params") }
+    if helloread.extensions(ee, n, "h3", mut params, mut shortInfo) { fail("one info word") }
+}
+
+fn pskVectors() {
+    // Two identities, one SHA-256 binder and one SHA-384 binder. A full
+    // handshake is possible even though this profile cannot select either.
+    wire = bytes(100)
+    wire[1] = 14
+    wire[3] = 1
+    wire[4] = 170
+    wire[10] = 1
+    wire[11] = 187
+    wire[17] = 82
+    wire[18] = 32
+    wire[51] = 48
+    if !helloread.identities(wire, 0, 100) || helloread.identity(wire, 0, 100) != 0 {
+        fail("unsupported multiple identities")
+    }
+    wire[17] = 33
+    if helloread.identities(wire, 0, 51) { fail("missing second binder") }
+    wire[17] = 82
+    wire[51] = 47
+    if helloread.identities(wire, 0, 100) { fail("trailing binder byte") }
+}
+
+fn main() {
+    pskVectors()
+    serverTests()
+    clientTests()
+    clientLimits()
+    rfcClientHello()
+    extensionTests()
+}

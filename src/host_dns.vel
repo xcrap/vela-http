@@ -1,0 +1,526 @@
+// Hosted URL parsing and address resolution. Prefer IPv4 for names and
+// use IPv6 when a matching hosts entry or DNS reply has no IPv4 address.
+// One absolute connect deadline covers all search domains and retries.
+
+struct HostURL {
+    host: string
+    port: u64
+    target: string
+    secure: bool
+}
+
+// Whitespace inside one configuration line. Carriage returns are ignored.
+fn hDNSSkip(text: string, first: u64, stop: u64) -> u64 {
+    i = first
+    while i < stop && (text[i] == ' ' || text[i] == 9 || text[i] == 13) { i = i + 1 }
+    return i
+}
+
+fn hDNSWord(text: string, first: u64, stop: u64) -> u64 {
+    i = first
+    while i < stop && text[i] != ' ' && text[i] != 9 && text[i] != 13 { i = i + 1 }
+    return i
+}
+
+// Strict dotted decimal: four parts of 1..3 digits, each 0..255, without
+// signs, spaces or leading zeros. Return ~0 for anything else.
+fn hDNSIPv4(s: string, first: u64, stop: u64) -> u64 {
+    if first >= stop || stop > s.len { return ~0 }
+    ip = 0
+    i = first
+    for part in 0..4 {
+        if part > 0 {
+            if i >= stop || s[i] != '.' { return ~0 }
+            i = i + 1
+        }
+        begin = i
+        value = 0
+        while i < stop && s[i] >= '0' && s[i] <= '9' {
+            if i - begin >= 3 { return ~0 }
+            value = value * 10 + s[i] - '0'
+            i = i + 1
+        }
+        if i == begin || value > 255 || (i - begin > 1 && s[begin] == '0') { return ~0 }
+        ip = ip * 256 + value
+    }
+    if i != stop { return ~0 }
+    return ip
+}
+
+// Only digits and dots. Such a host is an IPv4 literal or invalid.
+fn hDNSDigits(s: string) -> bool {
+    if s.len == 0 { return false }
+    for c in s {
+        if c != '.' && (c < '0' || c > '9') { return false }
+    }
+    return true
+}
+
+// A final label that is a decimal or 0x number is a legacy IPv4 notation.
+fn hDNSNumber(s: string, first: u64, stop: u64) -> bool {
+    if first >= stop || stop > s.len { return false }
+    i = first
+    if stop - first >= 2 && s[first] == '0' && (s[first + 1] == 'x' || s[first + 1] == 'X') {
+        i = first + 2
+        while i < stop && wireHex(s[i]) < 16 { i = i + 1 }
+        return i == stop
+    }
+    while i < stop && s[i] >= '0' && s[i] <= '9' { i = i + 1 }
+    return i == stop
+}
+
+// A lowercase LDH name without a trailing dot: labels of 1..63 letters,
+// digits or inner hyphens, 253 bytes in total and a non-numeric last label.
+fn hDNSName(s: string) -> bool {
+    if s.len == 0 || s.len > 253 { return false }
+    label = 0
+    for i in 0..s.len {
+        c = s[i]
+        if c == '.' {
+            if i == label || s[i - 1] == '-' { return false }
+            label = i + 1
+        } else if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') ||
+            i - label >= 63 || (i == label && c == '-') {
+            return false
+        }
+    }
+    if label == s.len || s[s.len - 1] == '-' { return false }
+    return !hDNSNumber(s, label, s.len)
+}
+
+// Fold ASCII case and drop one trailing dot. Reject spaces, controls and
+// non-ASCII bytes before any comparison or lookup.
+fn hDNSLower(host: string) -> Result {
+    invalid = "invalid host name"
+    if host.len == 0 || host.len > 254 { return failure(invalid) }
+    n = host.len
+    if host[n - 1] == '.' { n = n - 1 }
+    if n == 0 { return failure(invalid) }
+    out = heap(n)
+    for i in 0..n {
+        c = host[i]
+        if c <= 32 || c >= 127 { return failure(invalid) }
+        out[i] = lowerByte(c)
+    }
+    return bytesText(out)
+}
+
+fn hDNSLocal(name: string) -> bool {
+    return name.len > 10 && clientNamed(name, name.len - 10, name.len, ".localhost")
+}
+
+// Prefer the first valid IPv4 entry. Remember the first IPv6 entry in
+// case there is no IPv4 entry. Both families share alias matching.
+fn hDNSHosts(text: string, name: string, mut addr: u8[]) -> u64 {
+    if addr.len < 16 { return 0 }
+    v4 = bytes(4)
+    i = 0
+    size = 0
+    while i < text.len {
+        stop = i
+        while stop < text.len && text[stop] != 10 { stop = stop + 1 }
+        end = i
+        while end < stop && text[end] != '#' { end = end + 1 }
+        first = hDNSSkip(text, i, end)
+        last = hDNSWord(text, first, end)
+        k = hDNSSkip(text, last, end)
+        while k < end {
+            w = hDNSWord(text, k, end)
+            t = w
+            if t > k && text[t - 1] == '.' { t = t - 1 }
+            if t > k && clientNamed(text, k, t, name) {
+                literal = slice(text, first, last)
+                if literal.ok {
+                    if certnames.ipv4(literal.value, 0, mut v4, 0) {
+                        for j in 0..4 { addr[j] = v4[j] }
+                        return 4
+                    }
+                    if size == 0 && certnames.ipv6(literal.value, mut addr, 0) { size = 16 }
+                }
+            }
+            k = hDNSSkip(text, w, end)
+        }
+        i = stop + 1
+    }
+    return size
+}
+
+// A small decimal option value, or ~0.
+fn hDNSSmall(text: string, first: u64, stop: u64) -> u64 {
+    if first >= stop || stop > text.len || stop - first > 4 { return ~0 }
+    value = 0
+    for i in first..stop {
+        if text[i] < '0' || text[i] > '9' { return ~0 }
+        value = value * 10 + text[i] - '0'
+    }
+    return value
+}
+
+// config holds three resolvers, their count, ndots, the per-query timeout
+// in milliseconds and the attempt count. Limits follow the glibc resolver.
+fn hDNSOption(text: string, first: u64, stop: u64, mut config: u64[]) {
+    if config.len < 7 || stop > text.len || first >= stop { return }
+    if stop - first > 6 && clientNamed(text, first, first + 6, "ndots:") {
+        n = hDNSSmall(text, first + 6, stop)
+        if n != ~0 {
+            if n > 15 { n = 15 }
+            config[4] = n
+        }
+    } else if stop - first > 8 && clientNamed(text, first, first + 8, "timeout:") {
+        n = hDNSSmall(text, first + 8, stop)
+        if n != ~0 {
+            if n < 1 { n = 1 }
+            if n > 30 { n = 30 }
+            config[5] = n * 1000
+        }
+    } else if stop - first > 9 && clientNamed(text, first, first + 9, "attempts:") {
+        n = hDNSSmall(text, first + 9, stop)
+        if n != ~0 {
+            if n < 1 { n = 1 }
+            if n > 5 { n = 5 }
+            config[6] = n
+        }
+    }
+}
+
+// Up to three IPv4 nameserver lines in order, plus options. Comments start
+// with '#' or ';'. IPv6 and unusable resolver addresses are skipped.
+fn hDNSConfig(text: string, mut config: u64[]) {
+    if config.len < 7 { return }
+    i = 0
+    while i < text.len {
+        stop = i
+        while stop < text.len && text[stop] != 10 { stop = stop + 1 }
+        end = i
+        while end < stop && text[end] != '#' && text[end] != ';' { end = end + 1 }
+        first = hDNSSkip(text, i, end)
+        last = hDNSWord(text, first, end)
+        value = hDNSSkip(text, last, end)
+        if clientNamed(text, first, last, "nameserver") {
+            ip = hDNSIPv4(text, value, hDNSWord(text, value, end))
+            slot = config[3]
+            if ip != ~0 && (ip >> 24) != 0 && slot < 3 {
+                config[slot] = ip
+                config[3] = slot + 1
+            }
+        } else if clientNamed(text, first, last, "options") {
+            k = value
+            while k < end {
+                w = hDNSWord(text, k, end)
+                hDNSOption(text, k, w, mut config)
+                k = hDNSSkip(text, w, end)
+            }
+        }
+        i = stop + 1
+    }
+}
+
+// One normalized search domain, or "" when it is not a valid name.
+fn hDNSDomain(text: string, first: u64, stop: u64) -> string {
+    if first >= stop || stop > text.len { return "" }
+    n = stop - first
+    if text[stop - 1] == '.' { n = n - 1 }
+    if n == 0 || n > 253 { return "" }
+    out = heap(n)
+    for k in 0..n { out[k] = lowerByte(text[first + k]) }
+    domain = bytesText(out)
+    if !domain.ok || !hDNSName(domain.value) { return "" }
+    return domain.value
+}
+
+// The last search or domain line wins: six domains, or the first domain.
+// The result is a space-separated list of validated lowercase names.
+fn hDNSSearch(text: string) -> string {
+    list = ""
+    i = 0
+    while i < text.len {
+        stop = i
+        while stop < text.len && text[stop] != 10 { stop = stop + 1 }
+        end = i
+        while end < stop && text[end] != '#' && text[end] != ';' { end = end + 1 }
+        first = hDNSSkip(text, i, end)
+        last = hDNSWord(text, first, end)
+        single = clientNamed(text, first, last, "domain")
+        if single || clientNamed(text, first, last, "search") {
+            list = ""
+            limit = 6
+            if single { limit = 1 }
+            count = 0
+            k = hDNSSkip(text, last, end)
+            while k < end && count < limit {
+                w = hDNSWord(text, k, end)
+                domain = hDNSDomain(text, k, w)
+                if domain != "" && list.len + domain.len < 256 {
+                    if list != "" { list = list + " " }
+                    list = list + domain
+                    count = count + 1
+                }
+                k = hDNSSkip(text, w, end)
+            }
+        }
+        i = stop + 1
+    }
+    return list
+}
+
+// Ask each resolver in turn, for each attempt, within the shared deadline.
+fn hDNSQuery(name: string, config: u64[], deadline: u64, mut addr: u8[]) -> u64 {
+    if name.len == 0 || name.len > 253 || config.len < 7 || config[3] > 3 { return 0 }
+    for attempt in 0..config[6] {
+        for k in 0..config[3] {
+            now = sock.now()
+            if now < deadline {
+                wait = deadline - now
+                if wait > config[5] { wait = config[5] }
+                size = resolve.lookupAddress(name, config[k], 53, now + wait, mut addr)
+                if size != 0 { return size }
+            }
+        }
+    }
+    return 0
+}
+
+// glibc order: a name with at least ndots dots is tried as given first,
+// otherwise after the search domains. An absolute name skips the search.
+// Without a usable nameserver line the local resolver is used.
+fn hDNSLookup(name: string, absolute: bool, deadline: u64, mut addr: u8[]) -> Result<u64> {
+    config = array(7)
+    config[4] = 1
+    config[5] = 5000
+    config[6] = 2
+    search = ""
+    conf = readFile("/etc/resolv.conf")
+    if conf.ok {
+        hDNSConfig(conf.value, mut config)
+        if !absolute { search = hDNSSearch(conf.value) }
+    }
+    if config[3] == 0 {
+        config[0] = 2130706433
+        config[3] = 1
+    }
+    dots = 0
+    for c in name {
+        if c == '.' { dots = dots + 1 }
+    }
+    size = 0
+    early = absolute || dots >= config[4]
+    if early { size = hDNSQuery(name, config, deadline, mut addr) }
+    i = 0
+    while size == 0 && i < search.len {
+        end = i
+        while end < search.len && search[end] != ' ' { end = end + 1 }
+        if end > i && name.len + 1 + (end - i) <= 253 {
+            size = hDNSQuery(name + "." + slice(search, i, end)?, config, deadline, mut addr)
+        }
+        i = end + 1
+    }
+    if size == 0 && !early { size = hDNSQuery(name, config, deadline, mut addr) }
+    if size == 0 { return failure("cannot resolve host " + name) }
+    return success(size)
+}
+
+fn hDNSFind(host: string, deadline: u64, mut addr: u8[]) -> Result<u64> {
+    if contains(host, ":") {
+        if !certnames.ipv6(host, mut addr, 0) { return failure("invalid IPv6 address") }
+        return success(16)
+    }
+    absolute = host.len > 0 && host[host.len - 1] == '.'
+    name = hDNSLower(host)?
+    if hDNSDigits(name) {
+        if !certnames.ipv4(name, 0, mut addr, 0) { return failure("invalid IPv4 address") }
+        return success(4)
+    }
+    if !hDNSName(name) { return failure("invalid host name") }
+    if name != "localhost" {
+        hosts = readFile("/etc/hosts")
+        if hosts.ok {
+            found = hDNSHosts(hosts.value, name, mut addr)
+            if found != 0 { return success(found) }
+        }
+        if !hDNSLocal(name) { return hDNSLookup(name, absolute, deadline, mut addr) }
+    }
+    // RFC 6761: names under localhost never leave the machine.
+    addr[0] = 127
+    addr[1] = 0
+    addr[2] = 0
+    addr[3] = 1
+    return success(4)
+}
+
+// All callers retain the original DNS name for Host, SNI and SAN checks.
+// Only the transport receives the resolved socket address.
+fn hostAddress(host: string, port: u64, deadline: u64) -> Result<Blob> {
+    ip = bytes(16)
+    size = hDNSFind(host, deadline, mut ip)?
+    if port == 0 || port > 65535 { return failure("invalid HTTP port") }
+    if size == 4 {
+        if ip[0] == 0 { return failure("host " + host + " resolves to unspecified address 0.0.0.0/8") }
+        addr = heap(16)
+        sock.address(mut addr, ip[0] << 24 | ip[1] << 16 | ip[2] << 8 | ip[3], port)
+        return success(freeze(addr))
+    }
+    zeros = 0
+    while zeros < 16 && ip[zeros] == 0 { zeros = zeros + 1 }
+    if size != 16 || zeros == 16 || (zeros == 10 && ip[10] == 255 && ip[11] == 255 && ip[12] == 0) {
+        return failure("host " + host + " resolves to an unspecified address")
+    }
+    addr6 = heap(28)
+    if !sock.address6(mut addr6, ip, port) { return failure("invalid HTTP address") }
+    return success(freeze(addr6))
+}
+
+fn hURLPort(url: string, first: u64, stop: u64) -> Result<u64> {
+    if first >= stop || stop > url.len { return failure("invalid URL port") }
+    port = 0
+    for i in first..stop {
+        c = url[i]
+        if c < '0' || c > '9' { return failure("invalid URL port") }
+        port = port * 10 + c - '0'
+        if port > 65535 { return failure("invalid URL port") }
+    }
+    if port == 0 { return failure("invalid URL port") }
+    return success(port)
+}
+
+// Lowercase LDH name or strict dotted-decimal IPv4. One trailing dot is
+// dropped so the Host field, certificate name and lookup all agree.
+fn hURLHost(url: string, first: u64, stop: u64) -> Result {
+    invalid = "invalid URL host"
+    if first >= stop || stop > url.len { return failure(invalid) }
+    n = stop - first
+    if url[stop - 1] == '.' { n = n - 1 }
+    if n == 0 || n > 253 { return failure(invalid) }
+    out = heap(n)
+    for k in 0..n {
+        c = lowerByte(url[first + k])
+        if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' && c != '.' { return failure(invalid) }
+        out[k] = c
+    }
+    host = bytesText(out)?
+    if hDNSDigits(host) {
+        if hDNSIPv4(host, 0, host.len) == ~0 { return failure("invalid URL host: expected dotted-decimal IPv4") }
+    } else if !hDNSName(host) {
+        return failure(invalid)
+    }
+    return success(host)
+}
+
+// RFC 3986 remove_dot_segments on an absolute path.
+fn hURLPath(url: string, first: u64, stop: u64) -> Result {
+    if first >= stop || stop > url.len || url[first] != '/' { return failure("invalid URL path") }
+    out = heap(stop - first)
+    n = 0
+    i = first
+    while i < stop {
+        begin = i + 1
+        end = begin
+        while end < stop && url[end] != '/' { end = end + 1 }
+        size = end - begin
+        if size == 1 && url[begin] == '.' {
+            if end == stop {
+                out[n] = '/'
+                n = n + 1
+            }
+        } else if size == 2 && url[begin] == '.' && url[begin + 1] == '.' {
+            while n > 0 && out[n - 1] != '/' { n = n - 1 }
+            if n > 0 { n = n - 1 }
+            if end == stop {
+                out[n] = '/'
+                n = n + 1
+            }
+        } else {
+            out[n] = '/'
+            for k in 0..size { out[n + 1 + k] = url[begin + k] }
+            n = n + 1 + size
+        }
+        i = end
+    }
+    if n == 0 { return success("/") }
+    prefix = snapshot(out, 0, n)?
+    return bytesText(prefix)
+}
+
+// Every '%' must introduce two hexadecimal digits.
+fn hURLEscapes(url: string, first: u64, stop: u64) -> bool {
+    if first > stop || stop > url.len { return false }
+    i = first
+    while i < stop {
+        if url[i] == '%' {
+            if stop - i < 3 || wireHex(url[i + 1]) > 15 || wireHex(url[i + 2]) > 15 { return false }
+            i = i + 3
+        } else {
+            i = i + 1
+        }
+    }
+    return true
+}
+
+// Path and query, without the fragment. An empty path becomes "/".
+fn hURLTarget(url: string, first: u64) -> Result {
+    if first > url.len { return failure("invalid URL") }
+    end = first
+    while end < url.len && url[end] != '#' { end = end + 1 }
+    if !hURLEscapes(url, first, end) { return failure("invalid URL percent-encoding") }
+    query = first
+    while query < end && url[query] != '?' { query = query + 1 }
+    path = "/"
+    if query > first { path = hURLPath(url, first, query)? }
+    if query == end { return success(path) }
+    return success(path + slice(url, query, end)?)
+}
+
+// Keep IPv6 unbracketed and canonical internally. Only authority fields
+// restore the brackets. Validate the entire literal before parsing its port.
+fn hURLIPv6(url: string, start: u64, stop: u64, secure: bool) -> Result<HostURL> {
+    close = start + 1
+    while close < stop && url[close] != ']' { close = close + 1 }
+    invalid = "invalid IPv6 URL host"
+    if close == stop { return failure(invalid) }
+    address = slice(url, start + 1, close)?
+    port = 80
+    if secure { port = 443 }
+    if close + 1 < stop {
+        if url[close + 1] != ':' { return failure(invalid) }
+        port = hURLPort(url, close + 2, stop)?
+    }
+    out = bytes(28)
+    if !hsAddress(address, port, mut out) { return failure(invalid) }
+    host = hsPeerName(out)
+    if host == "::" || host == "" { return failure(invalid) }
+    return success(HostURL(host, port, hURLTarget(url, stop)?, secure))
+}
+
+// Only HTTP and HTTPS, with a case-insensitive scheme.
+fn hostURL(url: string) -> Result<HostURL> {
+    if url.len > 65536 { return failure("invalid URL: exceeds 64 KiB") }
+    secure = clientNamed(url, 0, 8, "https://")
+    start = 7
+    if secure {
+        start = 8
+    } else if !clientNamed(url, 0, 7, "http://") {
+        return failure("expected an http:// or https:// URL")
+    }
+    for c in url {
+        if c == 92 { return failure("invalid URL: backslash") }
+        if c <= 32 || c >= 127 { return failure("expected a percent-encoded URL") }
+    }
+    stop = start
+    while stop < url.len && url[stop] != '/' && url[stop] != '?' && url[stop] != '#' { stop = stop + 1 }
+    if stop == start { return failure("invalid URL: missing host") }
+    if url[start] == '[' { return hURLIPv6(url, start, stop, secure) }
+    colon = stop
+    i = start
+    while i < stop {
+        c = url[i]
+        if c == '@' { return failure("invalid URL: credentials are not supported") }
+        if c == '[' || c == ']' { return failure("invalid URL host brackets") }
+        if c == ':' && colon == stop { colon = i }
+        i = i + 1
+    }
+    port = 80
+    if secure { port = 443 }
+    if colon < stop { port = hURLPort(url, colon + 1, stop)? }
+    host = hURLHost(url, start, colon)?
+    target = hURLTarget(url, stop)?
+    return success(HostURL(host, port, target, secure))
+}

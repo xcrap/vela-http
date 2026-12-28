@@ -1,0 +1,236 @@
+// RFC 1952 gzip around one RFC 1951 DEFLATE stream. The body is a single
+// fixed-Huffman block (BTYPE=01) with greedy LZ77 matches, or stored blocks
+// (BTYPE=00) when those are no larger or the fixed block would not fit.
+// Every write is checked against the output capacity. Errors return 0.
+
+// CRC-32 of input[0..n): reflected polynomial 0xEDB88320 (3988292384),
+// initial value and final xor 0xFFFFFFFF. Returns 0 when n exceeds the buffer.
+fn crc32(input: u8[], n: u64) -> u64 {
+    if n > input.len { return 0 }
+    crc = 4294967295
+    for i in 0..n {
+        crc = crc ^ input[i]
+        bit = 0
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 3988292384
+            } else {
+                crc = crc >> 1
+            }
+            bit = bit + 1
+        }
+    }
+    return crc ^ 4294967295
+}
+
+// Write the gzip member for input[0..n) into output and return its length.
+// Header: 1f 8b 08 00 00000000 00 ff. Trailer: CRC32 and ISIZE, little-endian.
+fn encode(input: u8[], n: u64, mut output: u8[]) -> u64 {
+    if n > input.len || output.len < 20 { return 0 }
+    output[0] = 31
+    output[1] = 139
+    output[2] = 8
+    for k in 3..9 { output[k] = 0 }
+    output[9] = 255
+    blocks = (n + 65534) / 65535
+    if blocks == 0 { blocks = 1 }
+    stored = n + 5 * blocks
+    limit = output.len - 8
+    fixedLimit = limit
+    if 10 + stored < fixedLimit { fixedLimit = 10 + stored }
+    end = gzFixed(input, n, mut output, 10, fixedLimit)
+    if end == 0 { end = gzStored(input, n, mut output, 10, limit) }
+    if end == 0 { return 0 }
+    crc = crc32(input, n)
+    gzWord(mut output, end, crc)
+    gzWord(mut output, end + 4, n & 4294967295)
+    return end + 8
+}
+
+fn gzWord(mut out: u8[], start: u64, value: u64) {
+    for k in 0..4 { out[start + k] = (value >> (8 * k)) & 255 }
+}
+
+// Stored blocks of at most 65535 bytes, each byte-aligned with LEN and NLEN.
+fn gzStored(input: u8[], n: u64, mut out: u8[], start: u64, limit: u64) -> u64 {
+    if n > input.len || limit > out.len { return 0 }
+    pos = start
+    done = 0
+    more = true
+    while more {
+        size = n - done
+        if size > 65535 { size = 65535 }
+        if pos > limit || limit - pos < size + 5 { return 0 }
+        last = 0
+        if done + size == n { last = 1 }
+        out[pos] = last
+        out[pos + 1] = size & 255
+        out[pos + 2] = size >> 8
+        out[pos + 3] = (65535 - size) & 255
+        out[pos + 4] = (65535 - size) >> 8
+        for k in 0..size { out[pos + 5 + k] = input[done + k] }
+        pos = pos + 5 + size
+        done = done + size
+        more = done < n
+    }
+    return pos
+}
+
+// Bit writer state words: 0 byte position, 1 pending bits, 2 pending count,
+// 3 exclusive byte limit, 4 overflow flag. Bits are packed LSB-first. After
+// an overflow the position keeps counting but nothing more is written.
+fn gzBits(mut out: u8[], mut st: u64[], value: u64, count: u64) {
+    pos = st[0]
+    acc = st[1] | (value << st[2])
+    bits = st[2] + count
+    limit = st[3]
+    while bits >= 8 {
+        if pos < limit && pos < out.len {
+            out[pos] = acc & 255
+        } else {
+            st[4] = 1
+        }
+        pos = pos + 1
+        acc = acc >> 8
+        bits = bits - 8
+    }
+    st[0] = pos
+    st[1] = acc
+    st[2] = bits
+}
+
+// Huffman codes are defined MSB-first, so reverse them for the LSB-first writer.
+fn gzReverse(code: u64, bits: u64) -> u64 {
+    result = 0
+    i = 0
+    while i < bits {
+        result = (result << 1) | ((code >> i) & 1)
+        i = i + 1
+    }
+    return result
+}
+
+// Fixed literal/length code (RFC 1951 section 3.2.6).
+fn gzSymbol(mut out: u8[], mut st: u64[], symbol: u64) {
+    code = 0
+    bits = 8
+    if symbol < 144 {
+        code = 48 + symbol
+    } else if symbol < 256 {
+        code = 400 + symbol - 144
+        bits = 9
+    } else if symbol < 280 {
+        code = symbol - 256
+        bits = 7
+    } else {
+        code = 192 + symbol - 280
+    }
+    value = gzReverse(code, bits)
+    gzBits(mut out, mut st, value, bits)
+}
+
+// Length 3..258 as symbol 257..285 plus k extra bits.
+fn gzLength(mut out: u8[], mut st: u64[], size: u64) {
+    rest = size - 3
+    if rest == 255 {
+        gzSymbol(mut out, mut st, 285)
+    } else if rest < 8 {
+        gzSymbol(mut out, mut st, 257 + rest)
+    } else {
+        k = 1
+        while (rest >> (k + 3)) != 0 { k = k + 1 }
+        symbol = 261 + 4 * k + ((rest >> k) & 3)
+        gzSymbol(mut out, mut st, symbol)
+        gzBits(mut out, mut st, rest & ((1 << k) - 1), k)
+    }
+}
+
+// Distance 1..32768 as a 5-bit code 0..29 plus k extra bits.
+fn gzDistance(mut out: u8[], mut st: u64[], distance: u64) {
+    rest = distance - 1
+    if rest < 4 {
+        value = gzReverse(rest, 5)
+        gzBits(mut out, mut st, value, 5)
+    } else {
+        k = 1
+        while (rest >> (k + 2)) != 0 { k = k + 1 }
+        code = 2 * k + 2 + ((rest >> k) & 1)
+        value = gzReverse(code, 5)
+        gzBits(mut out, mut st, value, 5)
+        gzBits(mut out, mut st, rest & ((1 << k) - 1), k)
+    }
+}
+
+// Hash of the three bytes at i into 4096 buckets. Requires i + 2 < n.
+fn gzHash(input: u8[], i: u64) -> u64 {
+    key = (input[i] << 16) | (input[i + 1] << 8) | input[i + 2]
+    return ((key * 2654435761) >> 20) & 4095
+}
+
+// Common prefix of input[back..] and input[here..], capped at 258 and n.
+fn gzMatch(input: u8[], n: u64, back: u64, here: u64) -> u64 {
+    most = n - here
+    if most > 258 { most = 258 }
+    k = 0
+    while k < most && input[back + k] == input[here + k] { k = k + 1 }
+    return k
+}
+
+// One final fixed-Huffman block. Hash heads hold position + 1 (0 is empty);
+// prev links each position to the previous one with the same hash in a
+// ring of 8192. The search visits at most 64 candidates within 8191 bytes,
+// nearest first, and keeps the first longest match. Returns the end offset,
+// or 0 when the block would reach limit.
+fn gzFixed(input: u8[], n: u64, mut out: u8[], start: u64, limit: u64) -> u64 {
+    if n > input.len || limit > out.len || start >= limit { return 0 }
+    st = array(5)
+    st[0] = start
+    st[3] = limit
+    head = array(4096)
+    prev = array(8192)
+    gzBits(mut out, mut st, 3, 3)
+    i = 0
+    while i < n && st[4] == 0 {
+        best = 0
+        distance = 0
+        if i + 2 < n {
+            h = gzHash(input, i)
+            cand = head[h]
+            prev[i & 8191] = cand
+            head[h] = i + 1
+            depth = 0
+            while cand != 0 && depth < 64 && best < 258 && i + 1 - cand <= 8191 {
+                back = cand - 1
+                size = gzMatch(input, n, back, i)
+                if size > best {
+                    best = size
+                    distance = i - back
+                }
+                cand = prev[back & 8191]
+                depth = depth + 1
+            }
+        }
+        if best >= 3 {
+            gzLength(mut out, mut st, best)
+            gzDistance(mut out, mut st, distance)
+            j = i + 1
+            i = i + best
+            while j < i {
+                if j + 2 < n {
+                    slot = gzHash(input, j)
+                    prev[j & 8191] = head[slot]
+                    head[slot] = j + 1
+                }
+                j = j + 1
+            }
+        } else {
+            gzSymbol(mut out, mut st, input[i])
+            i = i + 1
+        }
+    }
+    gzSymbol(mut out, mut st, 256)
+    pad = (8 - st[2]) % 8
+    gzBits(mut out, mut st, 0, pad)
+    if st[4] != 0 { return 0 }
+    return st[0]
+}

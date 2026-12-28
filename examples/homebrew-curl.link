@@ -1,2 +1,0 @@
-# Explicitly select a libcurl with HTTP/3 support on Apple Silicon.
-input /opt/homebrew/opt/curl/lib/libcurl.dylib

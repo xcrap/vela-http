@@ -1,9 +1,11 @@
 """Loopback HTTP semantics and concurrent curl clients. No throughput measurements."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import runpy
-import shutil
+import selectors
+import signal
 import subprocess
 import tempfile
 import time
@@ -25,6 +27,17 @@ fn serve(req: string) -> Result {
     if http.protocol(req)? != http.header(req, "X-Expected")? {
         return http.respond(req, 409, "", "wrong protocol")
     }
+    if target == "/hold" {
+        writeFile(arg(5) + ".entered", "yes")?
+        writeFile(arg(5), "release")?
+        writeFile(arg(5) + ".released", "yes")?
+        return http.respond(req, 200, "", "first")
+    }
+    if target == "/waiting" {
+        released = readFile(arg(5) + ".released")
+        if !released.ok { return http.respond(req, 409, "", "overlap") }
+        return http.respond(req, 200, "", "next")
+    }
     // A GET and HEAD must enter handlers together to open both ends of this pipe.
     if target == "/read" { readFile(arg(5))? }
     if target == "/write" { writeFile(arg(5), "ready")? }
@@ -34,7 +47,9 @@ fn serve(req: string) -> Result {
 fn main() {
     listener = http.listenTls("", 0, arg(2), arg(3))?
     writeFile(arg(1), http.port(listener)?)?
-    http.run(listener, 16, 0, serve)?
+    workers = 16
+    if arg(6) == "single" { workers = 1 }
+    http.run(listener, workers, 0, serve)?
 }
 '''
 
@@ -42,9 +57,6 @@ fn main() {
 class Interop(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        if not (shutil.which("cargo") or os.access(Path.home() / ".cargo/bin/cargo", os.X_OK)
-                or (os.uname().sysname == "Linux" and "VELA_LINUX_HTTP_ARCHIVE" in os.environ)):
-            raise unittest.SkipTest("the TLS listener requires Cargo")
         cls.curl, cls.http3 = modern["find_curl"]()
         openssl = next(modern["tools"]("openssl"), None)
         if not cls.curl or not openssl:
@@ -136,14 +148,14 @@ class Interop(unittest.TestCase):
             self.skipTest("curl lacks HTTP/3")
         self.exercise("3")
 
-    def batch(self, version, sequence, gate=False):
+    def batch(self, version, sequence, gate=False, count=4):
         with tempfile.TemporaryDirectory(dir=self.work) as tmp:
-            cmd = [self.curl, "--disable", "--parallel", "--parallel-max", "4"]
+            cmd = [self.curl, "--disable", "--parallel", "--parallel-max", str(count)]
             multiplex = self.single and version != "1.1"
             if multiplex:
                 cmd.extend(["--parallel-max-host", "1"])
             offset = sequence * 53 % (len(DATA) - 1024)
-            for i in range(4):
+            for i in range(count):
                 if i:
                     cmd.append("--next")
                 target = ("/read", "/write")[i] if gate and i < 2 else "/asset"
@@ -157,9 +169,9 @@ class Interop(unittest.TestCase):
             result = subprocess.run(cmd, text=True, capture_output=True, timeout=20)
             self.assertEqual(result.returncode, 0, result.stderr)
             rows = sorted(line.split() for line in result.stdout.splitlines())
-            self.assertEqual(len(rows), 4, result.stdout)
+            self.assertEqual(len(rows), count, result.stdout)
             # Older curl can multiplex without --parallel-max-host. Require
-            # the same client port for all four requests in the gate test.
+            # the same client port for every request in the gate test.
             if multiplex or gate:
                 self.assertEqual(len({row[-1] for row in rows}), 1, rows)
                 self.assertGreater(int(rows[0][-1]), 0, rows)
@@ -176,6 +188,86 @@ class Interop(unittest.TestCase):
         for version in (["2", "3"] if self.http3 else ["2"]):
             with self.subTest(version=version):
                 self.batch(version, 0, gate=True)
+
+    def test_eight_http3_streams(self):
+        if not self.http3:
+            self.skipTest("curl lacks HTTP/3")
+        self.batch("3", 1, gate=True, count=8)
+
+    def test_one_worker_across_quic_and_tcp(self):
+        if not self.http3:
+            self.skipTest("curl lacks HTTP/3")
+        for first in ("3", "1.1"):
+            with self.subTest(first=first), tempfile.TemporaryDirectory(dir=self.work) as tmp:
+                self.one_worker(Path(tmp), first)
+
+    def one_worker(self, tmp, first):
+        # A handler blocks on the FIFO until the test opens its read end.
+        # Both waiting peers must still receive 100 Continue before then.
+        os.mkfifo(tmp / "gate", 0o600)
+        with ExitStack() as cleanup:
+            def start(cmd):
+                proc = cleanup.enter_context(subprocess.Popen(
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True))
+                # On assertion failure a handler can still be in open(2)
+                # on the FIFO. Clean up the entire private process group.
+                def stop():
+                    if proc.poll() is None:
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                cleanup.callback(stop)
+                return proc
+
+            def marker(name):
+                path = tmp / name
+                deadline = time.monotonic() + 5
+                while not path.exists() or not path.stat().st_size:
+                    self.assertIsNone(server.poll())
+                    self.assertLess(time.monotonic(), deadline, name)
+                    time.sleep(.01)
+                return path.read_text()
+
+            d = self.work
+            server = start([d / "server", tmp / "port", d / "server.pem", d / "server.key",
+                            d / "asset", tmp / "gate", "single"])
+            url = "https://127.0.0.1:" + marker("port")
+
+            def curl(version, path, *options):
+                return [self.curl, "--disable", *self.options(version), *options, url + path]
+
+            held = start(curl(first, "/hold", "--fail"))
+            self.assertEqual(marker("gate.entered"), "yes")
+            waiting = []
+            for version in ("3", "1.1"):
+                proc = start(curl(version, "/waiting", "--dump-header", "-", "--no-buffer",
+                                  "--expect100-timeout", "6", "-H", "Expect: 100-continue", "-d", "x"))
+                waiting.append(proc)
+                with selectors.DefaultSelector() as selector:
+                    selector.register(proc.stdout, selectors.EVENT_READ)
+                    received = b""
+                    while b"\r\n\r\n" not in received:
+                        self.assertTrue(selector.select(4), version)
+                        part = os.read(proc.stdout.fileno(), 4096)
+                        self.assertTrue(part, received)
+                        received += part
+                self.assertTrue(received.startswith(f"HTTP/{version} 100".encode()), received)
+            # A separate rejected request proves the supervisor still makes
+            # progress while the two uploads are queued for the same worker.
+            probe = curl("3", "/probe", "-H", "Expect: other", "-d", "x", "-o", os.devnull,
+                         "--write-out", "%{http_code}")
+            self.assertEqual(subprocess.check_output(probe, timeout=12), b"417")
+            for proc in [held, *waiting]:
+                self.assertIsNone(proc.poll())
+            fd = os.open(tmp / "gate", os.O_RDONLY | os.O_NONBLOCK)
+            cleanup.callback(os.close, fd)
+            for proc in [held, *waiting]:
+                output, err = proc.communicate(timeout=10)
+                self.assertEqual(proc.returncode, 0, err)
+                self.assertTrue(output.endswith(b"first" if proc is held else b"next"), output)
+            self.assertEqual(subprocess.check_output(curl("1.1", "/stop"), timeout=12), b"stopped")
+            self.assertEqual(server.wait(timeout=12), 0)
 
     def test_concurrent_clients(self):
         clients = int(os.getenv("VELA_HTTP_CLIENTS", "3"))

@@ -1,0 +1,268 @@
+// The supervisor owns the listener, all admission decisions and the live
+// request table. Each handler receives a private copy of its request. Its
+// only return channel is a fixed report and at most one unread packet.
+// Listener words 23..31 are worker count, limit, draining, drain deadline,
+// in-handler, stop requested, running count, admission budget and reuse.
+fn listenConcurrent(host: string, number: u64) -> Result {
+    for i in 0..4096 {
+        active = slotAt(i, 1)
+        if active != 0 && slotGet(active, 27) != 0 { return failure("cannot listen in an HTTP handler") }
+    }
+    key = listen(host, number)?
+    s = hsListener(key)
+    slotSet(s, 18, 32)
+    slotSet(s, 19, 10000)
+    return success("@" + text(s))
+}
+
+fn hostSetting(s: u64, key: string, value: string, n: u64) -> Result {
+    if slotGet(s, 18) == 0 { return failure("unsupported direct HTTP setting") }
+    if key == "maxStreams" { slotSet(s, 18, n) }
+    else if key == "drainTimeout" { slotSet(s, 19, n) }
+    else if key == "drainOnSignal" { slotSet(s, 20, n) }
+    else if key == "clientCA" && hostIsTLS(s) { return hostClientCA(s, value) }
+    else if key == "reloadTLS" && hostIsTLS(s) {
+        hostReload(s)?
+        if slotGet(s, 27) != 0 && slotText(s, 15) != "" { slotSet(s, 28, slotGet(s, 28) | 2) }
+    }
+    else { return failure("unsupported concurrent HTTP setting") }
+    return success("")
+}
+
+fn hsDrain(s: u64) {
+    if slotGet(s, 25) == 0 {
+        slotSet(s, 25, 1)
+        slotSet(s, 26, sock.now() + slotGet(s, 19))
+    }
+}
+
+fn hsChildSetup(s: u64, id: u64, parent: u64) -> bool {
+    if linuxsys.osParentSignal(1, 9, 0, 0, 0) != 0 || linuxsys.osParent() != parent { return false }
+    // Keep the inherited signal disposition. A process-group shutdown
+    // reaches the workers too. Only the supervisor polls the drain flag,
+    // allowing active handlers to respond before its deadline.
+    slotSet(s, 27, 1)
+    sock.close(slotGet(s, 0))
+    sock.close(hostQuicFD(s))
+    // The supervisor alone owns the read ends of QUIC report channels.
+    peer = hqPeers(s)
+    while peer != 0 {
+        sock.close(slotGet(peer, 0))
+        sock.close(slotGet(peer, 2))
+        peer = slotGet(peer, 11)
+    }
+    if hhStream(id) && slotGet(id, 21) != 0 && slotGet(id, 14) != 0 {
+        // A queued upload can be complete in the supervisor before the
+        // worker starts. Its payload is still waiting in the local socket.
+        slotSet(id, 12, 0)
+    }
+    p = slotGet(s, 17)
+    while p != 0 {
+        if p != id {
+            sock.close(slotGet(p, 0))
+            if slotGet(p, 2) == 2 || slotGet(p, 2) == 5 { sock.close(slotGet(p, 4)) }
+        }
+        if hhStream(p) {
+            sock.close(slotGet(p, 17))
+            slotSet(p, 17, sock.error())
+        }
+        // TLS helpers belong to the supervisor. Only it can reap them.
+        original = slotText(p, 14)
+        if original != "" {
+            tcp = rangeNumber(original, 0, original.len)
+            if tcp.ok { sock.close(tcp.value) }
+        }
+        slotPut(p, 13, "")
+        slotPut(p, 14, "")
+        p = slotGet(p, 11)
+    }
+    return true
+}
+
+fn hsChild(s: u64, id: u64, fd: u64, parent: u64, handle: fn(string) -> Result) {
+    if !hsChildSetup(s, id, parent) { sock.quit(1) }
+    before = array(3)
+    for i in 0..3 { before[i] = slotGet(s, 14 + i) }
+    key = "hr:" + text(id)
+    slotPut(s, 15, text(fd))
+    result = handle(key)
+    if hsRequest(key) != 0 {
+        // The handler left the response incomplete. Never send a new
+        // response head after a stream has already started.
+        if slotGet(id, 9) == 0 { fallback = respond(key, 500, "", "") }
+        else { hsCount(s, 16) }
+    }
+    report = bytes(48)
+    rest = slotBlob(s, 14)
+    sock.pack(mut report, 0, slotGet(s, 28), 8)
+    sock.pack(mut report, 8, slotGet(s, 31), 8)
+    sock.pack(mut report, 16, rest.len, 8)
+    for i in 0..3 { sock.pack(mut report, 24 + i * 8, slotGet(s, 14 + i) - before[i], 8) }
+    if sock.send(fd, report, 0, report.len, 1000) == report.len && rest.len != 0 {
+        sock.send(fd, rest, 0, rest.len, 1000)
+    }
+    sock.close(fd)
+    sock.quit(0)
+}
+
+fn hsLaunch(s: u64, id: u64, handle: fn(string) -> Result) -> bool {
+    pair = bytes(8)
+    if linuxsys.osSocketPair(mut pair) != 0 { return false }
+    first = sock.unpack(pair, 0) & 4294967295
+    second = sock.unpack(pair, 0) >> 32
+    parent = linuxsys.osPid()
+    pid = linuxsys.osFork()
+    if pid == 0 {
+        sock.close(first)
+        hsChild(s, id, second, parent, handle)
+        return false
+    }
+    sock.close(second)
+    if pid > 2147483647 {
+        sock.close(first)
+        return false
+    }
+    if hhStream(id) {
+        sock.close(slotGet(id, 0))
+        slotSet(id, 0, slotGet(id, 17))
+        slotSet(id, 17, sock.error())
+        slotSet(id, 24, sock.now() + slotGet(s, 7))
+    }
+    // No reads in the parent until the worker returns the socket.
+    slotSet(id, 2, 2)
+    slotSet(id, 3, pid)
+    slotSet(id, 4, first)
+    hsCount(s, 29)
+    return true
+}
+
+fn hsReadReport(fd: u64, mut data: u8[], deadline: u64) -> bool {
+    at = 0
+    while at < data.len {
+        if !sock.waitUntil(fd, 0, deadline) { return false }
+        n = sock.kRead(fd, mut data, at, data.len - at)
+        if n != sock.error() - 1 {
+            if n == 0 || n > data.len - at { return false }
+            at = at + n
+        }
+    }
+    return true
+}
+
+fn hsApplyFlags(s: u64, flags: u64) {
+    if (flags & 1) != 0 { hsDrain(s) }
+    if (flags & 2) != 0 {
+        applied = hostReload(s)
+        if !applied.ok { hsCount(s, 16) }
+    }
+}
+
+fn hsReport(s: u64, id: u64, fd: u64) -> bool {
+    report = bytes(48)
+    deadline = sock.now() + 1000
+    if !hsReadReport(fd, mut report, deadline) { return false }
+    n = sock.unpack(report, 16)
+    if n > 16384 { return false }
+    pending = heap(n)
+    if !hsReadReport(fd, mut pending, deadline) { return false }
+    slotSave(id, 0, pending)
+    slotSet(id, 8, sock.unpack(report, 8))
+    flags = sock.unpack(report, 0)
+    hsApplyFlags(s, flags)
+    for i in 0..3 { slotSet(s, 14 + i, slotGet(s, 14 + i) + sock.unpack(report, 24 + i * 8)) }
+    return true
+}
+
+fn hsReap(s: u64, id: u64, cancel: bool) {
+    fd = slotGet(id, 4)
+    pid = slotGet(id, 3)
+    ok = !cancel && hsReport(s, id, fd)
+    handed = ok && slotGet(id, 8) == 5
+    if !handed { sock.close(fd) }
+    if !ok { linuxsys.osKill(pid, 9) }
+    status = bytes(4)
+    result = linuxsys.osWait(pid, mut status)
+    while result == 0 - 4 { result = linuxsys.osWait(pid, mut status) }
+    slotSet(s, 29, slotGet(s, 29) - 1)
+    if ok && result == pid && status[0] == 0 && status[1] == 0 {
+        if handed {
+            slotSet(id, 2, 5)
+            slotSet(s, 13, slotGet(s, 13) - 1)
+        } else if hhStream(id) { hsDrop(id, true) }
+        else { completed = hsDone(id, true) }
+    } else {
+        if handed { sock.close(fd) }
+        hsCount(s, 16)
+        hsDrop(id, true)
+    }
+}
+
+fn hsQueued(s: u64) -> u64 {
+    if slotGet(s, 29) < slotGet(s, 23) {
+        p = slotGet(s, 17)
+        while p != 0 {
+            if slotGet(p, 2) == 1 { return p }
+            p = slotGet(p, 11)
+        }
+    }
+    return 0
+}
+
+fn hsSupervise(key: string, s: u64, handle: fn(string) -> Result) -> Result {
+    while true {
+        if slotGet(s, 20) != 0 && linuxsys.osDraining() != 0 { hsDrain(s) }
+        limit = slotGet(s, 24)
+        if limit != 0 && slotGet(s, 12) >= limit { hsDrain(s) }
+        if slotGet(s, 25) != 0 {
+            if slotGet(s, 13) == 0 { return success("") }
+            if sock.now() >= slotGet(s, 26) { return failure("HTTP shutdown deadline exceeded") }
+        }
+        if hqPeers(s) != 0 { hqGrant(s) }
+        id = hsQueued(s)
+        if id == 0 {
+            next = hsPoll(key, sock.error())?
+            if slotGet(s, 31) == 2 {
+                slotSet(s, 31, 0)
+                hostQuicDispatch(s, hostQuicFD(s), handle)?
+            } else if next != "" {
+                id = hsRequest(next)
+                if slotGet(s, 13) > slotGet(s, 30) {
+                    hsReject(id, 503)
+                    id = 0
+                }
+            }
+        }
+        if id != 0 && slotGet(s, 29) < slotGet(s, 23) {
+            if !hsLaunch(s, id, handle) {
+                if hhStream(id) { hhCancel(id, 503) }
+                else { hsReject(id, 503) }
+            }
+        }
+    }
+    return success("")
+}
+
+fn run(key: string, workers: u64, limit: u64, handle: fn(string) -> Result) -> Result {
+    state = array(3)
+    state[0] = workers
+    if workerBudget(mut state) != 0 { return failure("expected 1..32 HTTP workers") }
+    s = hsListener(key)
+    if s == 0 || key[0] != '@' { return failure("expected a concurrent HTTP listener") }
+    if slotGet(s, 2) != 0 { return failure("HTTP listener already started") }
+    drain = slotGet(s, 20) != 0
+    if drain && linuxsys.osDrain(1) != 0 { return failure("cannot install HTTP drain handlers") }
+    slotSet(s, 23, workers)
+    slotSet(s, 24, limit)
+    slotSet(s, 30, state[1])
+    result = hsSupervise(key, s, handle)
+    p = slotGet(s, 17)
+    while p != 0 {
+        next = slotGet(p, 11)
+        if slotGet(p, 2) == 2 { hsReap(s, p, true) }
+        else if slotGet(p, 2) == 5 { hsDrop(p, true) }
+        p = next
+    }
+    shutdown(key)?
+    if drain { linuxsys.osDrain(0) }
+    return result
+}

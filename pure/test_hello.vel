@@ -1,0 +1,366 @@
+import hello
+import helloread
+
+// Known answers. The ServerHello is the one in RFC 9001 appendix A.3,
+// byte for byte. The ClientHello and EncryptedExtensions messages are
+// assembled from public RFC values following RFC 8446 section 4: the
+// RFC 9001 appendix A.2 ClientHello random and quic_transport_parameters,
+// and the RFC 7748 section 6.1 Alice public key. Every expected message
+// below is written out in hex.
+
+// Lowercase hex digit value, or 16 for any other byte.
+fn hexDigit(c: u64) -> u64 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    return 16
+}
+
+// Decode lowercase hex digits into dst[at..] and return the end offset.
+fn unhex(mut dst: u8[], at: u64, digits: string) -> u64 {
+    count = digits.len / 2
+    if digits.len != count * 2 || at > dst.len || count > dst.len - at { fail("expected hex does not fit") }
+    for i in 0..count {
+        hi = hexDigit(digits[i * 2])
+        lo = hexDigit(digits[i * 2 + 1])
+        if hi > 15 || lo > 15 { fail("invalid expected hex digit") }
+        dst[at + i] = (hi * 16 + lo) & 255
+    }
+    return at + count
+}
+
+// Decode a fixed-size RFC input at the start of dst.
+fn loadHex(digits: string, mut dst: u8[], size: u64) {
+    if unhex(mut dst, 0, digits) != size { fail("RFC input size") }
+}
+
+// Compare got[at..at + n] with want[0..n].
+fn sameAt(got: u8[], at: u64, want: u8[], n: u64) -> bool {
+    if at > got.len || n > got.len - at || n > want.len { return false }
+    for i in 0..n {
+        if got[at + i] != want[i] { return false }
+    }
+    return true
+}
+
+fn setAll(mut data: u8[], value: u64) {
+    for i in 0..data.len { data[i] = value }
+}
+
+fn allEqual(data: u8[], value: u64) -> bool {
+    for i in 0..data.len {
+        if data[i] != value { return false }
+    }
+    return true
+}
+
+// RFC 9001 appendix A.2: ClientHello random.
+fn clientRandom() -> string {
+    return "ebf8fa56f12939b9584a3896472ec40bb863cfd3e86804fe3a47f06a2b69484c"
+}
+
+// RFC 7748 section 6.1: Alice's public key X25519(a, 9).
+fn alicePublic() -> string {
+    return "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+}
+
+// RFC 9001 appendix A.2: the 50-byte quic_transport_parameters body.
+fn transportParams() -> string {
+    return "0408ffffffffffffffff05048000ffff07048000ffff0801100104800075300901100f088394c8f03e51570806048000ffff"
+}
+
+// RFC 9001 appendix A.3: ServerHello random and x25519 key share.
+fn serverRandom() -> string {
+    return "eefce7f7b37ba1d1632e96677825ddf73988cfc79825df566dc5430b9a045a12"
+}
+
+fn serverPublic() -> string {
+    return "9d3c940d89690b84d08a60993c144eca684d1081287c834d5311bcf32bb9da1a"
+}
+
+fn main() {
+    serverHellos()
+    clientHellos()
+    encryptedExtensions()
+    limits()
+    parameterLimits()
+}
+
+fn serverHellos() {
+    random = bytes(32)
+    share = bytes(32)
+    session = bytes(33)
+    loadHex(serverRandom(), mut random, 32)
+    loadHex(serverPublic(), mut share, 32)
+    out = bytes(160)
+    want = bytes(160)
+
+    // RFC 9001 appendix A.3, exactly.
+    w = unhex(mut want, 0, "020000560303eefce7f7b37ba1d1632e96677825ddf73988cfc79825df566dc5430b9a045a1200130100002e00330024001d00209d3c940d89690b84d08a60993c144eca684d1081287c834d5311bcf32bb9da1a002b00020304")
+    if w != 90 { fail("A.3 ServerHello size") }
+    size = hello.server(random, share, session, 0, mut out)
+    if size != 90 || !sameAt(out, 0, want, 90) { fail("RFC 9001 A.3 ServerHello") }
+
+    // Exactly enough room, then one byte too few.
+    exact = bytes(90)
+    if hello.server(random, share, session, 0, mut exact) != 90 || !sameAt(exact, 0, want, 90) {
+        fail("ServerHello into an exact buffer")
+    }
+    tight = bytes(89)
+    setAll(mut tight, 165)
+    if hello.server(random, share, session, 0, mut tight) != 0 || !allEqual(tight, 165) {
+        fail("ServerHello without room")
+    }
+
+    // A 32-byte legacy_session_id_echo, here the A.2 client random.
+    loadHex(clientRandom(), mut session, 32)
+    w = unhex(mut want, 0, "020000760303")
+    w = unhex(mut want, w, serverRandom())
+    w = unhex(mut want, w, "20")
+    w = unhex(mut want, w, clientRandom())
+    w = unhex(mut want, w, "130100002e00330024001d0020")
+    w = unhex(mut want, w, serverPublic())
+    w = unhex(mut want, w, "002b00020304")
+    if w != 122 { fail("expected ServerHello size with a session id") }
+    size = hello.server(random, share, session, 32, mut out)
+    if size != 122 || !sameAt(out, 0, want, 122) { fail("ServerHello with a 32-byte session id") }
+
+    // Invalid input leaves the output unchanged.
+    setAll(mut out, 165)
+    if hello.server(random, share, session, 33, mut out) != 0 { fail("ServerHello with sn 33") }
+    little = bytes(4)
+    if hello.server(random, share, little, 5, mut out) != 0 { fail("sn beyond the session buffer") }
+    short = bytes(31)
+    if hello.server(short, share, session, 0, mut out) != 0 { fail("ServerHello with a 31-byte random") }
+    if hello.server(random, short, session, 0, mut out) != 0 { fail("ServerHello with a 31-byte key") }
+    if !allEqual(out, 165) { fail("failed ServerHello changed the output") }
+}
+
+fn clientHellos() {
+    random = bytes(32)
+    share = bytes(32)
+    params = bytes(64)
+    loadHex(clientRandom(), mut random, 32)
+    loadHex(alicePublic(), mut share, 32)
+    loadHex(transportParams(), mut params, 50)
+    out = bytes(256)
+    want = bytes(256)
+
+    // Every extension: server_name "example.com", ALPN "h3" and 50 bytes
+    // of transport parameters. Lengths: extensions 0x94 = 148, body
+    // 0xbf = 191, total 195.
+    w = unhex(mut want, 0, "010000bf0303")
+    w = unhex(mut want, w, clientRandom())
+    w = unhex(mut want, w, "000002130101000094")
+    w = unhex(mut want, w, "00000010000e00000b6578616d706c652e636f6d")
+    w = unhex(mut want, w, "000a00040002001d000d000400020807")
+    w = unhex(mut want, w, "001000050003026833")
+    w = unhex(mut want, w, "003300260024001d0020")
+    w = unhex(mut want, w, alicePublic())
+    w = unhex(mut want, w, "002b0003020304")
+    w = unhex(mut want, w, "00390032")
+    w = unhex(mut want, w, transportParams())
+    if w != 195 { fail("expected full ClientHello size") }
+    size = hello.client(random, share, "example.com", "h3", params, 50, mut out)
+    if size != 195 || !sameAt(out, 0, want, 195) { fail("ClientHello with every extension") }
+
+    // Exactly enough room, then one byte too few.
+    exact = bytes(195)
+    if hello.client(random, share, "example.com", "h3", params, 50, mut exact) != 195 ||
+        !sameAt(exact, 0, want, 195) { fail("ClientHello into an exact buffer") }
+    tight = bytes(194)
+    setAll(mut tight, 165)
+    if hello.client(random, share, "example.com", "h3", params, 50, mut tight) != 0 ||
+        !allEqual(tight, 165) { fail("ClientHello without room") }
+
+    // No optional extensions: extensions 0x41 = 65, body 0x6c = 108.
+    w = unhex(mut want, 0, "0100006c0303")
+    w = unhex(mut want, w, clientRandom())
+    w = unhex(mut want, w, "000002130101000041")
+    w = unhex(mut want, w, "000a00040002001d000d000400020807")
+    w = unhex(mut want, w, "003300260024001d0020")
+    w = unhex(mut want, w, alicePublic())
+    w = unhex(mut want, w, "002b0003020304")
+    if w != 112 { fail("expected minimal ClientHello size") }
+    size = hello.client(random, share, "", "", params, 0, mut out)
+    if size != 112 || !sameAt(out, 0, want, 112) { fail("ClientHello without optional extensions") }
+
+    // server_name only: extensions 0x55 = 85, body 0x80 = 128.
+    w = unhex(mut want, 0, "010000800303")
+    w = unhex(mut want, w, clientRandom())
+    w = unhex(mut want, w, "000002130101000055")
+    w = unhex(mut want, w, "00000010000e00000b6578616d706c652e636f6d")
+    w = unhex(mut want, w, "000a00040002001d000d000400020807")
+    w = unhex(mut want, w, "003300260024001d0020")
+    w = unhex(mut want, w, alicePublic())
+    w = unhex(mut want, w, "002b0003020304")
+    if w != 132 { fail("expected server_name ClientHello size") }
+    size = hello.client(random, share, "example.com", "", params, 0, mut out)
+    if size != 132 || !sameAt(out, 0, want, 132) { fail("ClientHello with server_name only") }
+
+    // ALPN and transport parameters without server_name: extensions
+    // 0x80 = 128, body 0xab = 171.
+    w = unhex(mut want, 0, "010000ab0303")
+    w = unhex(mut want, w, clientRandom())
+    w = unhex(mut want, w, "000002130101000080")
+    w = unhex(mut want, w, "000a00040002001d000d000400020807")
+    w = unhex(mut want, w, "001000050003026833")
+    w = unhex(mut want, w, "003300260024001d0020")
+    w = unhex(mut want, w, alicePublic())
+    w = unhex(mut want, w, "002b0003020304")
+    w = unhex(mut want, w, "00390032")
+    w = unhex(mut want, w, transportParams())
+    if w != 175 { fail("expected QUIC ClientHello size without server_name") }
+    size = hello.client(random, share, "", "h3", params, 50, mut out)
+    if size != 175 || !sameAt(out, 0, want, 175) { fail("ClientHello without server_name") }
+}
+
+fn encryptedExtensions() {
+    params = bytes(64)
+    loadHex(transportParams(), mut params, 50)
+    out = bytes(128)
+    want = bytes(128)
+
+    // ALPN "h3" and transport parameters: extensions 0x3f = 63, body 0x41.
+    w = unhex(mut want, 0, "08000041003f")
+    w = unhex(mut want, w, "001000050003026833")
+    w = unhex(mut want, w, "00390032")
+    w = unhex(mut want, w, transportParams())
+    if w != 69 { fail("expected EncryptedExtensions size") }
+    size = hello.extensions("h3", params, 50, mut out)
+    if size != 69 || !sameAt(out, 0, want, 69) { fail("EncryptedExtensions with ALPN and parameters") }
+
+    // ALPN only.
+    w = unhex(mut want, 0, "0800000b0009001000050003026833")
+    if w != 15 { fail("expected ALPN-only size") }
+    size = hello.extensions("h3", params, 0, mut out)
+    if size != 15 || !sameAt(out, 0, want, 15) { fail("EncryptedExtensions with ALPN only") }
+
+    // Transport parameters only.
+    w = unhex(mut want, 0, "08000038003600390032")
+    w = unhex(mut want, w, transportParams())
+    if w != 60 { fail("expected parameters-only size") }
+    size = hello.extensions("", params, 50, mut out)
+    if size != 60 || !sameAt(out, 0, want, 60) { fail("EncryptedExtensions with parameters only") }
+
+    // Empty: 08 000002 0000.
+    w = unhex(mut want, 0, "080000020000")
+    size = hello.extensions("", params, 0, mut out)
+    if w != 6 || size != 6 || !sameAt(out, 0, want, 6) { fail("empty EncryptedExtensions") }
+    tight = bytes(5)
+    setAll(mut tight, 165)
+    if hello.extensions("", params, 0, mut tight) != 0 || !allEqual(tight, 165) {
+        fail("EncryptedExtensions without room")
+    }
+    exact = bytes(6)
+    if hello.extensions("", params, 0, mut exact) != 6 || !sameAt(exact, 0, want, 6) {
+        fail("EncryptedExtensions into an exact buffer")
+    }
+}
+
+fn limits() {
+    random = bytes(32)
+    share = bytes(32)
+    loadHex(clientRandom(), mut random, 32)
+    loadHex(alicePublic(), mut share, 32)
+    big = heap(4097)
+    for i in 0..4097 { big[i] = i & 255 }
+    out = heap(4608)
+    edge = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    over = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    if edge.len != 255 || over.len != 256 { fail("test text sizes") }
+
+    // 255-byte ALPN: body 0x0108, extensions 0x0106, then 0010 0102 0100 ff.
+    size = hello.extensions(edge, big, 0, mut out)
+    if size != 268 || out[0] != 8 || out[1] != 0 || out[2] != 1 || out[3] != 8 ||
+        out[4] != 1 || out[5] != 6 || out[6] != 0 || out[7] != 16 || out[8] != 1 ||
+        out[9] != 2 || out[10] != 1 || out[11] != 0 || out[12] != 255 ||
+        out[13] != 'a' || out[267] != 'a' { fail("EncryptedExtensions with a 255-byte ALPN") }
+
+    // 255-byte host and ALPN: extensions 65 + 264 + 262 = 591 = 0x024f,
+    // body 634 = 0x027a, server_name 0000 0104 0102 00 00ff at offset 47.
+    size = hello.client(random, share, edge, edge, big, 0, mut out)
+    if size != 638 || out[1] != 0 || out[2] != 2 || out[3] != 122 ||
+        out[45] != 2 || out[46] != 79 || out[47] != 0 || out[48] != 0 ||
+        out[49] != 1 || out[50] != 4 || out[51] != 1 || out[52] != 2 ||
+        out[53] != 0 || out[54] != 0 || out[55] != 255 || out[56] != 'a' {
+        fail("ClientHello with a 255-byte host and ALPN")
+    }
+
+    // 1024 bytes of transport parameters: body 0x0406, extensions 0x0404.
+    size = hello.extensions("", big, 1024, mut out)
+    if size != 1034 || out[0] != 8 || out[1] != 0 || out[2] != 4 || out[3] != 6 ||
+        out[4] != 4 || out[5] != 4 || out[6] != 0 || out[7] != 57 || out[8] != 4 ||
+        out[9] != 0 || !sameAt(out, 10, big, 1024) {
+        fail("EncryptedExtensions with 1024 bytes of parameters")
+    }
+    // ClientHello: body 1136 = 0x0470, extensions 1093 = 0x0445, and the
+    // parameters follow the 112-byte minimal message and 0039 0400.
+    size = hello.client(random, share, "", "", big, 1024, mut out)
+    if size != 1140 || out[1] != 0 || out[2] != 4 || out[3] != 112 ||
+        out[45] != 4 || out[46] != 69 || out[112] != 0 || out[113] != 57 ||
+        out[114] != 4 || out[115] != 0 || !sameAt(out, 116, big, 1024) {
+        fail("ClientHello with 1024 bytes of parameters")
+    }
+
+    if hello.client(random, share, "", "", big, 4096, mut out) != 4212 ||
+        !sameAt(out, 116, big, 4096) { fail("ClientHello parameter limit") }
+    if hello.extensions("", big, 4096, mut out) != 4106 ||
+        !sameAt(out, 10, big, 4096) { fail("EncryptedExtensions parameter limit") }
+    // Rejected input leaves the output unchanged.
+    setAll(mut out, 165)
+    if hello.extensions(over, big, 0, mut out) != 0 { fail("256-byte ALPN in EncryptedExtensions") }
+    if hello.client(random, share, "", over, big, 0, mut out) != 0 { fail("256-byte ALPN in ClientHello") }
+    if hello.client(random, share, over, "h3", big, 0, mut out) != 0 { fail("256-byte host") }
+    if hello.extensions("h3", big, 4097, mut out) != 0 { fail("pn 4097 in EncryptedExtensions") }
+    if hello.client(random, share, "", "", big, 4097, mut out) != 0 { fail("pn 4097 in ClientHello") }
+    small = bytes(50)
+    if hello.extensions("", small, 51, mut out) != 0 { fail("pn beyond the parameters buffer") }
+    if hello.client(random, share, "", "", small, 51, mut out) != 0 { fail("ClientHello pn beyond parameters") }
+    short = bytes(31)
+    if hello.client(short, share, "", "", small, 0, mut out) != 0 { fail("ClientHello with a 31-byte random") }
+    if hello.client(random, short, "", "", small, 0, mut out) != 0 { fail("ClientHello with a 31-byte key") }
+    if !allEqual(out, 165) { fail("rejected input changed the output") }
+}
+
+
+// Round-trip the maximum QUIC transport parameters in both directions.
+// A short output must fail before copying the extension payload.
+fn parameterLimits() {
+    random = bytes(32)
+    share = bytes(32)
+    loadHex(clientRandom(), mut random, 32)
+    loadHex(alicePublic(), mut share, 32)
+    input = heap(4096)
+    output = heap(4096)
+    short = heap(4095)
+    oversized = heap(4097)
+    packet = heap(4352)
+    peer = bytes(32)
+    session = bytes(32)
+    info = array(2)
+    for i in 0..4096 { input[i] = (i + 1) & 255 }
+    n = hello.client(random, share, "example.com", "h3", input, 4096, mut packet)
+    if n == 0 || !helloread.client(packet, n, "h3", mut peer, mut session, mut output, mut info) ||
+        info[1] != 4096 || !sameAt(output, 0, input, 4096) { fail("ClientHello parameter round trip") }
+    if helloread.client(packet, n, "h3", mut peer, mut session, mut short, mut info) ||
+        !allEqual(short, 0) { fail("ClientHello short parameter output") }
+    // Keep all enclosing wire lengths consistent for a 4097-byte extension.
+    packet[3] = packet[3] + 1
+    packet[46] = packet[46] + 1
+    packet[n - 4097] = 1
+    if helloread.client(packet, n + 1, "h3", mut peer, mut session, mut oversized, mut info) {
+        fail("ClientHello parameters exceed limit")
+    }
+    setAll(mut output, 0)
+    n = hello.extensions("h3", input, 4096, mut packet)
+    if n == 0 || !helloread.extensions(packet, n, "h3", mut output, mut info) ||
+        info[1] != 4096 || !sameAt(output, 0, input, 4096) { fail("EncryptedExtensions parameter round trip") }
+    if helloread.extensions(packet, n, "h3", mut short, mut info) ||
+        !allEqual(short, 0) { fail("EncryptedExtensions short parameter output") }
+    packet[3] = packet[3] + 1
+    packet[5] = packet[5] + 1
+    packet[n - 4097] = 1
+    if helloread.extensions(packet, n + 1, "h3", mut oversized, mut info) {
+        fail("EncryptedExtensions parameters exceed limit")
+    }
+}

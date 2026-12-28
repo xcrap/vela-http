@@ -1,0 +1,167 @@
+import ed25519
+
+// Lowercase hexadecimal digit value, or 16 for any other byte.
+fn digit(c: u64) -> u64 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    return 16
+}
+
+// Fill all of out from hexadecimal text of exactly twice its length.
+fn unhex(text: string, mut out: u8[]) -> bool {
+    if text.len != out.len * 2 { return false }
+    count = out.len
+    for i in 0..count {
+        high = digit(text[2 * i])
+        low = digit(text[2 * i + 1])
+        if high > 15 || low > 15 { return false }
+        out[i] = high * 16 + low
+    }
+    return true
+}
+
+fn same(a: u8[], b: u8[], n: u64) -> bool {
+    if n > a.len || n > b.len { return false }
+    for i in 0..n {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// 0 when publicKey and sign reproduce the published bytes and verify accepts
+// them, otherwise the number of the first failing step.
+fn known(seed: u8[], key: u8[], message: u8[], n: u64, signature: u8[]) -> u64 {
+    out = bytes(64)
+    if !ed25519.publicKey(seed, mut out) { return 1 }
+    if !same(out, key, 32) { return 1 }
+    if !ed25519.sign(seed, message, n, mut out) { return 2 }
+    if !same(out, signature, 64) { return 2 }
+    if !ed25519.verify(key, message, n, signature) { return 3 }
+    return 0
+}
+
+fn main() {
+    // RFC 8032 section 7.1 TEST 1: empty message.
+    seed1 = bytes(32)
+    key1 = bytes(32)
+    sig1 = bytes(64)
+    empty = bytes(1)
+    if !unhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", mut seed1) ||
+        !unhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", mut key1) ||
+        !unhex("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b", mut sig1) {
+        fail("TEST 1 hex")
+    }
+    code = known(seed1, key1, empty, 0, sig1)
+    if code == 1 { fail("RFC 8032 TEST 1 public key") }
+    if code == 2 { fail("RFC 8032 TEST 1 signature") }
+    if code == 3 { fail("RFC 8032 TEST 1 verify") }
+
+    // TEST 2: one byte, 72.
+    seed2 = bytes(32)
+    key2 = bytes(32)
+    sig2 = bytes(64)
+    msg2 = bytes(1)
+    if !unhex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb", mut seed2) ||
+        !unhex("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c", mut key2) ||
+        !unhex("92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00", mut sig2) ||
+        !unhex("72", mut msg2) {
+        fail("TEST 2 hex")
+    }
+    code = known(seed2, key2, msg2, 1, sig2)
+    if code == 1 { fail("RFC 8032 TEST 2 public key") }
+    if code == 2 { fail("RFC 8032 TEST 2 signature") }
+    if code == 3 { fail("RFC 8032 TEST 2 verify") }
+
+    // TEST 3: two bytes, af 82.
+    seed3 = bytes(32)
+    key3 = bytes(32)
+    sig3 = bytes(64)
+    msg3 = bytes(2)
+    if !unhex("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7", mut seed3) ||
+        !unhex("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025", mut key3) ||
+        !unhex("6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a", mut sig3) ||
+        !unhex("af82", mut msg3) {
+        fail("TEST 3 hex")
+    }
+    code = known(seed3, key3, msg3, 2, sig3)
+    if code == 1 { fail("RFC 8032 TEST 3 public key") }
+    if code == 2 { fail("RFC 8032 TEST 3 signature") }
+    if code == 3 { fail("RFC 8032 TEST 3 verify") }
+
+    // A changed message: one flipped bit, then one byte short.
+    other = bytes(1)
+    if !unhex("73", mut other) { fail("flipped message hex") }
+    if ed25519.verify(key2, other, 1, sig2) { fail("accepted a flipped message bit") }
+    if ed25519.verify(key3, msg3, 1, sig3) { fail("accepted a truncated message") }
+
+    // One flipped bit in R, then in S.
+    forged = bytes(64)
+    for i in 0..64 { forged[i] = sig2[i] }
+    forged[0] = forged[0] ^ 1
+    if ed25519.verify(key2, msg2, 1, forged) { fail("accepted a flipped R bit") }
+    forged[0] = sig2[0]
+    forged[32] = forged[32] ^ 1
+    if ed25519.verify(key2, msg2, 1, forged) { fail("accepted a flipped S bit") }
+    forged[32] = sig2[32]
+    if !ed25519.verify(key2, msg2, 1, forged) { fail("restored signature rejected") }
+
+    // S + L names the same scalar but is not canonical. L = 2^252 +
+    // 0x14def9dea2f79cd65812631a5cf5d3ed, little-endian below.
+    order = bytes(16)
+    if !unhex("edd3f55c1a631258d69cf7a2def9de14", mut order) { fail("order hex") }
+    carry = 0
+    for i in 0..32 {
+        limb = 0
+        if i < 16 { limb = order[i] }
+        if i == 31 { limb = 16 }
+        sum = sig2[32 + i] + limb + carry
+        forged[32 + i] = sum & 255
+        carry = sum >> 8
+    }
+    if carry != 0 { fail("S + L overflowed 256 bits") }
+    if ed25519.verify(key2, msg2, 1, forged) { fail("accepted S + L") }
+
+    // Another signer's key.
+    if ed25519.verify(key1, msg2, 1, sig2) { fail("accepted the wrong public key") }
+    if ed25519.verify(key3, msg2, 1, sig2) { fail("accepted TEST 3 key for TEST 2") }
+
+    // Non-canonical and invalid point encodings. The identity point encodes
+    // as 01 00 .. 00 (y = 1, x = 0). With R = identity and S = 0 the
+    // verification equation holds for an identity key, so each rejection
+    // below can only come from the encoding checks.
+    trivial = bytes(64)
+    trivial[0] = 1
+    wide = bytes(32)                 // y = p + 1 = 2^255 - 18, which is 1 mod p
+    wide[0] = 238
+    for i in 1..31 { wide[i] = 255 }
+    wide[31] = 127
+    if ed25519.verify(wide, empty, 0, trivial) { fail("accepted a public key with y = p + 1") }
+    negativeZero = bytes(32)         // y = 1, x = 0 with the sign bit set
+    negativeZero[0] = 1
+    negativeZero[31] = 128
+    if ed25519.verify(negativeZero, empty, 0, trivial) { fail("accepted x = 0 with the sign bit set") }
+    identity = bytes(32)
+    identity[0] = 1
+    if ed25519.verify(identity, empty, 0, trivial) { fail("accepted a small-order key") }
+    lifted = bytes(64)               // R with y = p + 1, S = 0
+    for i in 0..32 { lifted[i] = wide[i] }
+    if ed25519.verify(identity, empty, 0, lifted) { fail("accepted R with y = p + 1") }
+    wide[0] = 237                    // y = p, which is 0 mod p and has x = sqrt(-1)
+    if ed25519.verify(wide, empty, 0, sig1) { fail("accepted a public key with y = p") }
+
+    // Lengths.
+    out = bytes(64)
+    shortSeed = bytes(31)
+    shortOut = bytes(63)
+    shortSig = bytes(63)
+    shortKey = bytes(31)
+    for i in 0..31 { shortKey[i] = key2[i] }
+    for i in 0..63 { shortSig[i] = sig2[i] }
+    if ed25519.publicKey(shortSeed, mut out) { fail("publicKey with a 31-byte seed") }
+    if ed25519.publicKey(seed1, mut shortKey) { fail("publicKey into 31 bytes") }
+    if ed25519.sign(seed1, empty, 0, mut shortOut) { fail("sign into 63 bytes") }
+    if ed25519.sign(seed2, msg2, 2, mut out) { fail("sign with n beyond the message") }
+    if ed25519.verify(key2, msg2, 2, sig2) { fail("verify with n beyond the message") }
+    if ed25519.verify(key2, msg2, 1, shortSig) { fail("verify with a 63-byte signature") }
+    if ed25519.verify(shortKey, msg2, 1, sig2) { fail("verify with a 31-byte key") }
+}

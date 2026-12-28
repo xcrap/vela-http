@@ -2,7 +2,7 @@
 
 [The example](examples/secure.vel) serves the same Vela function over
 HTTP/1.1, HTTP/2 and HTTP/3. It listens on loopback port 18443 and runs up to
-four handlers at once. The native executable terminates TLS itself.
+four handlers at once. Vela handles TLS and QUIC in the application.
 
 ```vela
 import http
@@ -24,8 +24,8 @@ fn main() {
 }
 ```
 
-Build from the workspace root. Supply a PEM certificate chain for localhost,
-leaf first, and its matching unencrypted PEM key. Keep the key outside the
+Build from the workspace root. Supply an Ed25519, P-256, P-384 or RSA leaf
+certificate for localhost and a matching unencrypted PKCS#8 private key. P-384 keys can also use SEC 1. RSA keys can also use PKCS#1. Keep the key outside the
 repository and restrict access to the account running the service.
 
 ```sh
@@ -48,7 +48,7 @@ curl --cacert /path/to/ca.pem --http3-only https://localhost:18443/
 
 | Constructor | Transport | Dispatch |
 | --- | --- | --- |
-| `http.listenTls(address, port, chain, key)?` | HTTP/1.1 and HTTP/2 over TLS on TCP, HTTP/3 over QUIC on UDP | `http.run` |
+| `http.listenTls(address, port, certificate, key)?` | HTTP/1.1 and HTTP/2 over TLS on TCP, plus HTTP/3 over QUIC on IPv4 or IPv6 | `http.run` |
 | `http.listenConcurrent(address, port)?` | Plain HTTP/1 or HTTP/2 with a prior-knowledge preface on TCP | `http.run` |
 | [`http.listen(address, port)?`](SERVER.md) | Plain HTTP/1 on TCP | `http.accept` or `http.acceptFor` |
 
@@ -57,41 +57,100 @@ IPv6 address for a specific interface. Port 0 selects a free port. Read its
 decimal value with `http.port(server)?` before calling `http.run`. Close an
 unused listener with `http.shutdown(server)?`.
 
-The TLS constructor checks the certificate and key and binds **both TCP and
-UDP on the same port** before returning. Failure releases both sockets. Allow
-UDP on that port for QUIC clients. TCP negotiates HTTP/2 or HTTP/1.1 via ALPN
-with TLS 1.2 or 1.3. QUIC uses TLS 1.3 and the `h3` application protocol.
-Early data is disabled. A secure TCP response advertises HTTP/3 via
-`Alt-Svc` with that port unless the handler supplies its own field. If a
-proxy changes the public port, supply the public endpoint or `Alt-Svc: clear`.
+Put the leaf first in a PEM or concatenated DER file, followed by its
+intermediate certificates in issuing order. The listener checks the private
+key against the leaf and sends the chain. Allow up to ten certificates
+and 16 KiB of DER in total. The client must already trust the root.
+TCP and UDP share a port on either address family. A failed bind releases
+both sockets. Allow UDP for HTTP/3.
+
+TCP uses ALPN for HTTP/2 and accepts HTTP/1.1 with or without ALPN.
+TLS 1.3 uses X25519, AES-128-GCM and SHA-256 with Ed25519, P-256, P-384 or
+RSA-PSS signatures. TLS 1.2 requires X25519, extended master secret and
+`ECDHE-ECDSA-AES128-GCM-SHA256` or `ECDHE-RSA-AES128-GCM-SHA256`.
+Both versions support mutual TLS. QUIC uses TLS 1.3
+with `h3`.
+
+When UDP is available, secure TCP replies advertise the HTTP/3 port through
+`Alt-Svc` if there is header space and the handler has not set the field.
+If a proxy changes the public port, supply the public endpoint or send
+`Alt-Svc: clear`.
+
+## QUIC Retry, key updates and early data
+
+To validate the peer address before allocating a QUIC connection, call
+`http.quicRetry(server, true)?` before `http.run`. Clients handle Retry
+automatically. Server tokens expire after ten seconds. Clients accept
+tokens up to 1,024 bytes. QUIC updates traffic keys automatically after
+1,024 packets once the current phase has been acknowledged and the
+three-second interval between local updates has elapsed. The receiver
+keeps the previous keys for three seconds for reordered packets.
+
+HTTP/3 early data (0-RTT) is opt-in. Call `http.quicEarlyData(server, true)?`
+before starting the listener. On the client, create a session with
+`jar = http.session()?`, call `http.quicEarlyData(jar, true)?` and set
+`q.session = jar` on each HTTP/3 request. The first handshake authenticates
+the server. A later request to the same origin can use a single-use ticket.
+Check `http.quicEarlyAccepted(jar)` after the transfer. Clearing the
+session cookies discards the ticket. Rotating the listener identity
+invalidates outstanding tickets.
+
+Only enable early data where repeating a read is safe. The client can send
+one GET or HEAD with no query, extra fields or body and at most 1,024
+encoded bytes. The listener keeps up to 64 tickets in memory, consumes
+each once and waits for the client Finished message before dispatch.
+A full handshake is required at least once every 60 seconds across resumed connections. Mutual TLS and client revocation checks
+always use full handshakes. If early data is declined, the client sends the
+request at 1-RTT. Enabling Retry on every new connection also defers
+requests to 1-RTT. A 425 response to an accepted early request triggers
+one retry without early data, even when ordinary retries are disabled.
+
+Start the example server with a certificate for localhost. The optional
+final argument selects early data or Retry.
+
+```sh
+./vela run packages/vela-http/examples/secure.vel -- /path/to/chain.pem /path/to/key.pem early
+```
+
+In another terminal run the [two-request client](examples/early.vel). Expect
+`1-RTT` and then `0-RTT`, each followed by `200`. Change the server argument
+to `retry` to exercise address validation instead.
+
+```sh
+./vela run packages/vela-http/examples/early.vel -- https://localhost:18443/ /path/to/ca.pem
+```
 
 ## Client certificates and renewal
 
 To require mutual TLS, call `http.clientCA(server, path)?` **before** `run`.
-Supply a PEM file containing the CA certificates trusted for client
-authentication. The server requires a valid client certificate on both TCP
-and QUIC. The default listener accepts clients without a certificate.
+Supply a PEM or DER bundle of trusted issuing CAs. Set the
+[revocation policy](README.md#certificate-downloads-and-revocation)
+before calling `clientCA`. Only an explicitly configured numeric origin
+can supply certificates or revocation status for incoming connections. The server verifies
+the client's chain and proof of key possession before dispatch. TCP
+accepts TLS 1.2 and 1.3 client identities. QUIC requires TLS 1.3. The default listener accepts clients without a certificate.
 
 `http.clientCertificate(req)?` returns the verified leaf certificate as a DER
 `Blob`, or an empty Blob if there is no client certificate. Use the verified
-certificate for application identity checks. A trusted chain alone does
-not grant access to specific application resources.
+certificate for application identity checks. Check application permissions separately.
 
-The TLS listener reads credentials at startup. To rotate credentials without
-rebinding, replace the files at the original paths and call
-`http.reloadTLS(req)?` inside an authorized handler. It rereads the chain,
-key and configured client CA bundle. Both configurations are built before
-publication. A failed reload keeps the last working pair. Existing connections
-and handshakes keep their credentials. Use absolute paths and coordinate file
-replacement with reloads. No automatic file watcher runs.
+To rotate the server identity, replace both files at their original paths
+and call `http.reloadTLS(req)?` in an authorized handler
+before responding. The worker checks the replacement pair. When it returns,
+the supervisor rereads the files and installs the pair only if it still
+matches. Keep both files stable through that step. Existing connections
+retain their credentials. Restart the listener to change the client CA.
 
 ## Handler contract
 
 `http.run(server, workers, limit, handle)?` consumes the listener and blocks
-until shutdown. Use 1 through 32 workers. A nonzero limit counts requests
-admitted to handlers across all connections and protocols. Invalid requests
-rejected before dispatch do not count. Use 0 for an unlimited run. Calling
-`http.shutdown(req)?` from a handler starts draining the server. Finish the
+until shutdown. Set `workers` from 1 to 32 to bound simultaneous
+handlers across TCP and QUIC. The supervisor forks a process for each invocation. A separate
+process handles TLS records for each secure TCP connection. QUIC uses a
+process per peer. It requests a handler slot from the listener before starting each request. Allow for those
+additional processes when sizing a service. Set `limit` to 0 for an
+unlimited run. A positive limit starts draining after that many admissions.
+TCP and QUIC share this count. Calling `http.shutdown(req)?` from a handler starts draining the server. Finish the
 current response and return. Protect any endpoint that initiates shutdown.
 
 - Pass a named Vela function of type `fn handle(req: string) -> Result`.
@@ -118,19 +177,18 @@ current response and return. Protect any endpoint that initiates shutdown.
   `failure(...)` or propagating an error with `?` keeps error details private.
   Once a stream starts, returning without `finish` aborts the transfer.
   A completed reply stands. Use a returned error for request failures.
-  `fail()`, out-of-bounds traps and allocation failures terminate the process.
+  `fail()`, out-of-bounds traps and allocation failures terminate the worker process.
 - Request IDs, cookie sessions, client transfers, direct listeners and
   WebSockets created by a handler belong to that invocation. Complete work
   before returning. The worker releases leftover handles on exit. Files
   and databases remain shared and need application-level coordination.
 - [WebSocket upgrades](WEBSOCKET.md) work on HTTP/1.1 including WSS.
   A session occupies an HTTP worker unless you transfer it with
-  `http.wsHandoff(socket, onMessage)?` and return. The first handoff starts
-  a dedicated callback thread for this server run. It handles up to 1024
-  queued and active sockets combined. Each socket still occupies one
-  connection slot. A failed transfer leaves the socket with the caller.
-  Callbacks share one thread, so keep them brief. Shutdown closes handed-off
-  sockets and joins the callback thread. CONNECT tunnels, extended CONNECT
+  `http.wsHandoff(socket, onMessage)?` and return. A successful transfer starts
+  a separate process for that socket. It continues to occupy a connection
+  slot. A failed transfer leaves it with the caller. Shutdown closes the
+  supervisor's control channel to stop the callback loop. CONNECT tunnels,
+  extended CONNECT
   and HTTP/1.1 Upgrade to cleartext HTTP/2 are unsupported.
 
 ## Stream uploads
@@ -138,8 +196,9 @@ current response and return. Protect any endpoint that initiates shutdown.
 Enable `http.streaming(server, true)?` before `run` to receive a request
 after its headers pass validation. This works over HTTP/1, HTTP/2 and
 HTTP/3. A worker can check credentials, reject an upload or process bytes
-before the client finishes sending them. This example counts bytes without
-holding the whole upload in memory.
+before the client finishes sending them. This TCP example counts bytes
+without retaining the entire upload. QUIC retains bounded reassembly
+buffers for each stream even when the handler reads incrementally.
 
 ```vela
 import http
@@ -176,25 +235,24 @@ Save the example as `upload.vel` and run `./vela run upload.vel`. In a
 second terminal, `curl --data-binary 'Pico' http://127.0.0.1:8080/` prints
 `4`. Press Ctrl-C in the server terminal to start draining.
 
-- `http.bodyChunk(req)?` returns a Blob of at most 64 KiB. An empty Blob
-  marks a clean end. Chunk boundaries may split UTF-8 characters and differ
-  from the client's writes. Read `http.trailers(req)?` after EOF.
+- `http.bodyChunk(req)?` returns a Blob of up to 16 KiB on HTTP/1 and HTTP/2,
+  or 64 KiB on HTTP/3. An empty Blob marks a clean end. Pieces can split
+  UTF-8 characters. Read `http.trailers(req)?` after EOF on HTTP/1 or HTTP/2.
+  HTTP/3 uploads do not support trailers.
 - Streaming replaces `body`, `bodyBytes` and `body64` for the entire listener.
   Buffered listeners reject `bodyChunk`. Read each piece before retaining more
   data to let protocol flow control slow the sender.
-- A declared length over budget is rejected before dispatch. The reader
-  checks actual bytes, final length and trailers as they arrive. A read
-  failure is terminal. Propagate it with `?` for an empty 400, 408, 413 or
-  431 as appropriate. Delay committing uploads until clean EOF.
+- Check for a clean EOF before committing uploads. Propagate read
+  failures with `?`. A malformed, oversized or late body can cause a client
+  error, a stream reset or a closed connection.
 - You can alternate `http.bodyChunk` reads with `http.chunkBytes` writes
   after `http.start`. If a body read fails after the response starts,
   Vela aborts the response. A reply started before the input ends closes
   the HTTP/1 connection after that reply. HTTP/2 and HTTP/3 isolate streams.
 - Streaming reserves a worker while the upload is active. Set explicit
-  deadlines and byte limits for your expected traffic. The read deadline
-  covers the entire body, including queueing and application processing
-  between reads. Individual chunks do not reset it. A streaming request
-  counts toward the `run` limit at dispatch, even if a later read fails.
+  deadlines and byte limits for your expected traffic. Read deadlines include
+  time spent processing earlier pieces. Individual chunks do not reset them.
+  The separate QUIC deadline applies to the whole connection.
 
 ### Waiting for an upload
 
@@ -213,38 +271,38 @@ curl -i --http2-prior-knowledge -H 'Expect: 100-continue' \
   --data-binary 'Pico' http://127.0.0.1:8080/
 ```
 
-An oversized declared body receives 413, an unsupported or repeated
-expectation receives 417, and a request rejected for lack of capacity
-receives 503. These responses skip the interim 100. A 100 permits
-the transfer to start. Handlers should still check the body through EOF
-before committing an upload.
+On TCP, errors before admission can include 413 for a body over budget,
+417 for an unsupported expectation or 503 for insufficient capacity.
+A 100 permits the transfer to start. Validate the entire body before
+committing it.
 
 ## Observe a running server
 
 `http.peer(req)?` returns the socket peer's numeric IP without a port. A
 reverse proxy is the peer when it terminates the client connection. Forwarded
 headers never replace the socket address. `http.trace(req)?` returns an
-opaque process-local identifier for correlating log entries. Both calls and
-`http.metrics(req)?` remain available until the handler returns, including
-after sending a response. Capture `http.access(req)?` before responding if
-you also need the method, path and protocol for `http.logAccess`.
+opaque process-local identifier for correlating log entries. Read these values and
+`http.metrics(req)?` before completing the response. A completed response
+expires the request ID. Capture `http.access(req)?` before replying if
+you need the method, path and protocol for `http.logAccess`.
 
 `http.metrics(req)?` returns a JSON snapshot for this server run. Protect
 metrics routes with your usual administrative access checks.
 
 | Field | Meaning |
 | --- | --- |
-| `connections` | TCP and QUIC connections currently holding a slot |
-| `active` | Workers currently assigned to handlers |
-| `accepted` | Connections admitted, including handshakes |
-| `requests` | Handler invocations, including the current request |
+| `connections` | TCP connections holding a slot |
+| `active` | Admitted requests and active QUIC peers |
+| `accepted` | Connections admitted after setup |
+| `requests` | Requests recorded in this process |
 | `rejected` | Observed admission, parsing, handshake and input failures |
 | `timeouts` | Observed handshake, input and response timeouts |
 | `errors` | Handler 5xx replies and observed response write failures |
 
-The first two fields are gauges. The remaining fields accumulate until
-`run` exits. Failure categories can overlap. A protocol library can close
-a malformed connection before reporting a request to the server.
+The first two fields are gauges. Workers inherit a snapshot at dispatch.
+The supervisor collects TCP worker reports after each handler returns and
+counts QUIC requests when the peer finishes. A snapshot can lag concurrent
+work. Use access logs for per-request accounting.
 
 ## Limits and shutdown
 
@@ -254,24 +312,47 @@ from 1 through 2,147,483,647.
 
 | Setting | Default | Scope |
 | --- | --- | --- |
-| `http.maxConnections(server, n)` | 64 | 1–4096 combined TCP and QUIC connections |
-| `http.maxStreams(server, n)` | 32 for HTTP/2, 16 for HTTP/3 | 1–16 concurrent request streams per connection, for both protocols |
-| `http.maxHeaders(server, bytes)` | 8192 | 512–65536 bytes per incoming header or trailer section, with protocol-specific accounting |
-| `http.maxBody(server, bytes)` | 16 MiB | 1 byte to 16 MiB buffered or 1 TiB streamed |
-| `http.readTimeout(server, ms)` | 5000 | Handshake, initial protocol reads and whole body, per phase |
-| `http.writeTimeout(server, ms)` | 10000 | Stalled network write or enqueue |
-| `http.idleTimeout(server, ms)` | 30000 | TCP inactivity and advertised QUIC idle timeout |
+| `http.maxConnections(server, n)` | 64 | 1–4096 TCP connections, also checked on QUIC peer admission |
+| `http.maxStreams(server, n)` | 32 for HTTP/2, up to 16 for HTTP/3 | 1–16 for either protocol |
+| `http.maxHeaders(server, bytes)` | 8192 | 512–65536 bytes per TCP header or trailer section |
+| `http.maxBody(server, bytes)` | 16 MiB | 1 byte to 16 MiB buffered or 1 TiB streamed over TCP |
+| `http.readTimeout(server, ms)` | 5000 | TCP request reads |
+| `http.writeTimeout(server, ms)` | 5000 | Response write or enqueue |
+| `http.idleTimeout(server, ms)` | 5000 | TCP inactivity between requests |
 | `http.drainTimeout(server, ms)` | 10000 | Network shutdown deadline |
 | `http.drainOnSignal(server, enabled)` | false | Drain on SIGTERM and SIGINT |
 
 Enable streaming before raising the body limit above 16 MiB. Lower it again
 before returning to buffered reads.
 
-`http.maxStreams(server, 8)?` advertises eight concurrent streams to HTTP/2
-clients and allows eight bidirectional request streams per QUIC connection.
-It leaves HTTP/1 connections and the shared worker queue unchanged. The
-direct HTTP/1 listener rejects this setting. Omit it to keep the separate
-protocol defaults.
+`http.maxStreams(server, 8)?` advertises eight concurrent HTTP/2 streams.
+Each QUIC connection accepts up to 16 request streams in total, reduced
+by a smaller stream limit, worker count or remaining request budget.
+The direct HTTP/1 listener rejects this setting.
+
+The supervisor admits up to 32 simultaneous QUIC peers. Connection IDs
+let a peer change its UDP port or IP address within the listener's address
+family. Vela challenges the new path and keeps the previous path until
+validation succeeds. Each connection tracks one candidate path at a time.
+If an acknowledged handshake is followed by a stalled request, the client can
+try one new local socket with a spare connection ID when the peer permits
+migration. It retransmits pending stream bytes on the same connection.
+QUIC v1 uses datagrams of up to 1350 bytes and a 10-second connection deadline.
+
+HTTP/3 negotiates dynamic QPACK with up to 4096 bytes per table and
+16 blocked request streams. A peer can select zero capacity for static
+encoding. A client making a single request sends its initial fields before
+receiving peer settings and can still decode a dynamic response. The encoder
+indexes selected reusable response fields. Each control stream has a
+16,383-byte window. Field sections use an 8192-byte header buffer. Each request stream has
+a reassembly budget of the smaller of `maxBody` and 16 MiB, plus 32 KiB
+for framing. Raising `maxBody` beyond 16 MiB only benefits TCP uploads.
+Use TCP for long-lived streams or larger uploads.
+
+TLS on TCP has a separate 15-second handshake deadline. Listener,
+connection and stream handles share 4096 slots per process with other
+HTTP resources. The operating system can impose lower descriptor and
+process limits.
 
 For settings read from a configuration file, use
 `http.configure(server, "maxStreams", "8")?`. It accepts the same names
@@ -282,12 +363,12 @@ The following bounds apply independently of listener settings.
 
 | Resource | Bound |
 | --- | --- |
-| Concurrent listeners waiting for `run` | 8 |
-| Requests reading bodies, waiting for a worker or in a handler | Twice the worker count, minimum 4 and maximum 32 |
+| Listeners per process, including those waiting for `run` | 8 |
+| TCP request admission budget | Twice the worker count, minimum 4 and maximum 32 |
 | Request fields including trailers, custom response fields | 100 each |
 | Custom response headers | 8192 bytes |
 | Fixed reply or individual response chunk | 16 MiB each |
-| Response queue per stream | Two 64 KiB pieces |
+| QUIC retransmission queue per peer | 16 packets |
 
 When request slots fill, the server can reply 503 before invoking the handler.
 HTTP/2 and QUIC also enforce their own flow control. With signal handling
@@ -295,45 +376,32 @@ enabled, `run` temporarily installs process-wide handlers for SIGINT and
 SIGTERM and restores the previous dispositions on exit. Only one server can
 own them at a time.
 
-Shutdown stops new work and allows protocol drivers to drain. A drain
-timeout returns an error. Vela code runs on native threads and must return
-cooperatively. A handler stuck in application code or blocking I/O can keep
-`run` waiting past the network deadline. Apply timeouts to external calls.
+Shutdown stops new admissions and waits for active work. At the drain
+deadline the supervisor terminates remaining workers and returns an error.
+Use timeouts on external operations and keep application writes safe if a
+worker exits early.
 
-## Building the native transport
+## Build and test
 
-`./vela build` and `./vela run` use Cargo for programs containing these
-concurrent server calls. Cargo builds the [locked transport](transport/Cargo.toml)
-with Rustls, AWS-LC, Tokio, Hyper, h2, Quinn and h3. The first build needs the
-locked sources from the Cargo cache or registry. The transport is linked
-into the executable. Existing clients, direct HTTP/1 servers, `check`, `map`
-and `asm` do not invoke Cargo. Outgoing requests still use system libcurl.
-
-If you set `VELA_LINUX_HTTP_ARCHIVE` or link a prebuilt archive manually,
-rebuild it from the same checkout as the compiler. Concurrent servers now
-link against the `vx_http_run_policy_v2` entry point.
-
-On [GNU Linux ARM64](../../docs/linux.md), install Cargo, libcurl and OpenSSL
-development packages. Linux uses system libcrypto for the WebSocket handshake.
-For cross-builds supply an ARM64 sysroot and the Linux Rust target. Test locally
-with `python3 packages/vela-http/tests/modern.py` and
-`python3 packages/vela-http/tests/concurrent_ops.py`. The tests use loopback,
-temporary credentials and a curl CLI with HTTP/2 and optionally HTTP/3.
-With curl versions lacking `--parallel-max-host`, the test compiles a
-[small client](tests/multiplex.c) against libcurl 8.2 or newer. Both paths
-cap each host at one connection, compare the two connection IDs and check
-the negotiated protocol, response status and bodies. Two handlers signal each
-other through a FIFO so they must overlap.
-
-For manual assembly linking on Apple Silicon, use the same archive and
-frameworks as the compiler. Transport programs keep Vela functions other
-than `main` local to the assembly unit to avoid overriding native imports.
+The compiler includes the Vela HTTP, TLS and QUIC modules with the
+program. No separate transport archive or package manager is required.
+For local interoperability checks, use OpenSSL to generate temporary
+credentials and a curl executable with HTTP/2 and HTTP/3 support.
 
 ```sh
-./vela asm packages/vela-http/examples/secure.vel -o .build/secure.s
-MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}" cargo build \
-  --locked --release --manifest-path packages/vela-http/transport/Cargo.toml \
-  --target-dir .build/http-transport
-clang -arch arm64 .build/secure.s .build/http-transport/release/libvela_http_transport.a \
-  -framework Security -framework CoreFoundation -Wl,-dead_strip -o .build/secure
+python3 packages/vela-http/tests/modern.py
+python3 packages/vela-http/tests/concurrent_ops.py
+python3 packages/vela-http/tests/certificate_paths.py
+python3 packages/vela-http/tests/p384_sign.py
+python3 packages/vela-http/tests/cert_fetch.py
+python3 packages/vela-http/tests/ocsp.py
+python3 packages/vela-http/tests/early_data.py
 ```
+
+For independent HTTP/3 checks, install `aioquic` and `pylsqpack` in a
+test environment. Run `python3 packages/vela-http/tests/quic_migration.py`
+and `python3 packages/vela-http/tests/qpack_interop.py`. These peers exercise
+connection ID changes, probe loss, Retry, key updates and out-of-order
+compressed fields. Run `python3 packages/vela-http/tests/early_interop.py` for
+ticket reuse, early packet loss and handshake fallback.
+Only the tests use these dependencies.

@@ -1,0 +1,128 @@
+// Create a short-lived self-signed localhost identity for loopback testing.
+// Mode 1 [UNIX_SECONDS] emits a private identity. Mode 0 reads that identity
+// and emits only the public pin. Redirect private output into a protected file.
+import cert
+import sock
+import sha256
+import ed25519
+import linuxsys
+
+fn pair(mut out: u8[], i: u64, n: u64) {
+    out[i] = '0' + n / 10
+    out[i + 1] = '0' + n % 10
+}
+
+// UTCTime through 2049. The 1970..2049 interval includes no non-leap
+// century. Both endpoints must fit this encoding.
+fn stamp(mut out: u8[], i: u64, seconds: u64) -> bool {
+    if seconds >= 2524608000 || i > out.len || out.len - i < 15 { return false }
+    days = seconds / 86400
+    year = 1970
+    size = 365
+    while days >= size {
+        days = days - size
+        year = year + 1
+        size = 365
+        if year % 4 == 0 { size = 366 }
+    }
+    lengths = [31,28,31,30,31,30,31,31,30,31,30,31]
+    if size == 366 { lengths[1] = 29 }
+    month = 0
+    while days >= lengths[month] {
+        days = days - lengths[month]
+        month = month + 1
+    }
+    out[i] = 23
+    out[i + 1] = 13
+    pair(mut out, i + 2, year % 100)
+    pair(mut out, i + 4, month + 1)
+    pair(mut out, i + 6, days + 1)
+    pair(mut out, i + 8, seconds / 3600 % 24)
+    pair(mut out, i + 10, seconds / 60 % 60)
+    pair(mut out, i + 12, seconds % 60)
+    out[i + 14] = 'Z'
+    return true
+}
+
+fn append(mut out: u8[], pos: u64, data: u8[]) -> u64 {
+    if !linuxsys.copy(mut out, pos, data, 0, data.len) { return ~0 }
+    return pos + data.len
+}
+
+// DER TBSCertificate. This fixed profile has no user-controlled text.
+// Version 3, 16-byte serial, id-Ed25519, issuer/subject CN=localhost,
+// one day of validity, Ed25519 SPKI and four X.509 extensions.
+fn certificate(seed: u8[], now: u64, mut der: u8[]) -> u64 {
+    if now < 300 || now >= 2524608000 - 86400 || der.len < 512 { return 0 }
+    public = bytes(32)
+    serial = bytes(16)
+    if linuxsys.osRandom(mut serial, 0) != 16 || !ed25519.publicKey(seed, mut public) { return 0 }
+    serial[0] = 1 + serial[0] % 127
+    algorithm = [48,5,6,3,43,101,112]
+    name = [48,20,49,18,48,16,6,3,85,4,3,12,9,'l','o','c','a','l','h','o','s','t']
+    version = [160,3,2,1,2,2,16]
+    tbs = bytes(256)
+    n = append(mut tbs, 3, version)
+    n = append(mut tbs, n, serial)
+    n = append(mut tbs, n, algorithm)
+    n = append(mut tbs, n, name)
+    tbs[n] = 48
+    tbs[n + 1] = 30
+    if !stamp(mut tbs, n + 2, now - 300) || !stamp(mut tbs, n + 17, now + 86400) { return 0 }
+    n = append(mut tbs, n + 32, name)
+    spki = [48,42,48,5,6,3,43,101,112,3,33,0]
+    n = append(mut tbs, n, spki)
+    n = append(mut tbs, n, public)
+    // BasicConstraints CA=false, digitalSignature, serverAuth and SAN.
+    constraints = [48,12,6,3,85,29,19,1,1,255,4,2,48,0]
+    usage = [48,14,6,3,85,29,15,1,1,255,4,4,3,2,7,128]
+    auth = [48,19,6,3,85,29,37,4,12,48,10,6,8,43,6,1,5,5,7,3,1]
+    san = [48,26,6,3,85,29,17,4,19,48,17,130,9,'l','o','c','a','l','h','o','s','t',135,4,127,0,0,1]
+    ext = [163,81,48,79]
+    n = append(mut tbs, n, ext)
+    n = append(mut tbs, n, constraints)
+    n = append(mut tbs, n, usage)
+    n = append(mut tbs, n, auth)
+    n = append(mut tbs, n, san)
+    if n != 236 { return 0 }
+    tbs[0] = 48
+    tbs[1] = 129
+    tbs[2] = n - 3
+    signature = bytes(64)
+    if !ed25519.sign(seed, tbs, n, mut signature) || !linuxsys.copy(mut der, 4, tbs, 0, n) { return 0 }
+    pos = append(mut der, n + 4, algorithm)
+    bits = [3,65,0]
+    pos = append(mut der, pos, bits)
+    pos = append(mut der, pos, signature)
+    if pos > der.len { return 0 }
+    der[0] = 48
+    der[1] = 130
+    der[2] = (pos - 4) >> 8
+    der[3] = (pos - 4) & 255
+    return pos
+}
+
+fn main() {
+    mode = sock.argNumber(1, ~0)
+    seed = bytes(32)
+    der = heap(16384)
+    if mode == 1 {
+        if linuxsys.osRandom(mut seed, 0) != 32 { sock.quit(2) }
+        arg = bytes(32)
+        now = cert.utcNow()
+        if sock.argument(2, mut arg) != 0 { now = sock.argNumber(2, 0) }
+        n = certificate(seed, now, mut der)
+        if n == 0 { sock.quit(3) }
+        size = bytes(2)
+        size[0] = n >> 8
+        size[1] = n & 255
+        sock.output(seed, 0, 32)
+        sock.output(size, 0, 2)
+        sock.output(der, 0, n)
+    } else if mode == 0 {
+        n = cert.readIdentity(mut seed, mut der)
+        digest = bytes(32)
+        if n == 0 || !sha256.hash(der, n, mut digest) { sock.quit(4) }
+        sock.output(digest, 0, 32)
+    } else { sock.quit(1) }
+}

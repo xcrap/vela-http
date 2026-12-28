@@ -1,0 +1,19 @@
+import qretry
+import qpacket
+
+// RFC 9001 Appendix A.4. The original destination ID does not appear
+// literally in the Retry packet, but the tag covers both.
+fn main() {
+    original = bytes(8)
+    packet = bytes(36)
+    tag = bytes(16)
+    if !qpacket.fromHex("8394c8f03e515708", mut original) ||
+        !qpacket.fromHex("ff000000010008f067a5502a4262b5746f6b656e04a265ba2eff4d829058fb3f0f2496ba", mut packet) ||
+        !qretry.tag(original, 8, packet, 20, mut tag) || !qretry.same(packet, 20, tag, 0, 16) {
+        fail("RFC 9001 A.4 Retry integrity")
+    }
+    original[1] = original[1] ^ 64
+    if !qretry.tag(original, 8, packet, 20, mut tag) || qretry.same(packet, 20, tag, 0, 16) {
+        fail("original destination ID missing from Retry tag")
+    }
+}

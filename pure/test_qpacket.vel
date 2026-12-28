@@ -1,0 +1,422 @@
+import qpacket
+import sha256
+
+// Known answers from RFC 9001 Appendix A: A.1 Initial secrets and keys,
+// A.2 client Initial header protection and A.3 the complete server
+// Initial packet. RFC 9000 Appendix A.3 supplies the packet number
+// decoding example. The remaining cases are window edges of that same
+// algorithm, round trips, tampering and invalid calls.
+
+// Lowercase hex digit value, or 16 for any other byte.
+fn hexDigit(c: u64) -> u64 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    return 16
+}
+
+// Decode hex text into out at offset at and return the offset after it.
+fn put(mut out: u8[], at: u64, text: string) -> u64 {
+    count = text.len / 2
+    if text.len % 2 != 0 || at > out.len || count > out.len - at { fail("vector does not fit") }
+    for i in 0..count {
+        hi = hexDigit(text[i * 2])
+        lo = hexDigit(text[i * 2 + 1])
+        if hi > 15 || lo > 15 { fail("invalid hex digit in a vector") }
+        out[at + i] = hi * 16 + lo
+    }
+    return at + count
+}
+
+// True when data[at..] starts with the bytes spelled by text.
+fn same(data: u8[], at: u64, text: string) -> bool {
+    count = text.len / 2
+    if text.len % 2 != 0 || at > data.len || count > data.len - at { return false }
+    for i in 0..count {
+        hi = hexDigit(text[i * 2])
+        lo = hexDigit(text[i * 2 + 1])
+        if hi > 15 || lo > 15 { return false }
+        if data[at + i] != hi * 16 + lo { return false }
+    }
+    return true
+}
+
+// True when the first n bytes of a and b agree.
+fn sameBytes(a: u8[], b: u8[], n: u64) -> bool {
+    if n > a.len || n > b.len { return false }
+    for i in 0..n {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// RFC 9001 A.1 client (server false) or server key block for the
+// Destination Connection ID 8394c8f03e515708.
+fn initialMaterial(server: bool, mut material: u8[]) {
+    id = bytes(8)
+    put(mut id, 0, "8394c8f03e515708")
+    secret = bytes(32)
+    if !qpacket.initial(id, 8, server, mut secret) || !qpacket.keys(secret, mut material) {
+        fail("A.1 Initial key block")
+    }
+}
+
+// RFC 9001 A.3 server payload: ACK, then a CRYPTO frame with ServerHello.
+fn serverPayload(mut payload: u8[]) -> u64 {
+    at = put(mut payload, 0, "02000000000600405a020000560303eefce7f7b37ba1d1632e96677825ddf739")
+    at = put(mut payload, at, "88cfc79825df566dc5430b9a045a1200130100002e00330024001d00209d3c94")
+    at = put(mut payload, at, "0d89690b84d08a60993c144eca684d1081287c834d5311bcf32bb9da1a002b00")
+    return put(mut payload, at, "020304")
+}
+
+// RFC 9001 A.3 final protected server packet.
+fn serverPacket(mut packet: u8[]) -> u64 {
+    at = put(mut packet, 0, "cf000000010008f067a5502a4262b5004075c0d95a482cd0991cd25b0aac406a")
+    at = put(mut packet, at, "5816b6394100f37a1c69797554780bb38cc5a99f5ede4cf73c3ec2493a1839b3")
+    at = put(mut packet, at, "dbcba3f6ea46c5b7684df3548e7ddeb9c3bf9c73cc3f3bded74b562bfb19fb84")
+    at = put(mut packet, at, "022f8ef4cdd93795d77d06edbb7aaf2f58891850abbdca3d20398c276456cbc4")
+    return put(mut packet, at, "2158407dd074ee")
+}
+
+fn main() {
+    initialSecrets()
+    serverInitial()
+    clientInitial()
+    shortHeader()
+    tampering()
+    numbers()
+    sealRejections()
+}
+
+// RFC 9001 A.1: both Initial secrets and their key, IV and hp values.
+fn initialSecrets() {
+    id = bytes(8)
+    put(mut id, 0, "8394c8f03e515708")
+    secret = bytes(40)
+    for i in 0..40 { secret[i] = 165 }
+    material = bytes(48)
+    for i in 0..48 { material[i] = 165 }
+
+    if !qpacket.initial(id, 8, false, mut secret) ||
+        !same(secret, 0, "c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea") {
+        fail("A.1 client_initial_secret")
+    }
+    for i in 32..40 {
+        if secret[i] != 165 { fail("initial wrote past 32 bytes") }
+    }
+    if !qpacket.keys(secret, mut material) { fail("A.1 client keys") }
+    if !same(material, 0, "1f369613dd76d5467730efcbe3b1a22d") { fail("A.1 client key") }
+    if !same(material, 16, "fa044b2f42a3fd3b46fb255c") { fail("A.1 client iv") }
+    if !same(material, 28, "9f50449e04a0e810283a1e9933adedd2") { fail("A.1 client hp") }
+    for i in 44..48 {
+        if material[i] != 165 { fail("keys wrote past 44 bytes") }
+    }
+
+    if !qpacket.initial(id, 8, true, mut secret) ||
+        !same(secret, 0, "3c199828fd139efd216c155ad844cc81fb82fa8d7446fa7d78be803acdda951b") {
+        fail("A.1 server_initial_secret")
+    }
+    if !qpacket.keys(secret, mut material) { fail("A.1 server keys") }
+    if !same(material, 0, "cf3a5331653c364c88f0f379b6067e37") { fail("A.1 server key") }
+    if !same(material, 16, "0ac1493ca1905853b0bba03e") { fail("A.1 server iv") }
+    if !same(material, 28, "c206b8d9b9f0f37644430b490eeaa314") { fail("A.1 server hp") }
+
+    // keys alone, from the published client secret.
+    published = bytes(32)
+    put(mut published, 0, "c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea")
+    if !qpacket.keys(published, mut material) ||
+        !same(material, 0, "1f369613dd76d5467730efcbe3b1a22d") ||
+        !same(material, 16, "fa044b2f42a3fd3b46fb255c") ||
+        !same(material, 28, "9f50449e04a0e810283a1e9933adedd2") {
+        fail("A.1 client keys from the published secret")
+    }
+
+    // Invalid calls return false and leave the output unchanged.
+    longId = bytes(21)
+    for i in 0..21 { longId[i] = 0 }
+    kept = bytes(32)
+    for i in 0..32 { kept[i] = 90 }
+    if qpacket.initial(longId, 21, false, mut kept) { fail("connection ID longer than 20 bytes") }
+    if qpacket.initial(id, 9, false, mut kept) { fail("dn beyond the connection ID") }
+    for i in 0..32 {
+        if kept[i] != 90 { fail("failed initial changed its output") }
+    }
+    narrowSecret = bytes(31)
+    for i in 0..31 { narrowSecret[i] = 90 }
+    if qpacket.initial(id, 8, false, mut narrowSecret) { fail("secret output shorter than 32 bytes") }
+    for i in 0..31 {
+        if narrowSecret[i] != 90 { fail("failed initial changed a short output") }
+    }
+    if !qpacket.initial(longId, 20, false, mut kept) { fail("20-byte connection ID") }
+    narrowBlock = bytes(43)
+    for i in 0..43 { narrowBlock[i] = 90 }
+    if qpacket.keys(published, mut narrowBlock) { fail("key block shorter than 44 bytes") }
+    for i in 0..43 {
+        if narrowBlock[i] != 90 { fail("failed keys changed its output") }
+    }
+    if qpacket.keys(narrowSecret, mut material) { fail("secret shorter than 32 bytes") }
+}
+
+// RFC 9001 A.3: the server Initial with a 2-byte packet number 1.
+fn serverInitial() {
+    material = bytes(44)
+    initialMaterial(true, mut material)
+    header = bytes(20)
+    put(mut header, 0, "c1000000010008f067a5502a4262b50040750001")
+    payload = bytes(99)
+    if serverPayload(mut payload) != 99 { fail("A.3 payload length") }
+    wire = bytes(135)
+    if serverPacket(mut wire) != 135 { fail("A.3 packet length") }
+
+    packet = bytes(160)
+    for i in 0..160 { packet[i] = 165 }
+    if qpacket.seal(material, 1, header, 20, payload, 99, mut packet) != 135 { fail("A.3 seal size") }
+    if !same(packet, 0, "cf000000010008f067a5502a4262b5004075c0d9") { fail("A.3 protected header") }
+    if !same(packet, 22, "2cd0991cd25b0aac406a5816b6394100") { fail("A.3 header protection sample") }
+    if !sameBytes(packet, wire, 135) { fail("A.3 protected packet") }
+    for i in 135..160 {
+        if packet[i] != 165 { fail("seal wrote past the packet") }
+    }
+
+    plain = bytes(128)
+    info = array(2)
+    if qpacket.open(material, 0, wire, 135, 18, mut plain, mut info) != 99 || info[0] != 1 ||
+        info[1] != 20 || !sameBytes(plain, payload, 99) {
+        fail("A.3 open before any packet")
+    }
+    for i in 0..128 { plain[i] = 0 }
+    info[0] = 0
+    info[1] = 0
+    if qpacket.open(material, 1, wire, 135, 18, mut plain, mut info) != 99 || info[0] != 1 ||
+        info[1] != 20 || !sameBytes(plain, payload, 99) {
+        fail("A.3 open after packet 0")
+    }
+
+    // The 16-bit encoding of 1 decodes to 1 up to expected 32768 and to
+    // 65537 from 32769, whose nonce no longer matches.
+    if qpacket.open(material, 32_768, wire, 135, 18, mut plain, mut info) != 99 || info[0] != 1 {
+        fail("A.3 open at the lower window edge")
+    }
+    if qpacket.open(material, 32_769, wire, 135, 18, mut plain, mut info) != 0 {
+        fail("A.3 open decoded past the window edge")
+    }
+
+    // The client's keys cannot open the server's packet.
+    client = bytes(44)
+    initialMaterial(false, mut client)
+    if qpacket.open(client, 0, wire, 135, 18, mut plain, mut info) != 0 {
+        fail("A.3 packet opened with the client keys")
+    }
+}
+
+// RFC 9001 A.2: the client Initial with a 4-byte packet number 2 and a
+// CRYPTO frame padded to 1162 bytes. The published sample is the first 16
+// ciphertext bytes and the protected header follows from it.
+fn clientInitial() {
+    material = bytes(44)
+    initialMaterial(false, mut material)
+    header = bytes(22)
+    put(mut header, 0, "c300000001088394c8f03e5157080000449e00000002")
+    payload = heap(1162)
+    for i in 0..1162 { payload[i] = 0 }
+    at = put(mut payload, 0, "060040f1010000ed0303ebf8fa56f12939b9584a3896472ec40bb863cfd3e868")
+    at = put(mut payload, at, "04fe3a47f06a2b69484c00000413011302010000c000000010000e00000b6578")
+    at = put(mut payload, at, "616d706c652e636f6dff01000100000a00080006001d00170018001000070005")
+    at = put(mut payload, at, "04616c706e000500050100000000003300260024001d00209370b2c9caa47fba")
+    at = put(mut payload, at, "baf4559fedba753de171fa71f50f1ce15d43e994ec74d748002b000302030400")
+    at = put(mut payload, at, "0d0010000e0403050306030203080408050806002d00020101001c0002400100")
+    at = put(mut payload, at, "3900320408ffffffffffffffff05048000ffff07048000ffff08011001048000")
+    at = put(mut payload, at, "75300901100f088394c8f03e51570806048000ffff")
+    if at != 245 { fail("A.2 CRYPTO frame length") }
+
+    packet = heap(1200)
+    if qpacket.seal(material, 2, header, 22, payload, 1162, mut packet) != 1200 { fail("A.2 seal size") }
+    if !same(packet, 0, "c000000001088394c8f03e5157080000449e7b9aec34") { fail("A.2 protected header") }
+    if !same(packet, 22, "d1b1c98dd7689fb8ec11d242b123dc9b") { fail("A.2 header protection sample") }
+
+    // Check the digest of all 1,200 bytes from RFC 9001 Appendix A.2.
+    digest = bytes(32)
+    if !sha256.hash(packet, 1200, mut digest) ||
+        !same(digest, 0, "73fa0210cb4a5a17dc10b9dc98e5cc359ba1c20fe7c0e93a9e1dcb473c37e097") { fail("A.2 protected packet") }
+
+    plain = heap(1162)
+    info = array(2)
+    if qpacket.open(material, 0, packet, 1200, 18, mut plain, mut info) != 1162 || info[0] != 2 ||
+        info[1] != 22 || !sameBytes(plain, payload, 1162) {
+        fail("A.2 open")
+    }
+    if qpacket.open(material, 2, packet, 1200, 18, mut plain, mut info) != 1162 || info[0] != 2 {
+        fail("A.2 open after packet 1")
+    }
+}
+
+// A short header (0x41: fixed bit, key phase 0, 2-byte packet number)
+// with the A.1 connection ID, the A.1 client keys and the A.3 payload.
+// Only the low five bits of the first byte are masked.
+fn shortHeader() {
+    material = bytes(44)
+    initialMaterial(false, mut material)
+    header = bytes(11)
+    header[0] = 65
+    put(mut header, 1, "8394c8f03e5157080001")
+    payload = bytes(99)
+    serverPayload(mut payload)
+
+    packet = bytes(126)
+    if qpacket.seal(material, 1, header, 11, payload, 99, mut packet) != 126 { fail("short header seal") }
+    if (packet[0] & 224) != 64 { fail("short header protection changed the top three bits") }
+    for i in 1..9 {
+        if packet[i] != header[i] { fail("short header protection changed the connection ID") }
+    }
+    plain = bytes(99)
+    info = array(2)
+    if qpacket.open(material, 0, packet, 126, 9, mut plain, mut info) != 99 || info[0] != 1 ||
+        info[1] != 11 || !sameBytes(plain, payload, 99) {
+        fail("short header round trip")
+    }
+
+    // 65537 has the same 16-bit encoding as 1 but a different nonce.
+    far = bytes(126)
+    if qpacket.seal(material, 65_537, header, 11, payload, 99, mut far) != 126 { fail("seal packet 65537") }
+    if sameBytes(far, packet, 126) { fail("the full packet number did not reach the nonce") }
+    if qpacket.open(material, 0, far, 126, 9, mut plain, mut info) != 0 { fail("packet 65537 opened as 1") }
+    if qpacket.open(material, 65_537, far, 126, 9, mut plain, mut info) != 99 || info[0] != 65_537 ||
+        !sameBytes(plain, payload, 99) {
+        fail("packet 65537 round trip")
+    }
+
+    // A 2-byte packet number needs at least 2 payload bytes for the sample.
+    tiny = bytes(29)
+    if qpacket.seal(material, 1, header, 11, payload, 2, mut tiny) != 29 { fail("smallest sealed packet") }
+    if qpacket.open(material, 0, tiny, 29, 9, mut plain, mut info) != 2 || info[0] != 1 ||
+        info[1] != 11 || plain[0] != payload[0] || plain[1] != payload[1] {
+        fail("smallest packet round trip")
+    }
+    if qpacket.seal(material, 1, header, 11, payload, 1, mut tiny) != 0 { fail("sample past the packet end") }
+}
+
+// Open a copy of the A.3 packet with one byte XORed with flip. True when
+// open returns 0 and leaves both destinations untouched.
+fn rejected(material: u8[], wire: u8[], index: u64, flip: u64) -> bool {
+    bad = bytes(135)
+    for i in 0..135 { bad[i] = wire[i] }
+    bad[index] = bad[index] ^ flip
+    plain = bytes(128)
+    for i in 0..128 { plain[i] = 90 }
+    info = array(2)
+    info[0] = 7
+    info[1] = 7
+    if qpacket.open(material, 0, bad, 135, 18, mut plain, mut info) != 0 { return false }
+    for i in 0..128 {
+        if plain[i] != 90 { return false }
+    }
+    return info[0] == 7 && info[1] == 7
+}
+
+fn tampering() {
+    material = bytes(44)
+    initialMaterial(true, mut material)
+    wire = bytes(135)
+    serverPacket(mut wire)
+
+    if !rejected(material, wire, 60, 1) { fail("tampered ciphertext") }
+    if !rejected(material, wire, 22, 128) { fail("tampered sample") }
+    if !rejected(material, wire, 119, 1) { fail("tampered first tag byte") }
+    if !rejected(material, wire, 134, 128) { fail("tampered last tag byte") }
+    if !rejected(material, wire, 10, 1) { fail("tampered connection ID") }
+    if !rejected(material, wire, 17, 1) { fail("tampered Length field") }
+    if !rejected(material, wire, 0, 4) { fail("tampered reserved bits") }
+    if !rejected(material, wire, 0, 1) { fail("tampered packet number length") }
+    if !rejected(material, wire, 0, 128) { fail("cleared header form bit") }
+    if !rejected(material, wire, 18, 128) { fail("tampered packet number high byte") }
+    if !rejected(material, wire, 19, 1) { fail("tampered packet number low byte") }
+
+    plain = bytes(128)
+    for i in 0..128 { plain[i] = 90 }
+    info = array(2)
+    info[0] = 7
+    info[1] = 7
+    if qpacket.open(material, 0, wire, 134, 18, mut plain, mut info) != 0 { fail("packet missing its last byte") }
+    if qpacket.open(material, 0, wire, 37, 18, mut plain, mut info) != 0 { fail("packet shorter than the sample") }
+    if qpacket.open(material, 0, wire, 136, 18, mut plain, mut info) != 0 { fail("n beyond the input") }
+    if qpacket.open(material, 0, wire, 135, 0, mut plain, mut info) != 0 { fail("packet number offset 0") }
+    if qpacket.open(material, 0, wire, 135, 116, mut plain, mut info) != 0 { fail("sample past the packet end") }
+    if qpacket.open(material, 0, wire, 135, 200, mut plain, mut info) != 0 { fail("offset beyond the packet") }
+    if qpacket.open(material, 0, wire, 135, 17, mut plain, mut info) != 0 { fail("wrong packet number offset") }
+    if qpacket.open(material, 4_611_686_018_427_387_905, wire, 135, 18, mut plain, mut info) != 0 {
+        fail("expected above 2^62")
+    }
+    shortKeys = bytes(43)
+    for i in 0..43 { shortKeys[i] = material[i] }
+    if qpacket.open(shortKeys, 0, wire, 135, 18, mut plain, mut info) != 0 { fail("key block shorter than 44 bytes") }
+    oneWord = array(1)
+    oneWord[0] = 7
+    if qpacket.open(material, 0, wire, 135, 18, mut plain, mut oneWord) != 0 || oneWord[0] != 7 {
+        fail("info shorter than two words")
+    }
+    narrowOut = bytes(98)
+    for i in 0..98 { narrowOut[i] = 90 }
+    if qpacket.open(material, 0, wire, 135, 18, mut narrowOut, mut info) != 0 { fail("payload output too small") }
+    for i in 0..98 {
+        if narrowOut[i] != 90 { fail("failed open changed a small output") }
+    }
+    for i in 0..128 {
+        if plain[i] != 90 { fail("failed open changed the output") }
+    }
+    if info[0] != 7 || info[1] != 7 { fail("failed open changed info") }
+}
+
+// RFC 9000 Appendix A.3 DecodePacketNumber.
+fn numbers() {
+    // Largest 0xa82f30ea, so expected 0xa82f30eb, and 0x9b32 in 16 bits
+    // decode to 0xa82f9b32.
+    if qpacket.packetNumber(2_821_665_003, 39_730, 2) != 2_821_692_210 { fail("RFC 9000 A.3 example") }
+    if qpacket.packetNumber(0, 1, 2) != 1 { fail("first packet, 16 bits") }
+    if qpacket.packetNumber(0, 2, 4) != 2 { fail("first packet, 32 bits") }
+    if qpacket.packetNumber(506, 2, 1) != 514 { fail("forward over a byte boundary") }
+    if qpacket.packetNumber(517, 250, 1) != 506 { fail("back over a byte boundary") }
+    if qpacket.packetNumber(1, 255, 1) != 255 { fail("no packet number below zero") }
+    if qpacket.packetNumber(32_768, 1, 2) != 1 { fail("lower half-window edge") }
+    if qpacket.packetNumber(32_769, 1, 2) != 65_537 { fail("upper half-window edge") }
+    if qpacket.packetNumber(4_611_686_018_427_387_903, 0, 1) != 4_611_686_018_427_387_648 {
+        fail("no packet number at or above 2^62")
+    }
+    if qpacket.packetNumber(0, 0, 0) != ~0 || qpacket.packetNumber(0, 0, 5) != ~0 {
+        fail("invalid packet number length")
+    }
+    if qpacket.packetNumber(4_611_686_018_427_387_905, 0, 1) != ~0 { fail("expected above 2^62") }
+}
+
+// Invalid seal calls return 0 and leave the output unchanged.
+fn sealRejections() {
+    material = bytes(44)
+    initialMaterial(true, mut material)
+    header = bytes(20)
+    put(mut header, 0, "c1000000010008f067a5502a4262b50040750001")
+    payload = bytes(99)
+    serverPayload(mut payload)
+    out = bytes(160)
+    for i in 0..160 { out[i] = 90 }
+
+    if qpacket.seal(material, 1, header, 2, payload, 99, mut out) != 0 { fail("no byte before the packet number") }
+    if qpacket.seal(material, 1, header, 0, payload, 99, mut out) != 0 { fail("empty header") }
+    if qpacket.seal(material, 1, header, 21, payload, 99, mut out) != 0 { fail("hn beyond the header") }
+    if qpacket.seal(material, 1, header, 20, payload, 100, mut out) != 0 { fail("n beyond the payload") }
+    if qpacket.seal(material, 1, header, 20, payload, 1, mut out) != 0 { fail("sample past the end") }
+    if qpacket.seal(material, 1, header, 20, payload, 0, mut out) != 0 { fail("empty payload") }
+    if qpacket.seal(material, 2, header, 20, payload, 99, mut out) != 0 { fail("packet number differs from its encoding") }
+    if qpacket.seal(material, 4_611_686_018_427_387_905, header, 20, payload, 99, mut out) != 0 {
+        fail("packet number of 2^62 or more")
+    }
+    shortKeys = bytes(43)
+    for i in 0..43 { shortKeys[i] = material[i] }
+    if qpacket.seal(shortKeys, 1, header, 20, payload, 99, mut out) != 0 { fail("key block shorter than 44 bytes") }
+    for i in 0..160 {
+        if out[i] != 90 { fail("failed seal changed the output") }
+    }
+    narrowOut = bytes(134)
+    for i in 0..134 { narrowOut[i] = 90 }
+    if qpacket.seal(material, 1, header, 20, payload, 99, mut narrowOut) != 0 { fail("packet output too small") }
+    for i in 0..134 {
+        if narrowOut[i] != 90 { fail("failed seal changed a small output") }
+    }
+}

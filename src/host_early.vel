@@ -1,0 +1,133 @@
+// 0-RTT is opt-in on each endpoint. Keep a single client ticket per
+// session and erase it on use, identity reset or transition out of opt-in.
+fn quicEarlyData(handle: string, enabled: bool) -> Result {
+    jar = slotID(handle, "", 4)
+    if jar != 0 {
+        if slotGet(jar, 0) != 0 { return failure("busy HTTP session") }
+        hcForgetTicket(jar)
+        slotSet(jar, 2, 0)
+        if enabled { slotSet(jar, 2, 1) }
+        return success("")
+    }
+    s = hsListener(handle)
+    if s == 0 || !hostIsTLS(s) || slotGet(s, 2) != 0 { return failure("expected an idle TLS listener or HTTP session") }
+    if !enabled {
+        slotPut(s, 13, "")
+        return success("")
+    }
+    issuer = slotBlob(s, 12)
+    if issuer.len != 0 { return failure("early data requires a listener without client authentication") }
+    return hqResetTickets(s)
+}
+
+fn quicEarlyAccepted(session: string) -> bool {
+    jar = slotID(session, "", 4)
+    return jar != 0 && slotGet(jar, 3) != 0
+}
+
+fn hcForgetTicket(jar: u64) {
+    slotPut(jar, 5, "")
+    slotPut(jar, 6, "")
+    slotSet(jar, 3, 0)
+}
+
+fn hcMayResume(id: u64, jar: u64) -> bool {
+    // A resumed handshake does not transmit a new certificate chain.
+    // Use full authentication when the caller requires fresh evidence.
+    trust = slotBlob(id, 5)
+    if trust.len > 32 && trust[0] == 254 && trust[2] != 0 { return false }
+    identity = slotBlob(id, 6)
+    return jar != 0 && slotGet(jar, 2) != 0 && slotGet(id, 1) == 30 &&
+        identity.len == 0 && slotText(id, 4) == ""
+}
+
+fn hcTakeTicket(id: u64, origin: HostURL, method: string, fields: string, size: u64, mut ticket: u8[]) {
+    jar = slotGet(id, 9)
+    if ticket.len != 512 || !hcMayResume(id, jar) { return }
+    // A session binds its trust (including CRLs and fetch policy) on queue.
+    // Avoid replay of headers, credentials, query parameters and entities.
+    if slotText(jar, 6) == hcOrigin(origin) && (method == "GET" || method == "HEAD") &&
+        fields == "" && size == 0 && !contains(origin.target, "?") && slotGet(id, 8) == 0 && slotGet(id, 30) == 0 {
+        cached = slotBlob(jar, 5)
+        if cached.len == 512 { linuxsys.copy(mut ticket, 0, cached, 0, 512) }
+    }
+    hcForgetTicket(jar)
+}
+
+fn hcRememberTicket(id: u64, origin: HostURL, ticket: u8[], accepted: u64) {
+    jar = slotGet(id, 9)
+    if !hcMayResume(id, jar) { return }
+    slotSet(jar, 3, accepted)
+    if ticket.len == 512 {
+        slotPut(jar, 6, hcOrigin(origin))
+        slotSave(jar, 5, ticket)
+    }
+}
+
+// The listener supervisor serializes all claims. A fresh epoch invalidates
+// both old tickets and delayed publications from children after a reload.
+// At most 64 live entries, newest first. Eviction means a full handshake.
+fn hqResetTickets(s: u64) -> Result {
+    epoch = bytes(16)
+    if linuxsys.osRandom(mut epoch, 0) != epoch.len { return failure("cannot initialize QUIC ticket store") }
+    slotSave(s, 13, epoch)
+    return success("")
+}
+
+fn hqTicketCall(s: u64, op: u64, payload: u8[]) -> bool {
+    store = slotBlob(s, 13)
+    if store.len < 16 || payload.len > 512 { return false }
+    // Exactly one byte larger than the largest forwarded UDP datagram
+    // including its address. No network packet can encode a control call.
+    msg = bytes(1379)
+    msg[0] = op
+    return linuxsys.copy(mut msg, 1, store, 0, 16) &&
+        linuxsys.copy(mut msg, 17, payload, 0, payload.len) &&
+        sock.send(hostQuicFD(s), msg, 0, msg.len, 1000) == msg.len
+}
+
+fn hqPublishTicket(s: u64, cache: u8[]) -> bool {
+    return cache.len == 512 && hqTicketCall(s, 1, cache)
+}
+
+fn hqTakeTicket(s: u64, identity: u8[], mut cache: u8[]) -> bool {
+    if cache.len != 512 || identity.len != 32 || !hqTicketCall(s, 2, identity) { return false }
+    fd = hqReplyFD(s)
+    return sock.waitUntil(fd, 0, sock.now() + 1000) && sock.kRead(fd, mut cache, 0, 512) == 512
+}
+
+fn hqTicketDispatch(s: u64, id: u64, msg: u8[]) {
+    store = slotBlob(s, 13)
+    issuer = slotBlob(s, 12)
+    valid = store.len >= 16 && tls.equal(msg, 1, store, 16) && issuer.len == 0
+    if msg[0] == 1 && valid {
+        size = store.len
+        if size > 16 + 63 * 512 { size = 16 + 63 * 512 }
+        fresh = heap(size + 512)
+        linuxsys.copy(mut fresh, 0, store, 0, 16)
+        linuxsys.copy(mut fresh, 16, msg, 17, 512)
+        linuxsys.copy(mut fresh, 528, store, 16, size - 16)
+        slotSave(s, 13, fresh)
+    }
+    if msg[0] != 2 { return }
+    fd = slotGet(id, 2)
+    if valid {
+        identity = bytes(32)
+        linuxsys.copy(mut identity, 0, msg, 17, 32)
+        pos = 16
+        while pos + 512 <= store.len {
+            if tls.equal(store, pos + 2, identity, 32) {
+                rest = heap(store.len - 512)
+                linuxsys.copy(mut rest, 0, store, 0, pos)
+                linuxsys.copy(mut rest, pos, store, pos + 512, rest.len - pos)
+                // Remove before replying, even if the child has gone away.
+                slotSave(s, 13, rest)
+                sock.kWrite(fd, store, pos, 512)
+                return
+            }
+            pos = pos + 512
+        }
+    }
+    miss = bytes(1)
+    sock.kWrite(fd, miss, 0, 1)
+}

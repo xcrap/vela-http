@@ -1,0 +1,121 @@
+// A handle contains a generation and a 12-bit slot number. Stale handles
+// cannot refer to a newly accepted peer after its descriptor is recycled.
+// Word cells 32 and 33 identify the occupant. Cell 63 stores the cursor.
+fn slotBase(id: u64) -> u64 { return (id % 4096) * 64 }
+
+fn slotKind(id: u64) -> u64 {
+    base = slotBase(id)
+    if id == 0 || linuxsys.osCellGet(base + 32) != id { return 0 }
+    return linuxsys.osCellGet(base + 33)
+}
+
+fn slotAt(index: u64, kind: u64) -> u64 {
+    if index >= 4096 || kind == 0 || linuxsys.osCellGet(index * 64 + 33) != kind { return 0 }
+    return linuxsys.osCellGet(index * 64 + 32)
+}
+
+fn slotNew(kind: u64) -> u64 {
+    if kind == 0 { return 0 }
+    cursor = linuxsys.osCellGet(63)
+    for i in 0..4096 {
+        id = cursor + 1 + i
+        if id == 0 { return 0 }
+        base = slotBase(id)
+        if linuxsys.osCellGet(base + 32) == 0 {
+            linuxsys.osCellSet(base + 32, id)
+            linuxsys.osCellSet(base + 33, kind)
+            linuxsys.osCellSet(63, id)
+            return id
+        }
+    }
+    return 0
+}
+
+fn slotFree(id: u64) {
+    if slotKind(id) != 0 {
+        base = slotBase(id)
+        empty = linuxsys.osCellBlob(65536)
+        for i in 0..16 { linuxsys.osCellStore(base / 4 + i, empty) }
+        for i in 0..34 { linuxsys.osCellSet(base + i, 0) }
+    }
+}
+
+fn slotID(handle: string, prefix: string, kind: u64) -> u64 {
+    if handle.len <= prefix.len || kind == 0 { return 0 }
+    for i in 0..prefix.len { if handle[i] != prefix[i] { return 0 } }
+    parsed = rangeNumber(handle, prefix.len, handle.len)
+    if !parsed.ok || slotKind(parsed.value) != kind { return 0 }
+    return parsed.value
+}
+
+fn slotGet(id: u64, field: u64) -> u64 {
+    if field >= 32 || slotKind(id) == 0 { return 0 }
+    return linuxsys.osCellGet(slotBase(id) + field)
+}
+
+fn slotSet(id: u64, field: u64, value: u64) {
+    if field < 32 && slotKind(id) != 0 { linuxsys.osCellSet(slotBase(id) + field, value) }
+}
+
+fn slotBlob(id: u64, field: u64) -> Blob {
+    if field >= 16 || slotKind(id) == 0 { return linuxsys.osCellBlob(65536) }
+    return linuxsys.osCellBlob(slotBase(id) / 4 + field)
+}
+
+fn slotText(id: u64, field: u64) -> string {
+    stored = slotBlob(id, field)
+    value = bytesText(stored)
+    if !value.ok { return "" }
+    return value.value
+}
+
+fn slotPut(id: u64, field: u64, value: string) {
+    if field < 16 && slotKind(id) != 0 {
+        data = textBytes(value)
+        if data.ok { linuxsys.osCellStore(slotBase(id) / 4 + field, data.value) }
+    }
+}
+
+fn slotSave(id: u64, field: u64, value: u8[]) {
+    if field < 16 && slotKind(id) != 0 {
+        data = heap(value.len)
+        linuxsys.copy(mut data, 0, value, 0, value.len)
+        linuxsys.osCellStore(slotBase(id) / 4 + field, freeze(data))
+    }
+}
+
+fn slotAppend(id: u64, field: u64, data: u8[], start: u64, n: u64) -> bool {
+    if field >= 16 || slotKind(id) == 0 || start > data.len || n > data.len - start { return false }
+    old = slotBlob(id, field)
+    if n > 67108864 || old.len > 67108864 - n { return false }
+    joined = heap(old.len + n)
+    linuxsys.copy(mut joined, 0, old, 0, old.len)
+    linuxsys.copy(mut joined, old.len, data, start, n)
+    linuxsys.osCellStore(slotBase(id) / 4 + field, freeze(joined))
+    return true
+}
+
+// A reusable application worker can abandon a request with ? before its
+// handles are closed. Release jobs before sessions, then files, sockets and
+// listeners. A normal http.run process releases them at process exit.
+fn releaseWorkerResources() {
+    for i in 0..4096 {
+        job = slotAt(i, 3)
+        if job != 0 { hcDispose(job) }
+    }
+    for i in 0..4096 {
+        jar = slotAt(i, 4)
+        if jar != 0 { closed = closeSession(text(jar)) }
+        asset = slotAt(i, 6)
+        if asset != 0 { released = closeAsset(text(asset)) }
+        ws = slotAt(i, 5)
+        if ws != 0 { hSendRelease(ws) }
+        listener = slotAt(i, 1)
+        if listener != 0 { stopped = shutdown("hs:" + text(listener)) }
+    }
+    policy = linuxsys.osCellGet(61)
+    if slotKind(policy) == 8 { slotFree(policy) }
+    linuxsys.osCellSet(61, 0)
+    reset = defaultTrust("")
+    linuxsys.osCellSet(62, 0)
+}

@@ -1,0 +1,248 @@
+// RFC 9001 QUIC version 1 packet protection with AEAD_AES_128_GCM.
+//
+// initial derives the client or server Initial secret (section 5.2) from
+// the Destination Connection ID that the client chose for its first
+// Initial packet. keys expands any 32-byte traffic secret into one 44-byte
+// block: the packet key at 0..16, the IV at 16..28 and the header
+// protection key at 28..44. seal and open protect and unprotect a single
+// packet with that block (sections 5.3 and 5.4).
+//
+// Every output starts at offset 0 of the destination. A failed call
+// returns false or 0 and leaves its destinations untouched. The header
+// mask depends on the public header form. All four candidate packet number
+// bytes are visited, with a mask selecting the actual encoded length.
+import hkdf
+import aes
+import gcm
+
+// Return the client (server false) or server Initial secret of the first
+// dn bytes of dcid in out[0..32]. A connection ID holds at most 20 bytes.
+fn initial(dcid: u8[], dn: u64, server: bool, mut out: u8[]) -> bool {
+    if dn > 20 || dn > dcid.len || out.len < 32 { return false }
+    salt = bytes(20)
+    if !fromHex("38762cf7f55934b34d179ae6a4c80cadccbb7f0a", mut salt) { return false }
+    extracted = bytes(32)
+    if !hkdf.hmac(salt, 20, dcid, dn, mut extracted) { return false }
+    empty = bytes(1)
+    secret = bytes(32)
+    derived = false
+    if server {
+        derived = hkdf.label(extracted, "server in", empty, 0, mut secret, 32)
+    } else {
+        derived = hkdf.label(extracted, "client in", empty, 0, mut secret, 32)
+    }
+    if !derived { return false }
+    for i in 0..32 { out[i] = secret[i] }
+    return true
+}
+
+// Expand the first 32 bytes of secret into key, IV and header protection
+// key with the "quic key", "quic iv" and "quic hp" labels.
+fn keys(secret: u8[], mut out: u8[]) -> bool {
+    if secret.len < 32 || out.len < 44 { return false }
+    empty = bytes(1)
+    part = bytes(32)
+    staged = bytes(44)
+    if !hkdf.label(secret, "quic key", empty, 0, mut part, 16) { return false }
+    for i in 0..16 { staged[i] = part[i] }
+    if !hkdf.label(secret, "quic iv", empty, 0, mut part, 12) { return false }
+    for i in 0..12 { staged[16 + i] = part[i] }
+    if !hkdf.label(secret, "quic hp", empty, 0, mut part, 16) { return false }
+    for i in 0..16 { staged[28 + i] = part[i] }
+    for i in 0..44 { out[i] = staged[i] }
+    return true
+}
+
+// Protect one packet. header holds the unprotected header in
+// header[0..hn], ending with the packet number encoded in pnLen =
+// (header[0] & 3) + 1 bytes, which must equal the low pnLen * 8 bits of
+// pn. The AEAD covers header[0..hn] as associated data and seals
+// payload[0..n]. out receives header || ciphertext || tag with header
+// protection applied. Return hn + n + 16, or 0 when material is short,
+// the header has no byte before the packet number, the 16-byte sample
+// would run past the packet (n + pnLen < 4), the payload is empty, pn is
+// at least 2^62, out is too small or the AEAD rejects the lengths.
+fn seal(material: u8[], pn: u64, header: u8[], hn: u64, payload: u8[], n: u64, mut out: u8[]) -> u64 {
+    if material.len < 44 || hn == 0 || hn > header.len || n == 0 || n > payload.len { return 0 }
+    if hn > 65535 || n > 65535 || pn >= (1 << 62) { return 0 }
+    pnLen = (header[0] & 3) + 1
+    if hn < pnLen + 1 || n + pnLen < 4 { return 0 }
+    total = hn + n + 16
+    if out.len < total { return 0 }
+    pnOffset = hn - pnLen
+    encoded = 0
+    for i in 0..pnLen { encoded = (encoded << 8) | header[pnOffset + i] }
+    if encoded != (pn & ((1 << (pnLen * 8)) - 1)) { return 0 }
+
+    key = bytes(16)
+    for i in 0..16 { key[i] = material[i] }
+    nonce = bytes(12)
+    nonceFor(material, pn, mut nonce)
+    count = n + 16
+    sealed = heap(count)
+    if !gcm.seal(key, nonce, header, hn, payload, n, mut sealed) { return 0 }
+
+    // The sample starts four bytes after the packet number field, which
+    // is sealed[4 - pnLen] once the header is placed in front.
+    mask = bytes(16)
+    if !protectionMask(material, sealed, 4 - pnLen, mut mask) { return 0 }
+
+    for i in 0..hn { out[i] = header[i] }
+    for i in 0..count { out[hn + i] = sealed[i] }
+    bits = 31
+    if (header[0] & 128) != 0 { bits = 15 }
+    out[0] = header[0] ^ (mask[0] & bits)
+    for i in 0..4 {
+        keep = below(i, pnLen) * 255
+        out[pnOffset + i] = out[pnOffset + i] ^ (mask[1 + i] & keep)
+    }
+    return total
+}
+
+// Unprotect the packet in input[0..n] whose packet number field starts at
+// pnOffset. expected is the largest packet number processed so far plus
+// one (0 before the first packet). On success write the n - hn - 16
+// payload bytes at out[0], set info[0] to the full packet number and
+// info[1] to the header length hn, and optionally info[2] to the
+// authenticated flags byte. Return the payload length, or
+// 0 without writing out or info when the packet is shorter than
+// pnOffset + 20, carries no payload byte, fails authentication or a
+// buffer is too small.
+fn open(material: u8[], expected: u64, input: u8[], n: u64, pnOffset: u64, mut out: u8[],
+    mut info: u64[]) -> u64 {
+    return unprotect(material, expected, input, n, pnOffset, mut out, mut info, 2, 0)
+}
+
+// For 1-RTT, material contains current, previous and next read keys at
+// offsets 0, 44 and 88. All phases use the same header protection key.
+// Phase 2 means a single, non-rotating key (Initial or Handshake).
+fn unprotect(material: u8[], expected: u64, input: u8[], n: u64, pnOffset: u64, mut out: u8[],
+    mut info: u64[], phase: u64, floor: u64) -> u64 {
+    if material.len < 44 || info.len < 2 || n > input.len || pnOffset == 0 || pnOffset > n { return 0 }
+    if n - pnOffset < 20 || expected > (1 << 62) { return 0 }
+    mask = bytes(16)
+    if !protectionMask(material, input, pnOffset + 4, mut mask) { return 0 }
+    first = input[0]
+    bits = 31
+    if (first & 128) != 0 { bits = 15 }
+    plain = first ^ (mask[0] & bits)
+    pnLen = (plain & 3) + 1
+    hn = pnOffset + pnLen
+    if hn > 65535 || n - hn < 17 { return 0 }
+    size = n - hn - 16
+    if size > 65535 || out.len < size { return 0 }
+
+    // Rebuild the unprotected header. All four candidate packet number
+    // bytes are visited and only the first pnLen are unmasked. The AEAD
+    // reads just head[0..hn].
+    head = heap(pnOffset + 4)
+    for i in 0..pnOffset { head[i] = input[i] }
+    head[0] = plain
+    word = 0
+    for i in 0..4 {
+        keep = below(i, pnLen) * 255
+        value = input[pnOffset + i] ^ (mask[1 + i] & keep)
+        head[pnOffset + i] = value
+        word = (word << 8) | value
+    }
+    truncated = word >> (32 - pnLen * 8)
+    full = packetNumber(expected, truncated, pnLen)
+    if full >= (1 << 62) { return 0 }
+
+    // Visit every candidate byte and run one AEAD operation. The phase
+    // bit and recovered number are not authenticated until open succeeds.
+    selected = bytes(28)
+    if phase == 2 {
+        for i in 0..28 { selected[i] = material[i] }
+    } else {
+        if material.len < 132 || phase > 1 || floor > (1 << 62) { return 0 }
+        change = (((plain >> 2) & 1) ^ phase) * 255
+        older = below(full, floor) * 255
+        for i in 0..28 {
+            other = (material[i + 44] & older) | (material[i + 88] & ~older)
+            selected[i] = (material[i] & ~change) | (other & change)
+        }
+    }
+    key = bytes(16)
+    for i in 0..16 { key[i] = selected[i] }
+    nonce = bytes(12)
+    nonceFor(selected, full, mut nonce)
+    sealedLen = n - hn
+    body = heap(sealedLen)
+    for i in 0..sealedLen { body[i] = input[hn + i] }
+    plaintext = heap(size)
+    if !gcm.open(key, nonce, head, hn, body, sealedLen, mut plaintext) { return 0 }
+    for i in 0..size { out[i] = plaintext[i] }
+    info[0] = full
+    info[1] = hn
+    if info.len > 2 { info[2] = plain }
+    return size
+}
+
+// RFC 9000 Appendix A.3 DecodePacketNumber. expected is the largest
+// packet number processed so far plus one, truncated holds the encoded
+// low length * 8 bits and length is 1 to 4 bytes. The result is the
+// packet number closest to expected with those low bits. Return ~0 for an
+// invalid length or an expected value above 2^62. The comparisons are
+// computed arithmetically, without branches.
+fn packetNumber(expected: u64, truncated: u64, length: u64) -> u64 {
+    if length == 0 || length > 4 || expected > (1 << 62) { return ~0 }
+    win = 1 << (length * 8)
+    half = win / 2
+    low = win - 1
+    candidate = (expected & ~low) | (truncated & low)
+    // candidate <= expected - half and candidate < 2^62 - win.
+    up = (1 - below(expected, candidate + half)) * below(candidate, (1 << 62) - win)
+    // candidate > expected + half and candidate >= win.
+    down = below(expected + half, candidate) * (1 - below(candidate, win))
+    return candidate + up * win - down * win
+}
+
+// 1 when a < b and 0 otherwise, without a branch. Both values must be
+// below 2^63, so the sum cannot wrap and the difference cannot underflow.
+fn below(a: u64, b: u64) -> u64 {
+    return 1 - (((a + (1 << 63)) - b) >> 63)
+}
+
+// nonce = IV (material[16..28]) XOR the packet number as a 96-bit
+// big-endian value.
+fn nonceFor(material: u8[], pn: u64, mut nonce: u8[]) {
+    for i in 0..12 {
+        value = 0
+        if i >= 4 { value = (pn >> ((11 - i) * 8)) & 255 }
+        nonce[i] = material[16 + i] ^ value
+    }
+}
+
+// mask = AES-ECB(hp, sample) where hp is material[28..44] and the 16-byte
+// sample starts at packet[at].
+fn protectionMask(material: u8[], packet: u8[], at: u64, mut mask: u8[]) -> bool {
+    if material.len < 44 || at > packet.len || packet.len - at < 16 { return false }
+    hp = bytes(16)
+    for i in 0..16 { hp[i] = material[28 + i] }
+    schedule = bytes(176)
+    if !aes.expand(hp, mut schedule) { return false }
+    sample = bytes(16)
+    for i in 0..16 { sample[i] = packet[at + i] }
+    return aes.block(schedule, sample, mut mask)
+}
+
+// Decode lowercase hex text into out[0..text.len / 2].
+fn fromHex(text: string, mut out: u8[]) -> bool {
+    count = text.len / 2
+    if text.len % 2 != 0 || count > out.len { return false }
+    for i in 0..count {
+        hi = hexValue(text[i * 2])
+        lo = hexValue(text[i * 2 + 1])
+        if hi > 15 || lo > 15 { return false }
+        out[i] = hi * 16 + lo
+    }
+    return true
+}
+
+// Lowercase hex digit value, or 16 for any other byte.
+fn hexValue(c: u64) -> u64 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    return 16
+}

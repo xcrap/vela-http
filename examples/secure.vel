@@ -13,5 +13,7 @@ fn handle(req: string) -> Result {
 
 fn main() {
     server = http.listenTls("", 18443, arg(1), arg(2))?
+    if arg(3) == "early" { http.quicEarlyData(server, true)? }
+    if arg(3) == "retry" { http.quicRetry(server, true)? }
     http.run(server, 4, 0, handle)?
 }

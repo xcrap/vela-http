@@ -1,0 +1,204 @@
+// QPACK dynamic table storage, per-direction and per-connection (RFC 9204).
+// The unidirectional stream window bounds all counters to 16 bits.
+// A zeroed buffer starts at zero capacity. Entries are in insertion order,
+// encoded as a length byte, name, two-byte length, value. Their wire table
+// sizes charge 32 bytes of overhead instead of the three length bytes.
+import hpack
+
+// An instruction stream can hold multiple tables' worth of insertions.
+// Keep the advertised window representable in a two-byte QUIC varint.
+fn streamWindow() -> u64 { return 16383 }
+fn capacity() -> u64 { return 4096 }
+fn size() -> u64 { return 128 + capacity() }
+
+fn word(t: u8[], i: u64) -> u64 { return t[i] * 256 + t[i + 1] }
+fn store(mut t: u8[], i: u64, n: u64) {
+    t[i] = n >> 8
+    t[i + 1] = n & 255
+}
+
+fn limit(t: u8[]) -> u64 { return word(t, 0) }
+fn count(t: u8[]) -> u64 { return word(t, 2) }
+fn oldest(t: u8[]) -> u64 { return word(t, 4) }
+fn length(t: u8[]) -> u64 { return word(t, 6) }
+fn cost(t: u8[]) -> u64 { return length(t) + (count(t) - oldest(t)) * 29 }
+
+// The received stream buffer can have holes. Only complete instructions
+// advance the consumed prefix. Never reapply one on retransmission.
+fn consumed(t: u8[]) -> u64 { return word(t, 8) }
+fn consume(mut t: u8[], n: u64) { store(mut t, 8, n) }
+fn sent(t: u8[]) -> u64 { return 1 + word(t, 10) } // include stream type
+fn advance(mut t: u8[], n: u64) { store(mut t, 10, word(t, 10) + n) }
+fn known(t: u8[]) -> u64 { return word(t, 12) }
+fn confirm(mut t: u8[], n: u64) {
+    if n > known(t) { store(mut t, 12, n) }
+}
+
+// The peer's SETTINGS limit (not the chosen capacity) determines the
+// modulus for Required Insert Count. Counts below 4096 can never wrap at
+// larger moduli, so representing larger limits as 65535 is exact here.
+fn configure(mut t: u8[], maximum: u64, blocked: u64) {
+    entries = maximum / 32
+    if entries > 65535 { entries = 65535 }
+    store(mut t, 14, entries)
+    n = maximum
+    if n > capacity() { n = capacity() }
+    store(mut t, 16, n)
+    streams = blocked
+    if streams > 16 { streams = 16 }
+    store(mut t, 18, streams)
+}
+fn maximum(t: u8[]) -> u64 { return word(t, 16) }
+fn modulus(t: u8[]) -> u64 { return word(t, 14) * 2 }
+
+// A single dynamic response per request. Interim replies use only static
+// entries. Keep its Required Insert Count until acknowledged or cancelled.
+fn outstanding(t: u8[], stream: u64) -> u64 { return word(t, 32 + 2 * stream) }
+fn track(mut t: u8[], stream: u64, required: u64) { store(mut t, 32 + 2 * stream, required) }
+fn canBlock(t: u8[]) -> bool {
+    blocked = 0
+    for i in 0..16 {
+        if outstanding(t, i) > known(t) { blocked = blocked + 1 }
+    }
+    return blocked < word(t, 18)
+}
+
+fn entrySize(t: u8[], at: u64) -> u64 {
+    if at < 128 || at >= t.len { return 0 }
+    p = at + t[at] + 1
+    if p + 2 > t.len { return 0 }
+    n = p + 2 + word(t, p)
+    if n > t.len { return 0 }
+    return n - at
+}
+
+fn locate(t: u8[], index: u64) -> u64 {
+    if t.len < size() || index < oldest(t) || index >= count(t) { return 0 }
+    p = 128
+    for i in oldest(t)..index {
+        n = entrySize(t, p)
+        if n == 0 { return 0 }
+        p = p + n
+    }
+    return p
+}
+
+// Drop the minimum number of oldest entries needed, then compact once.
+// The decoder can evict on any received insertion. The bounded encoder
+// stops adding entries once full, so it never evicts outstanding references.
+fn resize(mut t: u8[], cap: u64, reserve: u64) -> bool {
+    if t.len < size() || cap > capacity() || reserve > cap { return false }
+    dropped = oldest(t)
+    off = 0
+    total = length(t)
+    if total > capacity() { return false }
+    while total - off + (count(t) - dropped) * 29 + reserve > cap {
+        n = entrySize(t, 128 + off)
+        if n == 0 || n > total - off { return false }
+        off = off + n
+        dropped = dropped + 1
+    }
+    if off != 0 {
+        for j in 0..total - off { t[128 + j] = t[128 + off + j] }
+    }
+    store(mut t, 0, cap)
+    store(mut t, 4, dropped)
+    store(mut t, 6, total - off)
+    return true
+}
+
+fn insert(mut t: u8[], field: u8[], start: u64, n: u64) -> bool {
+    if t.len < size() || start > field.len || n > field.len - start || n < 4 ||
+        n > capacity() || count(t) >= 65535 || field[start] == 0 { return false }
+    name = field[start]
+    if name + 3 > n || name + 3 + word(field, start + name + 1) != n { return false }
+    cap = limit(t)
+    if !resize(mut t, cap, n + 29) { return false }
+    used = length(t)
+    for i in 0..n { t[128 + used + i] = field[start + i] }
+    store(mut t, 6, used + n)
+    store(mut t, 2, count(t) + 1)
+    return true
+}
+
+fn matchField(t: u8[], input: u8[], start: u64, n: u64) -> u64 {
+    if start > input.len || n > input.len - start { return 0 }
+    at = 128
+    for i in oldest(t)..count(t) {
+        size = entrySize(t, at)
+        if size == 0 { return 0 }
+        if size == n {
+            k = 0
+            while k < n && t[at + k] == input[start + k] { k = k + 1 }
+            if k == n { return i + 1 }
+        }
+        at = at + size
+    }
+    return 0
+}
+
+// True only for a valid incomplete integer, not overflow or a terminated
+// invalid representation. HTTP/3 stream IDs in this profile are below 64.
+fn partial(data: u8[], pos: u64, stop: u64) -> bool {
+    if pos >= stop { return true }
+    if stop - pos > 5 { return false }
+    for i in pos + 1..stop { if data[i] < 128 { return false } }
+    return true
+}
+
+// Process the peer's decoder stream. A section acknowledgment advances the
+// Known Received Count. A stream cancellation only releases references.
+fn feedback(mut t: u8[], data: u8[], first: u64, stop: u64) -> bool {
+    if t.len < size() || first > stop || stop > data.len || stop - first > streamWindow() { return false }
+    pos = first + consumed(t)
+    if pos > stop { return false }
+    while pos < stop {
+        b = data[pos]
+        bits = 6
+        if b >= 128 { bits = 7 }
+        value = hpack.readInt(data, stop, pos, bits)
+        if value.end == 0 { return partial(data, pos, stop) }
+        if b < 64 {
+            if value.value == 0 || value.value > count(t) - known(t) { return false }
+            confirm(mut t, known(t) + value.value)
+        } else {
+            if value.value % 4 != 0 || value.value >= 64 { return false }
+            stream = value.value / 4
+            if b >= 128 {
+                required = outstanding(t, stream)
+                if required == 0 { return false }
+                confirm(mut t, required)
+            }
+            track(mut t, stream, 0)
+        }
+        pos = value.end
+        consume(mut t, pos - first)
+    }
+    return true
+}
+
+// Queue decoder feedback until the end of this packet. Up to 16 simultaneous
+// request heads or eight interim responses plus one final head can complete
+// together. QUIC IDs in the range 0..60 each encode in one byte.
+fn pending(t: u8[]) -> u64 { return word(t, 20) }
+fn queue(mut t: u8[], stream: u64, required: u64) -> bool {
+    n = pending(t)
+    if n >= 64 || stream >= 16 || required == 0 || required > count(t) { return false }
+    t[64 + n] = 128 + stream * 4
+    store(mut t, 20, n + 1)
+    confirm(mut t, required)
+    return true
+}
+// A short stream credit can split feedback across packets. Remove just
+// the acknowledged prefix so a later MAX_STREAM_DATA resumes exactly once.
+fn drain(mut t: u8[], sentBytes: u64) {
+    advance(mut t, sentBytes)
+    n = pending(t)
+    if sentBytes < n {
+        for j in 0..n - sentBytes { t[64 + j] = t[64 + sentBytes + j] }
+        store(mut t, 20, n - sentBytes)
+    } else {
+        store(mut t, 20, 0)
+        if sentBytes > n { confirm(mut t, count(t)) }
+    }
+}

@@ -1,0 +1,34 @@
+// DER AlgorithmIdentifier fixtures. The MGF hash and salt length must
+// agree with the selected digest. Extra bytes are never ignored.
+import rsaalg
+
+fn main() {
+    pkcs = [48,13,6,9,42,134,72,134,247,13,1,1,11,5,0]
+    pss256 = [
+        0x30, 0x41,
+        0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a,
+        0x30, 0x34,
+        0xa0, 0x0f, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00,
+        0xa1, 0x1c, 0x30, 0x1a, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08,
+        0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00,
+        0xa2, 0x03, 0x02, 0x01, 0x20]
+    for i in 0..3 {
+        pkcs[12] = 11 + i
+        pss256[29] = i + 1
+        pss256[59] = i + 1
+        pss256[66] = 32 + 16 * i
+        if rsaalg.algorithm(pkcs, 0, pkcs.len) != 1025 + 256 * i { fail("PKCS 1 SHA-2") }
+        if rsaalg.algorithm(pss256, 0, pss256.len) != 2052 + i { fail("PSS SHA-2") }
+        pss256[66] = 1
+        if rsaalg.algorithm(pss256, 0, pss256.len) != 0 { fail("PSS salt") }
+    }
+    pss256[66] = 64
+    pss256[59] = 1
+    if rsaalg.algorithm(pss256, 0, pss256.len) != 0 { fail("PSS mask") }
+    pss256[59] = 3
+    for i in 0..pss256.len {
+        if rsaalg.algorithm(pss256, 0, i) != 0 { fail("truncated PSS") }
+    }
+    pkcs[14] = 1
+    if rsaalg.algorithm(pkcs, 0, pkcs.len) != 0 { fail("invalid NULL") }
+}

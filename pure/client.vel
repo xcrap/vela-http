@@ -1,0 +1,563 @@
+// One HTTP/1.x exchange over a numeric IPv4 socket. The caller owns both
+// destinations. Only successful replies expose lengths, including on 4xx/5xx.
+// Errors: 1 invalid argument, 2 connect, 3 write, 4 read, 5 premature EOF,
+// 6 malformed response, 7 header budget, 8 body capacity, 9 unsupported
+// protocol switch or transfer coding, 10 chunk metadata budget, 11 expected
+// one gzip coding, 12 invalid gzip member or decoded body exceeds capacity.
+import sock
+import inflate
+import dns
+
+struct Reply {
+    error: u64
+    status: u64
+    headBytes: u64
+    bodyBytes: u64
+}
+
+fn rejected(code: u64) -> Reply { return Reply(code, 0, 0, 0) }
+
+fn put(mut out: u8[], at: u64, text: string) -> u64 {
+    if at > out.len || text.len > out.len - at { return ~0 }
+    for i in 0..text.len { out[at + i] = text[i] }
+    return at + text.len
+}
+
+fn decimal(mut out: u8[], at: u64, value: u64) -> u64 {
+    if at >= out.len { return ~0 }
+    end = at + 1
+    n = value
+    while n >= 10 {
+        n = n / 10
+        end = end + 1
+    }
+    if end > out.len { return ~0 }
+    i = end
+    n = value
+    while i > at {
+        i = i - 1
+        out[i] = '0' + n % 10
+        n = n / 10
+    }
+    return end
+}
+
+fn validHost(host: string) -> bool {
+    name = bytes(254)
+    if host.len > name.len { return false }
+    for i in 0..host.len { name[i] = host[i] }
+    encoded = bytes(255)
+    return dns.encodeName(name, host.len, mut encoded) != 0
+}
+
+fn managed(fields: u8[], a: u64, b: u64) -> bool {
+    return matches(fields, a, b, "host") || matches(fields, a, b, "content-length") ||
+        matches(fields, a, b, "transfer-encoding") || matches(fields, a, b, "connection") ||
+        matches(fields, a, b, "proxy-authorization") || matches(fields, a, b, "proxy-connection") ||
+        matches(fields, a, b, "trailer") || matches(fields, a, b, "upgrade") ||
+        matches(fields, a, b, "te") || matches(fields, a, b, "keep-alive") ||
+        matches(fields, a, b, "accept-encoding") || matches(fields, a, b, "expect") ||
+        matches(fields, a, b, "http2-settings")
+}
+
+// 0 invalid, 1 valid, 2 valid with an explicit media type. Consume exactly
+// the borrowed prefix, including the CRLF after each field.
+fn applicationFields(fields: u8[], n: u64) -> u64 {
+    if n > fields.len || n > 4096 { return 0 }
+    at = 0
+    count = 0
+    typed = false
+    auth = false
+    while at < n {
+        count = count + 1
+        if count > 128 { return 0 }
+        name = at
+        while at < n && token(fields[at]) { at = at + 1 }
+        if at == name || at == n || fields[at] != ':' || managed(fields, name, at) { return 0 }
+        media = matches(fields, name, at, "content-type")
+        credential = matches(fields, name, at, "authorization")
+        if (media && typed) || (credential && auth) { return 0 }
+        typed = typed || media
+        auth = auth || credential
+        value = space(fields, at + 1, n)
+        at = value
+        while at < n && fields[at] != 13 { at = at + 1 }
+        if at + 1 >= n || fields[at + 1] != 10 || !clean(fields, value, at) { return 0 }
+        if (media || credential) && value == at { return 0 }
+        at = at + 2
+    }
+    if typed { return 2 }
+    return 1
+}
+
+fn sendsBody(method: u64) -> bool {
+    return method == 1 || method == 3 || method == 4
+}
+
+fn requestHead(mut out: u8[], ip: u64, port: u64, method: u64, host: string, target: string,
+    acceptGzip: bool, count: u64) -> u64 {
+    empty = bytes(1)
+    return buildHead(mut out, ip, port, method, host, target, acceptGzip, empty, 0, count)
+}
+
+// Validate the full request before connecting. OPTIONS also allows "*".
+fn buildHead(mut out: u8[], ip: u64, port: u64, method: u64, host: string, target: string,
+    acceptGzip: bool, fields: u8[], fieldBytes: u64, count: u64) -> u64 {
+    return httpHead(mut out, ip, port, method, host, target, acceptGzip, fields, fieldBytes, count, 80)
+}
+
+fn httpHead(mut out: u8[], ip: u64, port: u64, method: u64, host: string, target: string,
+    acceptGzip: bool, fields: u8[], fieldBytes: u64, count: u64, defaultPort: u64) -> u64 {
+    if method > 6 || (!sendsBody(method) && count != 0) || ip > 4294967295 ||
+        port == 0 || port > 65535 || target.len == 0 || target.len > out.len { return 0 }
+    if target[0] != '/' && !(method == 6 && target.len == 1 && target[0] == '*') { return 0 }
+    kind = applicationFields(fields, fieldBytes)
+    if kind == 0 { return 0 }
+    for c in target {
+        if c < 33 || c > 126 || c == '#' || c == 92 { return 0 }
+    }
+    n = 0
+    if method == 0 { n = put(mut out, 0, "GET ") }
+    if method == 1 { n = put(mut out, 0, "POST ") }
+    if method == 2 { n = put(mut out, 0, "HEAD ") }
+    if method == 3 { n = put(mut out, 0, "PUT ") }
+    if method == 4 { n = put(mut out, 0, "PATCH ") }
+    if method == 5 { n = put(mut out, 0, "DELETE ") }
+    if method == 6 { n = put(mut out, 0, "OPTIONS ") }
+    n = put(mut out, n, target)
+    n = put(mut out, n, " HTTP/1.1\r\nHost: ")
+    if host.len != 0 {
+        if !validHost(host) { return 0 }
+        n = put(mut out, n, host)
+    } else {
+        for i in 0..4 {
+            if i != 0 { n = put(mut out, n, ".") }
+            n = decimal(mut out, n, (ip >> (24 - 8 * i)) & 255)
+        }
+    }
+    if port != defaultPort {
+        n = put(mut out, n, ":")
+        n = decimal(mut out, n, port)
+    }
+    if acceptGzip { n = put(mut out, n, "\r\nAccept-Encoding: gzip") }
+    if sendsBody(method) {
+        if kind != 2 { n = put(mut out, n, "\r\nContent-Type: application/octet-stream") }
+        n = put(mut out, n, "\r\nContent-Length: ")
+        n = decimal(mut out, n, count)
+    }
+    n = put(mut out, n, "\r\nConnection: close\r\n")
+    if n > out.len || fieldBytes > out.len - n { return 0 }
+    for i in 0..fieldBytes { out[n + i] = fields[i] }
+    n = put(mut out, n + fieldBytes, "\r\n")
+    if n > out.len { return 0 }
+    return n
+}
+
+// One read may span an interim response, the final head and body bytes.
+// A cursor never borrows the socket's input buffer or allocates storage.
+struct Cursor {
+    fd: u64
+    deadline: u64
+    first: u64
+    last: u64
+    error: u64
+    end: u64
+}
+
+fn failed(code: u64) -> Cursor { return Cursor(0, 0, 0, 0, code, 0) }
+
+fn refill(reader: Cursor, mut input: u8[]) -> Cursor {
+    left = remaining(reader.deadline)
+    if left == 0 { return failed(4) }
+    n = sock.read(reader.fd, mut input, 0, input.len, left)
+    if n > input.len { return failed(4) }
+    if n == 0 { return failed(5) }
+    return Cursor(reader.fd, reader.deadline, 0, n, 0, 0)
+}
+
+fn readLine(reader: Cursor, mut input: u8[], mut out: u8[], start: u64) -> Cursor {
+    cursor = reader
+    cr = false
+    i = start
+    while i < out.len {
+        if cursor.first == cursor.last {
+            cursor = refill(cursor, mut input)
+            if cursor.error != 0 { return cursor }
+        }
+        c = input[cursor.first]
+        cursor.first = cursor.first + 1
+        out[i] = c
+        i = i + 1
+        if cr && c == 10 {
+            cursor.end = i
+            return cursor
+        }
+        if cr || c == 10 || c == 0 { return failed(6) }
+        cr = c == 13
+    }
+    return failed(7)
+}
+
+fn token(c: u64) -> bool {
+    if (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') { return true }
+    return c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == 39 || c == '*' ||
+        c == '+' || c == '-' || c == '.' || c == '^' || c == '_' || c == 96 || c == '|' || c == '~'
+}
+
+fn matches(data: u8[], start: u64, end: u64, lower: string) -> bool {
+    if start > end || end > data.len || end - start != lower.len { return false }
+    for i in start..end {
+        c = data[i]
+        if c >= 'A' && c <= 'Z' { c = c + 32 }
+        if c != lower[i - start] { return false }
+    }
+    return true
+}
+
+fn space(data: u8[], start: u64, end: u64) -> u64 {
+    i = start
+    while i < end && (data[i] == 32 || data[i] == 9) { i = i + 1 }
+    return i
+}
+
+fn clean(data: u8[], start: u64, end: u64) -> bool {
+    for i in start..end {
+        c = data[i]
+        if (c < 32 && c != 9) || c == 127 { return false }
+    }
+    return true
+}
+
+struct Span {
+    start: u64
+    stop: u64
+}
+
+// Return the first matching value as a half-open range in head. Supply a
+// lowercase name. An empty field has equal offsets, an absent one starts at 0.
+fn header(reply: Reply, head: u8[], name: string) -> Span {
+    return findField(reply, head, name, false)
+}
+
+fn findField(reply: Reply, head: u8[], name: string, unique: bool) -> Span {
+    absent = Span(0, 0)
+    if reply.error != 0 || reply.headBytes > head.len || name.len == 0 { return absent }
+    foundValue = absent
+    i = 0
+    while i < reply.headBytes && head[i] != 10 { i = i + 1 }
+    i = i + 1
+    while i < reply.headBytes && head[i] != 13 {
+        start = i
+        while i < reply.headBytes && token(head[i]) { i = i + 1 }
+        if i >= reply.headBytes || head[i] != ':' { return absent }
+        found = matches(head, start, i, name)
+        first = space(head, i + 1, reply.headBytes)
+        i = first
+        while i < reply.headBytes && head[i] != 13 { i = i + 1 }
+        if i + 1 >= reply.headBytes || head[i + 1] != 10 { return absent }
+        if found {
+            end = i
+            while end > first && (head[end - 1] == 32 || head[end - 1] == 9) { end = end - 1 }
+            if !unique { return Span(first, end) }
+            if foundValue.start != 0 { return absent }
+            foundValue = Span(first, end)
+        }
+        i = i + 2
+    }
+    return foundValue
+}
+
+// Explicit opt-in. The original head and wire bytes remain untouched.
+// The returned body length addresses the separate decoded destination.
+fn decodeGzip(reply: Reply, head: u8[], wire: u8[], mut dest: u8[]) -> Reply {
+    if reply.error != 0 { return reply }
+    coding = findField(reply, head, "content-encoding", true)
+    if !matches(head, coding.start, coding.stop, "gzip") { return rejected(11) }
+    if reply.bodyBytes > wire.len { return rejected(12) }
+    n = inflate.decode(wire, reply.bodyBytes, mut dest)
+    if n > dest.len { return rejected(12) }
+    return Reply(0, reply.status, reply.headBytes, n)
+}
+
+fn statusCode(data: u8[], end: u64) -> u64 {
+    if end < 12 || end > data.len || data[0] != 'H' || data[1] != 'T' || data[2] != 'T' ||
+        data[3] != 'P' || data[4] != '/' || data[5] != '1' || data[6] != '.' ||
+        (data[7] != '0' && data[7] != '1') || data[8] != 32 { return 0 }
+    if end > 12 && (data[12] != 32 || !clean(data, 13, end)) { return 0 }
+    n = 0
+    for i in 9..12 {
+        if data[i] < '0' || data[i] > '9' { return 0 }
+        n = n * 10 + data[i] - '0'
+    }
+    if n < 100 || n > 599 { return 0 }
+    return n
+}
+
+// 0 invalid, 1 ordinary, 2 Content-Length, 3 chunked, 4 unsupported coding.
+struct Field {
+    kind: u64
+    length: u64
+}
+
+fn parseField(data: u8[], start: u64, end: u64, trailer: bool) -> Field {
+    bad = Field(0, 0)
+    if start >= end || end > data.len { return bad }
+    colon = start
+    while colon < end && token(data[colon]) { colon = colon + 1 }
+    if colon == start || colon == end || data[colon] != ':' { return bad }
+    value = space(data, colon + 1, end)
+    stop = end
+    while stop > value && (data[stop - 1] == 32 || data[stop - 1] == 9) { stop = stop - 1 }
+    if !clean(data, value, stop) { return bad }
+    if matches(data, start, colon, "content-length") {
+        if trailer || value == stop { return bad }
+        n = 0
+        for i in value..stop {
+            if data[i] < '0' || data[i] > '9' { return bad }
+            digit = data[i] - '0'
+            if n > (~0 - digit) / 10 { return bad }
+            n = n * 10 + digit
+        }
+        return Field(2, n)
+    }
+    if matches(data, start, colon, "transfer-encoding") {
+        if trailer { return bad }
+        if !matches(data, value, stop, "chunked") { return Field(4, 0) }
+        return Field(3, 0)
+    }
+    if trailer && (matches(data, start, colon, "host") || matches(data, start, colon, "connection") ||
+        matches(data, start, colon, "trailer") || matches(data, start, colon, "upgrade") ||
+        matches(data, start, colon, "content-encoding") || matches(data, start, colon, "content-range")) {
+        return bad
+    }
+    return Field(1, 0)
+}
+
+// Read exactly count payload bytes or, in EOF mode, consume through a
+// clean shutdown. Capacity is checked before any part of an excess span.
+fn payload(reader: Cursor, mut input: u8[], mut data: u8[], start: u64, count: u64, eof: bool) -> Cursor {
+    if start > data.len || count > data.len - start { return failed(8) }
+    cursor = reader
+    i = start
+    while eof || i < start + count {
+        if cursor.first == cursor.last {
+            cursor = refill(cursor, mut input)
+            if cursor.error == 5 && eof {
+                cursor.error = 0
+                cursor.end = i
+                return cursor
+            }
+            if cursor.error != 0 { return cursor }
+        }
+        first = cursor.first
+        n = cursor.last - first
+        if !eof && n > start + count - i { n = start + count - i }
+        if n > data.len - i { return failed(8) }
+        for j in 0..n { data[i + j] = input[first + j] }
+        i = i + n
+        cursor.first = first + n
+    }
+    cursor.end = i
+    return cursor
+}
+
+// Validate the whole extension grammar before ignoring its contents.
+fn extensions(line: u8[], start: u64, end: u64) -> bool {
+    i = start
+    while i < end {
+        i = space(line, i, end)
+        if i >= end || line[i] != ';' { return false }
+        i = space(line, i + 1, end)
+        key = i
+        while i < end && token(line[i]) { i = i + 1 }
+        if i == key { return false }
+        eq = space(line, i, end)
+        if eq < end && line[eq] == '=' {
+            i = space(line, eq + 1, end)
+            if i == end { return false }
+            if line[i] == '"' {
+                i = i + 1
+                while i < end && line[i] != '"' {
+                    if line[i] == 92 {
+                        i = i + 1
+                        if i == end { return false }
+                    }
+                    if (line[i] < 32 && line[i] != 9) || line[i] == 127 { return false }
+                    i = i + 1
+                }
+                if i == end { return false }
+                i = i + 1
+            } else {
+                value = i
+                while i < end && token(line[i]) { i = i + 1 }
+                if value == i { return false }
+            }
+        }
+    }
+    return true
+}
+
+fn hexDigit(c: u64) -> u64 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10 }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    return 16
+}
+
+fn chunked(reader: Cursor, mut input: u8[], mut data: u8[]) -> Cursor {
+    line = bytes(1024)
+    cursor = reader
+    used = 0
+    overhead = 0
+    trailers = false
+    while overhead < 65536 {
+        cursor = readLine(cursor, mut input, mut line, 0)
+        if cursor.error == 7 { return failed(10) }
+        if cursor.error != 0 { return cursor }
+        overhead = overhead + cursor.end
+        if overhead > 65536 { return failed(10) }
+        end = cursor.end - 2
+        if trailers {
+            if end == 0 {
+                cursor.end = used
+                return cursor
+            }
+            field = parseField(line, 0, end, true)
+            if field.kind != 1 { return failed(6) }
+        } else {
+            n = 0
+            i = 0
+            while i < end && hexDigit(line[i]) < 16 {
+                if n > 1152921504606846975 { return failed(6) }
+                n = n * 16 + hexDigit(line[i])
+                i = i + 1
+            }
+            if i == 0 || !extensions(line, i, end) { return failed(6) }
+            if n == 0 {
+                trailers = true
+            } else {
+                cursor = payload(cursor, mut input, mut data, used, n, false)
+                if cursor.error != 0 { return cursor }
+                used = cursor.end
+                for j in 0..2 {
+                    if cursor.first == cursor.last {
+                        cursor = refill(cursor, mut input)
+                        if cursor.error != 0 { return cursor }
+                    }
+                    expected = 13
+                    if j == 1 { expected = 10 }
+                    if input[cursor.first] != expected { return failed(6) }
+                    cursor.first = cursor.first + 1
+                }
+                overhead = overhead + 2
+            }
+        }
+    }
+    return failed(10)
+}
+
+fn receive(fd: u64, deadline: u64, method: u64, mut head: u8[], mut data: u8[]) -> Reply {
+    input = bytes(4096)
+    cursor = Cursor(fd, deadline, 0, 0, 0, 0)
+    // Keep at most eight informational responses. Reuse the caller's
+    // head buffer from byte zero so it only exposes the final response.
+    for attempt in 0..9 {
+        cursor = readLine(cursor, mut input, mut head, 0)
+        if cursor.error != 0 { return rejected(cursor.error) }
+        status = statusCode(head, cursor.end - 2)
+        if status == 0 { return rejected(6) }
+        if status == 101 { return rejected(9) }
+        used = cursor.end
+        framing = 0
+        length = 0
+        finished = false
+        while !finished {
+            cursor = readLine(cursor, mut input, mut head, used)
+            if cursor.error != 0 { return rejected(cursor.error) }
+            if cursor.end == used + 2 {
+                finished = true
+            } else {
+                field = parseField(head, used, cursor.end - 2, false)
+                if field.kind == 0 { return rejected(6) }
+                if field.kind == 4 { return rejected(9) }
+                if field.kind >= 2 {
+                    if framing != 0 || status < 200 || (field.kind == 3 && head[7] == '0') {
+                        return rejected(6)
+                    }
+                    framing = field.kind
+                    length = field.length
+                }
+            }
+            used = cursor.end
+        }
+        if status >= 200 {
+            if status == 204 && (framing == 3 || length != 0) { return rejected(6) }
+            if method == 2 || status == 204 || status == 304 { return Reply(0, status, used, 0) }
+            if framing == 3 {
+                cursor = chunked(cursor, mut input, mut data)
+            } else {
+                cursor = payload(cursor, mut input, mut data, 0, length, framing == 0)
+            }
+            if cursor.error != 0 { return rejected(cursor.error) }
+            if status == 205 && cursor.end != 0 { return rejected(6) }
+            return Reply(0, status, used, cursor.end)
+        }
+    }
+    return rejected(7)
+}
+
+fn remaining(deadline: u64) -> u64 {
+    now = sock.now()
+    if now >= deadline { return 0 }
+    return deadline - now
+}
+
+// GET (0), POST (1), HEAD (2), PUT (3), PATCH (4), DELETE (5), OPTIONS (6).
+// POST, PUT and PATCH send the borrowed body prefix. All other methods
+// require count = 0. One monotonic deadline covers the entire exchange.
+fn send(ip: u64, port: u64, ms: u64, method: u64, target: string, body: u8[], count: u64,
+    mut head: u8[], mut data: u8[]) -> Reply {
+    return request(ip, port, ms, method, "", target, false, body, count, mut head, mut data)
+}
+
+// host is an ASCII DNS name without a port, or "" to emit the numeric IP.
+// Advertising gzip leaves the response bytes encoded until explicitly decoded.
+fn request(ip: u64, port: u64, ms: u64, method: u64, host: string, target: string,
+    acceptGzip: bool, body: u8[], count: u64, mut head: u8[], mut data: u8[]) -> Reply {
+    empty = bytes(1)
+    return requestWithHeaders(ip, port, ms, method, host, target, acceptGzip, empty, 0,
+        body, count, mut head, mut data)
+}
+
+// Up to 128 CRLF-terminated application fields without a final blank line.
+// The complete request head must fit 4096 bytes. A single Content-Type
+// replaces the default. The client owns framing and connection settings.
+fn requestWithHeaders(ip: u64, port: u64, ms: u64, method: u64, host: string, target: string,
+    acceptGzip: bool, fields: u8[], fieldBytes: u64, body: u8[], count: u64,
+    mut head: u8[], mut data: u8[]) -> Reply {
+    if count > body.len || ms == 0 || ms > 2147483647 || head.len == 0 { return rejected(1) }
+    outgoing = bytes(4096)
+    n = buildHead(mut outgoing, ip, port, method, host, target, acceptGzip, fields, fieldBytes, count)
+    if n == 0 { return rejected(1) }
+    deadline = sock.now() + ms
+    fd = sock.connect(ip, port, ms)
+    if fd == ~0 { return rejected(2) }
+    reply = exchange(fd, outgoing, n, body, count, deadline, method, mut head, mut data)
+    sock.close(fd)
+    return reply
+}
+
+// Exchange an already validated request on a borrowed byte stream.
+fn exchange(fd: u64, outgoing: u8[], n: u64, body: u8[], count: u64, deadline: u64,
+    method: u64, mut head: u8[], mut data: u8[]) -> Reply {
+    if n == 0 || n > outgoing.len || count > body.len { return rejected(1) }
+    reply = rejected(3)
+    left = remaining(deadline)
+    if left != 0 && sock.send(fd, outgoing, 0, n, left) == n {
+        left = remaining(deadline)
+        if count == 0 || (left != 0 && sock.send(fd, body, 0, count, left) == count) {
+            reply = receive(fd, deadline, method, mut head, mut data)
+        }
+    }
+    return reply
+}

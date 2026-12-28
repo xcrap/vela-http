@@ -121,7 +121,7 @@ This sends `island=S%C3%A3o+Miguel&tag=sea+%26+sky` with the media type
 
 ## Multipart file upload
 
-Use `http.field` for text and `http.file` for a file. libcurl supplies the
+Use `http.field` for text and `http.file` for a file. Vela supplies the
 multipart boundary and Content-Type header. Only the filename appears in
 the file part. The file opens when the transfer starts.
 
@@ -236,8 +236,8 @@ Leave the request body empty. Redirects are disabled for resume.
 ## Select a protocol, proxy and TLS identity
 
 Compose these settings on `q.options` after choosing timeouts. Omit settings
-to keep libcurl's defaults. `http.supportsVersion(name)` checks the linked
-libcurl. A separate command-line curl may support different protocols.
+for the default HTTP/1.1 behavior. `http.supportsVersion(name)` checks
+which protocol names Vela accepts.
 
 ```vela
 import http
@@ -256,9 +256,15 @@ fn main() {
 
 This example expects an HTTPS URL, a CA bundle, a client certificate and
 its matching private key. Use trusted PEM files and an unencrypted key.
-Pass `trust` only for a custom CA and `identity` only for client authentication.
-Certificates and hostnames are always verified. Custom TLS settings require
-HTTPS and use a fresh connection with TLS session caching disabled. The
+By default Vela builds the server's certificate chain using the system
+CA bundle and the intermediates supplied by the peer. Use `trust` or
+`http.defaultTrust(path)?` to replace the roots with your own trusted CAs
+or an exact leaf. Use `identity` for client authentication. The identity
+file should include the leaf followed by any intermediate certificates.
+Set the [certificate policy](README.md#certificate-downloads-and-revocation) before submitting a transfer.
+HTTPS verifies the certificate and hostname on a full handshake. An HTTPS
+proxy uses the same trust bundle but verifies its own hostname separately.
+Client identities are sent only to authenticated HTTPS origins. The
 cookie session binds to its first trust and identity files, including the
 default configuration. Use a separate session when changing identity, or
 finish its jobs and call `http.clearCookies` before reusing it.
@@ -267,7 +273,7 @@ finish its jobs and call `http.clearCookies` before reusing it.
   `"HTTP/3"`. A mismatch fails the transfer. With no version selected,
   `http.responseVersion(raw)` still reports the negotiated protocol,
   including HTTP/1.0 where applicable. Cleartext HTTP/2 uses prior knowledge.
-  HTTP/3 requires direct HTTPS and libcurl with HTTP/3-only support.
+  HTTP/3 requires direct HTTPS and UDP connectivity.
 - `http.proxy(options, url, tunnel)?` uses an explicit HTTP or HTTPS proxy
   even for loopback. Supply only its scheme, host and optional port.
   Credentials in the URL are rejected. Set `tunnel` to `true` for CONNECT
@@ -275,39 +281,31 @@ finish its jobs and call `http.clearCookies` before reusing it.
   response fields stay separate from the origin's headers. An empty proxy
   URL with `false` disables proxies for the request.
 
-### Enable HTTP/3 for a macOS client
+### Use HTTP/3
 
-Run [protocol.vel](examples/protocol.vel) without arguments to print whether
-the linked client supports HTTP/3. On Apple Silicon the system libcurl may
-lack QUIC. If Homebrew curl is installed, use the explicit
-[link manifest](examples/homebrew-curl.link) to select its library.
-Review the path before using a native manifest. The ordinary build continues
-to use the system library.
+Run [protocol.vel](examples/protocol.vel) without arguments to check
+HTTP/3 support. To send a GET to the example server, supply its URL,
+the exact protocol and a trusted certificate file.
 
 ```sh
 ./vela run packages/vela-http/examples/protocol.vel
-./vela run packages/vela-http/examples/protocol.vel --native packages/vela-http/examples/homebrew-curl.link
+./vela run packages/vela-http/examples/protocol.vel -- https://localhost:18443/ HTTP/3 /path/to/ca.pem
 ```
 
-Append `-- URL HTTP/3` to either command for a GET with an exact protocol.
-For a private CA, supply the PEM file as a third argument after the version.
 The example prints the negotiated version, response status and text body.
-
-Run the loopback tests from the repository root. The TLS and QUIC checks
-use OpenSSL and Cargo or a prebuilt Linux transport. They exercise this same
-example against a Vela listener. The HTTP/3 client test skips if the linked
-libcurl lacks HTTP/3.
+Test transfers and independent HTTP/2 and HTTP/3 client workers on loopback.
 
 ```sh
 python3 packages/vela-http/tests/transfer.py
 python3 packages/vela-http/tests/client_ops.py
+python3 packages/vela-http/tests/host_client.py
 ```
 
 ## Check interoperability under concurrent requests
 
 The loopback suite uses curl and a temporary CA to check the protocol on
 both ends, binary downloads, conditional GET and HEAD, and single byte ranges
-over HTTP/1.1, HTTP/2 and HTTP/3. It needs Cargo, OpenSSL and curl with TLS
+over HTTP/1.1, HTTP/2 and HTTP/3. It needs OpenSSL and curl with TLS
 and HTTP/2. Testing HTTP/3 requires curl with HTTP/3. To verify multiplexing,
 two handlers must enter together to open a pipe, and all four requests must
 share one client port. When available, `--parallel-max-host` limits curl

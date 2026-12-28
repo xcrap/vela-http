@@ -1,0 +1,69 @@
+import qupdate
+import sock
+
+fn emit(mut io: u64[], mut out: u8[]) {
+    head = bytes(11)
+    head[0] = 65
+    head[10] = io[8]
+    data = [1,0,0,0]
+    if qupdate.seal(mut io, io[8], mut head, 11, data, 4, mut out) != 31 { fail("protect packet") }
+    io[8] = io[8] + 1
+}
+
+fn read(mut io: u64[], packet: u8[], pn: u64) {
+    info = array(3)
+    out = bytes(4)
+    if qupdate.open(mut io, packet, 31, 9, mut out, mut info) != 4 ||
+        out[0] != 1 || info[0] != pn { fail("packet authentication") }
+    if pn + 1 > io[5] { io[5] = pn + 1 }
+}
+
+fn main() {
+    a = array(4608)
+    b = array(4608)
+    client = bytes(32)
+    server = bytes(32)
+    for i in 0..32 {
+        client[i] = i
+        server[i] = 200 + i
+    }
+    if !qupdate.install(mut a, client, server) || !qupdate.install(mut b, server, client) {
+        fail("initial key installation")
+    }
+    old = bytes(31)
+    emit(mut a, mut old)
+    read(mut b, old, 0)
+    if qupdate.start(mut a) { fail("update before handshake") }
+    a[3436] = 1
+    if qupdate.start(mut a) { fail("update before ACK") }
+    a[3460] = 1
+    emit(mut a, mut old)
+    late = bytes(31)
+    emit(mut a, mut late)
+    if !qupdate.start(mut a) || qupdate.start(mut a) { fail("single update") }
+    fresh = bytes(31)
+    emit(mut a, mut fresh)
+    out = bytes(4)
+    info = array(3)
+    fresh[30] = fresh[30] ^ 1
+    if qupdate.open(mut b, fresh, 31, 9, mut out, mut info) != 0 ||
+        b[3457] != 0 || b[3458] != 0 { fail("unauthenticated update") }
+    fresh[30] = fresh[30] ^ 1
+    read(mut b, fresh, 3)
+    if b[3457] != 1 || b[3458] != 1 { fail("update response") }
+    read(mut b, old, 1)
+    if b[3457] != 1 || b[3458] != 1 { fail("reordered packet rolled back keys") }
+    b[3461] = sock.now()
+    if qupdate.open(mut b, late, 31, 9, mut out, mut info) != 0 { fail("expired read key") }
+    emit(mut b, mut fresh)
+    read(mut a, fresh, 0)
+    if a[3457] != 1 || a[3458] != 1 { fail("simultaneous update") }
+    a[3460] = 1
+    if qupdate.start(mut a) { fail("immediate double update") }
+    a[3464] = sock.now() - 3000
+    b[3465] = 1
+    if !qupdate.start(mut a) { fail("second update") }
+    emit(mut a, mut fresh)
+    read(mut b, fresh, 4)
+    if b[3457] != 2 || b[3458] != 2 { fail("phase wraparound") }
+}

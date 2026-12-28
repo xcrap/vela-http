@@ -4,7 +4,9 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import re
 import runpy
+import select
 import shutil
 import socket
 import ssl
@@ -19,14 +21,19 @@ PROGRAM = r'''
 import http
 import scan
 
-// The transport itself starts threads. A same-named Vela handler must
-// never intercept a call to the system's pthread_create.
+// User handlers may share a name with a system symbol.
 fn pthread_create(req: string) -> Result {
     target = http.target(req)?
     protocol = http.protocol(req)?
     fields = http.addHeader("", "X-Protocol", protocol)?
+    if target == "/qpack" {
+        fields = http.addHeader(fields, "Content-Type", "application/x-vela")?
+    }
     if target == "/error" {
         return failure("private handler details")
+    }
+    if target == "/rotation" {
+        return http.respond(req, 200, "", readFile(arg(1) + ".large")?)
     }
     if target == "/binary" {
         invalid = http.body(req)
@@ -104,6 +111,17 @@ fn listen() -> Result {
 }
 
 fn main() {
+    if arg(2) == "early" || arg(2) == "rotation" {
+        q = http.request("GET", "https://127.0.0.1:" + arg(1) + "/" + arg(2))
+        timeout = 4000
+        if arg(2) == "rotation" { timeout = 10000 }
+        q.options = http.version(http.options(2000, timeout, 0, 0, 0), "HTTP/3")?
+        q.options = http.trust(q.options, arg(3))?
+        q.headers = http.addHeader("", "X-Name", "Pico")?
+        reply = http.response(http.send(q)?)
+        print(text(reply.status) + " " + reply.body)
+        return
+    }
     if arg(2) == "invalid" {
         bad = listen()
         if bad.ok { fail("unexpected TLS listener") }
@@ -124,6 +142,7 @@ fn main() {
         return
     }
     server = listen()?
+    if arg(2) == "retry" { http.quicRetry(server, true)? }
     limit = scan.integer(arg(3), 0)
     writeFile(arg(1), http.port(server)?)?
     http.run(server, 4, u64(limit.value), pthread_create)?
@@ -210,7 +229,7 @@ subjectAltName = DNS:localhost,IP:127.0.0.1
 
 
 class HandlerChecks(unittest.TestCase):
-    """Checking and inspecting a handler never requires Cargo or a listener."""
+    """Handlers are ordinary checked Vela callback arguments."""
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -333,9 +352,11 @@ fn main() { http.run("", 4, 1, routes.handle)? }
         symbols = {item["name"]: item for item in index["symbols"]}
         self.assertEqual(symbols["routes.handle"]["callers"], ["main", "routes.serve"])
         for owner in ("main", "routes.serve"):
-            self.assertIn("http.run", symbols[owner]["builtins"])
-            # Both callbacks are reachable from the call to http.run.
-            self.assertEqual(symbols[owner]["calls"], ["http.streamPolicy", "routes.handle"])
+            self.assertNotIn("http.run", symbols[owner]["builtins"])
+            self.assertEqual(symbols[owner]["calls"], ["http.run", "routes.handle"])
+        self.assertIn("http.hsSupervise", symbols["http.run"]["calls"])
+        self.assertIn("http.workerBudget", symbols["http.run"]["calls"])
+        self.assertIn("http.streamPolicy", symbols["http.hhHeaders"]["calls"])
 
         messages = [
             {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
@@ -365,16 +386,16 @@ fn main() { http.run("", 4, 1, routes.len)? }
         self.assertEqual(route["callers"], ["main"])
 
     def test_invalid_handlers(self):
-        for declaration, handler in [
-            ("", "missing"),
-            ("", "captured"),
-            ("", '"handler"'),
-            ('fn f() -> Result { return success("") }', "f"),
-            ('fn f(req: string, context: string) -> Result { return success(context) }', "f"),
-            ('fn f(req: u64) -> Result { return success("") }', "f"),
-            ('fn f(req: string) -> string { return req }', "f"),
-            ('fn f(req: string) -> Result { return success(req) }', "f(captured)"),
-            ("extern fn f(req: string) -> Result", "f"),
+        for declaration, handler, code in [
+            ("", "missing", "unknown_function"),
+            ("", "captured", "callback_type"),
+            ("", '"handler"', "callback_type"),
+            ('fn f() -> Result { return success("") }', "f", "type_mismatch"),
+            ('fn f(req: string, context: string) -> Result { return success(context) }', "f", "type_mismatch"),
+            ('fn f(req: u64) -> Result { return success("") }', "f", "type_mismatch"),
+            ('fn f(req: string) -> string { return req }', "f", "type_mismatch"),
+            ('fn f(req: string) -> Result { return success(req) }', "f(captured)", "callback_type"),
+            ("extern fn f(req: string) -> Result", "f", "callback_target"),
         ]:
             for prefix in ('    http.run("São", 4, 1, ', '    http.wsHandoff("São", '):
                 with self.subTest(declaration=declaration, handler=handler, prefix=prefix):
@@ -385,19 +406,20 @@ fn main() { http.run("", 4, 1, routes.len)? }
                                            capture_output=True, timeout=90)
                     self.assertEqual(check.returncode, 1, check.stderr)
                     issue = json.loads(check.stdout)
-                    self.assertEqual(issue["code"], "http_handler", issue)
+                    self.assertEqual(issue["code"], code, issue)
                     self.assertEqual(Path(issue["file"]), self.source)
                     self.assertEqual((issue["line"], issue["column"]), (5, len(prefix) + 1))
-                    self.assertIn("string", issue["message"])
-                    self.assertIn("Result", issue["message"])
+                    if code == "unknown_function":
+                        self.assertIn("undefined function 'missing'", issue["message"])
+                    elif code == "callback_target":
+                        self.assertIn("Vela function", issue["message"])
+                    else:
+                        self.assertIn("fn(string) -> Result", issue["message"])
 
 
 class Modern(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        if not (shutil.which("cargo") or os.access(Path.home() / ".cargo/bin/cargo", os.X_OK)
-                or (os.uname().sysname == "Linux" and "VELA_LINUX_HTTP_ARCHIVE" in os.environ)):
-            raise unittest.SkipTest("optional native HTTP transport needs Cargo")
         cls.curl, cls.http3 = find_curl()
         if not cls.curl:
             raise unittest.SkipTest("need a curl build with TLS and HTTP/2")
@@ -427,11 +449,11 @@ class Modern(unittest.TestCase):
         return path.read_text()
 
     @contextmanager
-    def server(self, limit, tls=True):
+    def server(self, limit, tls=True, retry=False):
         with tempfile.TemporaryDirectory(dir=self.work) as temp:
             self.port_file = Path(temp) / "port"
             self.tls = tls
-            cmd = [self.binary, self.port_file, "tls" if tls else "plain", str(limit),
+            cmd = [self.binary, self.port_file, "retry" if retry else "tls" if tls else "plain", str(limit),
                    self.cert, self.key]
             with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
                 try:
@@ -519,6 +541,203 @@ class Modern(unittest.TestCase):
     def test_http2(self):
         self.exercise("2")
 
+    def test_http3_request_before_settings(self):
+        # The Vela client sends SETTINGS and the GET in separate 1-RTT
+        # packets. Relay the GET first and hold the other short-header
+        # packets until the response arrives, including any retransmissions.
+        with self.server(1), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as relay:
+            relay.bind((LOCAL, 0))
+            relay.settimeout(.1)
+            server = (LOCAL, self.port)
+            cmd = [self.binary, str(relay.getsockname()[1]), "early", self.ca]
+            with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as client:
+                try:
+                    deadline = time.monotonic() + 8
+                    peer = None
+                    packets = 0
+                    held = []
+                    while client.poll() is None:
+                        self.assertLess(time.monotonic(), deadline)
+                        try:
+                            data, source = relay.recvfrom(2048)
+                        except TimeoutError:
+                            continue
+                        if source == server:
+                            self.assertIsNotNone(peer)
+                            relay.sendto(data, peer)
+                            continue
+                        peer = source
+                        if not data[0] & 128:
+                            packets += 1
+                            if packets != 2:
+                                held.append(data)
+                                continue
+                        relay.sendto(data, server)
+                    for packet in held:
+                        relay.sendto(packet, server)
+                    body, err = client.communicate(timeout=1)
+                    self.assertGreaterEqual(packets, 2)
+                    self.assertEqual((client.returncode, body), (0, b"200 GET /early Pico \n"), err)
+                finally:
+                    if client.poll() is None:
+                        client.kill()
+
+    def test_http3_nat_rebinding(self):
+        self.rebind(False)
+
+    def test_http3_key_update(self):
+        # More than 1024 packets in flight over one connection exercises
+        # automatic key rotation and the peer's updated acknowledgment.
+        with self.server(1):
+            body = b"key update\n" * 110000
+            Path(str(self.port_file) + ".large").write_bytes(body)
+            client = subprocess.run([self.binary, str(self.port), "rotation", self.ca],
+                                    capture_output=True, timeout=12)
+            self.assertEqual(client.returncode, 0, client.stderr)
+            self.assertTrue(client.stdout == b"200 " + body + b"\n")
+
+    def test_http3_retry(self):
+        with self.server(1, retry=True), socket.socket(type=socket.SOCK_DGRAM) as relay, \
+                socket.socket(type=socket.SOCK_DGRAM) as other:
+            relay.bind((LOCAL, 0))
+            relay.settimeout(3)
+            server = (LOCAL, self.port)
+            cmd = [self.binary, str(relay.getsockname()[1]), "early", self.ca]
+            with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as client:
+                try:
+                    first, peer = relay.recvfrom(2048)
+                    relay.sendto(first, server)
+                    retry, source = relay.recvfrom(2048)
+                    self.assertEqual(source, server)
+                    self.assertEqual(retry[0] >> 4, 15)
+                    self.assertEqual(retry[6:14], first[15:23])
+                    self.assertNotEqual(retry[15:23], first[6:14])
+                    relay.sendto(retry[:-1] + bytes([retry[-1] ^ 1]), peer)
+                    self.assertFalse(select.select([relay], [], [], .03)[0])
+                    relay.sendto(retry, peer)
+                    second, sender = relay.recvfrom(2048)
+                    self.assertEqual(sender, peer)
+                    self.assertEqual(second[6:14], retry[15:23])
+                    self.assertEqual(second[15:23], first[15:23])
+                    self.assertEqual(second[24:24 + second[23]], retry[23:-16])
+                    # The token is bound to the peer port. A corrupted
+                    # copy on the correct port also fails validation.
+                    other.sendto(second, server)
+                    relay.sendto(second[:35] + bytes([second[35] ^ 1]) + second[36:], server)
+                    relay.sendto(retry, peer)
+                    self.assertFalse(select.select([relay, other], [], [], .03)[0])
+                    relay.sendto(second, server)
+                    until = time.monotonic() + 6
+                    while client.poll() is None:
+                        self.assertLess(time.monotonic(), until)
+                        if select.select([relay], [], [], .05)[0]:
+                            packet, sender = relay.recvfrom(2048)
+                            relay.sendto(packet, peer if sender == server else server)
+                    body, err = client.communicate(timeout=1)
+                    self.assertEqual((client.returncode, body), (0, b"200 GET /early Pico \n"), err)
+                finally:
+                    if client.poll() is None:
+                        client.kill()
+
+    def test_http3_client_recovers_stalled_path(self):
+        # Forward the original handshake and SETTINGS. Black-hole the GET
+        # and all retries on that socket. Only the same connection using a
+        # fresh source port and destination CID can complete the transfer.
+        with self.server(1), socket.socket(type=socket.SOCK_DGRAM) as old, \
+                socket.socket(type=socket.SOCK_DGRAM) as new:
+            old.bind((LOCAL, 0))
+            new.bind((LOCAL, 0))
+            server = (LOCAL, self.port)
+            cmd = [self.binary, str(old.getsockname()[1]), "early", self.ca]
+            with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as client:
+                try:
+                    deadline = time.monotonic() + 8
+                    original = replacement = cid = None
+                    dropped = 0
+                    while client.poll() is None:
+                        self.assertLess(time.monotonic(), deadline)
+                        for udp in select.select([old, new], [], [], .05)[0]:
+                            packet, source = udp.recvfrom(2048)
+                            if source == server:
+                                old.sendto(packet, original if udp is old else replacement)
+                            elif original is None:
+                                original = source
+                                old.sendto(packet, server)
+                            elif source == original:
+                                if packet[0] & 128 or cid is None:
+                                    if packet[0] < 128:
+                                        cid = packet[1:9]
+                                    old.sendto(packet, server)
+                                else:
+                                    dropped += 1
+                            else:
+                                self.assertLess(packet[0], 128)
+                                self.assertNotEqual(cid, packet[1:9])
+                                replacement = source
+                                new.sendto(packet, server)
+                    body, err = client.communicate(timeout=1)
+                    self.assertGreaterEqual(dropped, 2)
+                    self.assertIsNotNone(replacement)
+                    self.assertEqual((client.returncode, body), (0, b"200 GET /early Pico \n"), err)
+                finally:
+                    if client.poll() is None:
+                        client.kill()
+
+    def test_http3_return_to_original_path(self):
+        self.rebind(True)
+
+    def rebind(self, return_to_old):
+        # Move the GET to another UDP port after SETTINGS. The relay has
+        # no traffic keys. Only the Vela endpoints can validate this route.
+        with self.server(1), socket.socket(type=socket.SOCK_DGRAM) as old, \
+                socket.socket(type=socket.SOCK_DGRAM) as new:
+            old.bind((LOCAL, 0))
+            new.bind((LOCAL, 0))
+            server = (LOCAL, self.port)
+            cmd = [self.binary, str(old.getsockname()[1]), "early", self.ca]
+            with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as client:
+                try:
+                    deadline = time.monotonic() + 8
+                    peer = None
+                    short = pending = responses = 0
+                    while client.poll() is None:
+                        self.assertLess(time.monotonic(), deadline)
+                        for udp in select.select([old, new], [], [], .05)[0]:
+                            packet, source = udp.recvfrom(2048)
+                            if source != server:
+                                peer = source
+                                if not packet[0] & 128:
+                                    short += 1
+                                if short < 2 or (return_to_old and short > 2):
+                                    old.sendto(packet, server)
+                                else:
+                                    if short == 2:
+                                        # Same CID, invalid authentication. It must not
+                                        # cause a route change or a path probe.
+                                        new.sendto(packet[:-1] + bytes([packet[-1] ^ 1]), server)
+                                        self.assertFalse(select.select([new], [], [], .03)[0])
+                                    pending += len(packet) * 3
+                                    new.sendto(packet, server)
+                            elif udp is new:
+                                if not responses:
+                                    self.assertLessEqual(len(packet), pending)
+                                responses += 1
+                                if not return_to_old:
+                                    old.sendto(packet, peer)
+                            elif return_to_old or short < 2 or len(packet) < 1200:
+                                old.sendto(packet, peer)
+                    body, err = client.communicate(timeout=1)
+                    if return_to_old:
+                        # The candidate never returns a PATH_RESPONSE.
+                        # Only a single bounded probe may arrive there.
+                        self.assertEqual(responses, 1)
+                    else:
+                        self.assertGreaterEqual(responses, 2)
+                    self.assertEqual((client.returncode, body), (0, b"200 GET /early Pico \n"), err)
+                finally:
+                    if client.poll() is None:
+                        client.kill()
+
     def test_http3(self):
         if not self.http3:
             self.skipTest("curl lacks HTTP/3")
@@ -586,9 +805,12 @@ class Modern(unittest.TestCase):
                                  + stream.to_bytes(4, "big") + payload)
 
                 def response(stream, status, on_stall=None):
-                    body = bytearray()
-                    headers = False
-                    credit = window
+                    # A pair of handlers can send HEADERS and DATA in either
+                    # order. Track each stream's credit and completion separately.
+                    streams = (stream,) if isinstance(stream, int) else stream
+                    bodies = {key: bytearray() for key in streams}
+                    headers, finished = set(), set()
+                    credit = dict.fromkeys(streams, window)
                     while True:
                         head = reader.read(9)
                         self.assertEqual(len(head), 9, (stream, status))
@@ -602,31 +824,37 @@ class Modern(unittest.TestCase):
                             send(6, 1, 0, data)  # PING ACK during graceful shutdown
                         if kind == 7:  # graceful GOAWAY may precede the last reply
                             self.assertEqual(data[4:8], bytes(4), data)
-                            self.assertGreaterEqual(int.from_bytes(data[:4], "big"), stream)
+                            self.assertGreaterEqual(int.from_bytes(data[:4], "big"), max(streams))
                         self.assertNotEqual(kind, 3, data)  # RST_STREAM
                         if kind not in (0, 1):
                             continue
-                        self.assertEqual(int.from_bytes(head[5:], "big"), stream)
+                        current = int.from_bytes(head[5:], "big")
+                        self.assertIn(current, streams)
+                        self.assertNotIn(current, finished)
                         if kind == 1:  # HEADERS
-                            self.assertFalse(headers)
+                            self.assertNotIn(current, headers)
                             self.assertTrue(flags & 4)  # END_HEADERS
                             self.assertEqual(h2_status(data), status)
                             if status == 100:
                                 self.assertFalse(flags & 1)  # no END_STREAM
                                 return
-                            headers = True
+                            headers.add(current)
                         else:
-                            self.assertTrue(headers, "DATA before response headers")
-                            self.assertLessEqual(len(data), credit)
-                            credit -= len(data)
-                            body.extend(data)
-                            if credit == 0 and not (flags & 1):
+                            self.assertIn(current, headers, "DATA before response headers")
+                            self.assertLessEqual(len(data), credit[current])
+                            credit[current] -= len(data)
+                            bodies[current].extend(data)
+                            if credit[current] == 0 and not (flags & 1):
                                 if on_stall:
                                     on_stall()
-                                credit = 65535
-                                send(8, 0, stream, credit.to_bytes(4, "big"))  # WINDOW_UPDATE
+                                credit[current] = 65535
+                                send(8, 0, current, credit[current].to_bytes(4, "big"))
                         if flags & 1:
-                            return bytes(body)
+                            finished.add(current)
+                            if len(finished) == len(streams):
+                                if isinstance(stream, int):
+                                    return bytes(bodies[stream])
+                                return {key: bytes(value) for key, value in bodies.items()}
 
                 sock.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
                 # Disable dynamic HPACK and set each stream's initial response window.
@@ -728,43 +956,50 @@ class Modern(unittest.TestCase):
                 self.assertEqual(self.request(version, "/stop"), b"stopped")
 
     def test_multiplexed_handlers(self):
-        help_text = subprocess.check_output([self.curl, "--disable", "--help", "all"], timeout=5)
-        helper = None
-        if b"--parallel-max-host" not in help_text:
-            helper = self.work / "multiplex"
-            prefix = Path(self.curl).parent.parent
-            subprocess.run(["cc", "-I", prefix / "include", "-L", prefix / "lib",
-                            Path(__file__).with_name("multiplex.c"), "-lcurl", "-o", helper],
-                           check=True, timeout=30)
-        for version in (["2", "3"] if self.http3 else ["2"]):
-            with self.subTest(protocol=version), self.server(2):
+        # Both endpoints use the same FIFO. The first cannot finish unless
+        # the second handler runs concurrently on the same connection.
+        with self.subTest(protocol="2"), self.server(2), self.h2_connection() as wire:
+            os.mkfifo(self.port_file.with_suffix(".release"), 0o600)
+            send, response, _ = wire
+            for stream, path in ((1, b"/first"), (3, b"/second")):
+                # Indexed GET and https, followed by literal authority and path.
+                fields = b"\x82\x87\x01\x09localhost\x04" + bytes([len(path)]) + path
+                send(1, 5, stream, fields)
+            self.assertEqual(response((1, 3), 200), {1: b"first", 3: b"second"})
+
+        if self.http3:
+            with self.subTest(protocol="3"), self.server(2):
                 os.mkfifo(self.port_file.with_suffix(".release"), 0o600)
-                # The two sides of the FIFO must run at once on a single
-                # TLS connection. Check the client's connection ID as well.
                 url = f"https://{LOCAL}:{self.port}"
-                if helper:
-                    cmd = [helper, version, url, self.ca]
-                else:
-                    flag = "--http2" if version == "2" else "--http3-only"
-                    cmd = [self.curl, "--disable", "--noproxy", "*", "--silent", "--show-error",
-                           "--parallel", "--parallel-max-host", "1", "--max-time", "8",
-                           "--cacert", self.ca, flag, "--write-out", "%{conn_id} %{http_version} %{http_code}\n"]
-                    for name in ("first", "second"):
-                        cmd.extend(["--output", self.work / name, f"{url}/{name}"])
+                trace = self.work / "streams.trace"
+                cmd = [self.curl, "--disable", "--noproxy", "*", "--silent", "--show-error",
+                       "--parallel", "--parallel-max", "2", "--max-time", "8",
+                       "--trace-ids", "--trace-ascii", trace,
+                       "--cacert", self.ca, "--http3-only", "--write-out",
+                       "%{http_version} %{http_code} %{num_connects}\n"]
+                help_text = subprocess.check_output([self.curl, "--disable", "--help", "all"], timeout=5)
+                if b"--parallel-max-host" in help_text:
+                    cmd.extend(["--parallel-max-host", "1"])
+                for name in ("first", "second"):
+                    cmd.extend(["--output", self.work / name, f"{url}/{name}"])
                 result = subprocess.run(cmd, cwd=self.work, capture_output=True, timeout=12)
-                if helper and result.returncode == 77:
-                    self.skipTest("multiplexing proof requires libcurl 8.2 or newer")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 lines = result.stdout.decode().splitlines()
                 self.assertEqual(len(lines), 2)
-                self.assertEqual(lines[0], lines[1])
-                self.assertRegex(lines[0], rf"^\d+ {version} 200$")
+                for line in lines:
+                    self.assertRegex(line, r"^3 200 [01]$")
+                self.assertEqual(sum(int(line.split()[-1]) for line in lines), 1)
+                # Curl 8.14 can release the connection before --write-out.
+                # Verify both [transfer-connection] IDs during delivery.
+                ids = re.findall(rb"^\[(\d+)-(\d+)\] <= Recv data, [1-9]", trace.read_bytes(), re.M)
+                self.assertEqual(len({transfer for transfer, _ in ids}), 2, ids)
+                self.assertEqual(len({connection for _, connection in ids}), 1, ids)
                 for name in ("first", "second"):
                     self.assertEqual((self.work / name).read_text(), name)
 
     def test_worker_client_isolation_and_cleanup(self):
-        # Repetition beyond the worker count forces reuse of a thread
-        # whose previous request left all its cookie handles open.
+        # Issue more requests than workers. Each handler leaves its cookie
+        # handles open so the next request must get an independent session table.
         with self.server(12, tls=False):
             for _ in range(6):
                 self.assertEqual(self.request("2", "/nested"), b"isolated")

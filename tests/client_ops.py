@@ -1,7 +1,6 @@
 """Loopback tests of public byte buffers, protocol policy, proxies and resume."""
 import base64
 import json
-import os
 from pathlib import Path
 import runpy
 import shutil
@@ -545,11 +544,23 @@ class ClientOps(unittest.TestCase):
         for name in ("field", "file", "statusCode", "responseHeaders", "responseBody",
                      "responseVersion", "queue", "queueBytes", "wait", "readChunk"):
             self.assertEqual(symbols["http." + name]["file"], "@std/http.vel")
-        for name in ("http.queue", "http.queueBytes"):
-            self.assertIn("http.transferDecision", symbols[name]["calls"])
-            self.assertIn("http.resumeDecision", symbols[name]["calls"])
-            self.assertIn("http.clientPolicy", symbols[name]["calls"])
-            self.assertIn("http.clientFields", symbols[name]["calls"])
+        # Submission validates the request. Retry, redirect and resume
+        # decisions run when a worker receives a response.
+        for name in ("queue", "queueBytes"):
+            calls = symbols["http." + name]["calls"]
+            self.assertIn("http.clientFields", calls)
+            self.assertIn("http.clientPlan", calls)
+            self.assertIn("http." + name + "Native", calls)
+            self.assertIn("http.hcQueue", symbols["http." + name + "Native"]["calls"])
+        for name in ("http.hcReceive", "http.hcModern"):
+            self.assertIn("http.hcNext", symbols[name]["calls"])
+            self.assertIn("http.hcValidate", symbols[name]["calls"])
+        self.assertIn("http.transferDecision", symbols["http.hcNext"]["calls"])
+        self.assertIn("http.hcSchedule", symbols["http.hcNext"]["calls"])
+        self.assertIn("http.clientRetryDelay", symbols["http.hcSchedule"]["calls"])
+        self.assertIn("http.keepRedirectField", symbols["http.hcRedirectFields"]["calls"])
+        self.assertIn("http.resumeDecision", symbols["http.hcValidate"]["calls"])
+        self.assertIn("http.clientResponseHead", symbols["http.hcValidate"]["calls"])
         self.assertIn("http.decodeBlob", symbols["http.queue"]["calls"])
         self.assertIn("http.encodeBytes", symbols["http.wait"]["calls"])
         self.assertIn("http.encodeBytes", symbols["http.readChunk"]["calls"])
@@ -617,7 +628,7 @@ class ClientOps(unittest.TestCase):
 
     def test_status_like_trailers_cannot_replace_the_final_head(self):
         self.assertEqual(self.invoke("trailer", arg="HTTP/1.1 404 fake: yes"), ["true"])
-        # Some libcurl versions reject this malformed trailer before the callback.
+        # A malformed trailer may fail the transfer but cannot replace the final head.
         self.assertIn(self.invoke("headPolicy", "/status-trailer"),
                       (["200", "HTTP/1.1", "yes", "true", "ok"], ["rejected"]))
 
@@ -718,8 +729,6 @@ class ClientOps(unittest.TestCase):
     def test_h2_prior_knowledge(self):
         result = subprocess.run([self.exe, "protocol", self.base, "HTTP/2"],
                                 capture_output=True, text=True, timeout=15)
-        if result.stdout == "false\n":
-            self.skipTest("linked libcurl has no HTTP/2 support")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(), ["true", "HTTP/2", "h2"])
 
@@ -788,11 +797,6 @@ class ClientOps(unittest.TestCase):
         self.assertEqual(self.server.requests, [])
 
     def test_exact_tls_versions(self):
-        # macOS can have two libcurl installations with different features.
-        # Exercise the documented Vela build path for the optional QUIC client.
-        if not (shutil.which("cargo") or os.access(Path.home() / ".cargo/bin/cargo", os.X_OK)
-                or (os.uname().sysname == "Linux" and "VELA_LINUX_HTTP_ARCHIVE" in os.environ)):
-            self.skipTest("requires native Vela TLS transport")
         openssl = shutil.which("openssl")
         if not openssl:
             self.skipTest("requires openssl for temporary certificates")
@@ -801,12 +805,9 @@ class ClientOps(unittest.TestCase):
             d = Path(folder)
             examples = ROOT / "packages/vela-http/examples"
             client = d / "client"
-            build = [ROOT / "vela", "build", examples / "protocol.vel"]
-            if os.uname().sysname == "Darwin" and Path("/opt/homebrew/opt/curl/lib/libcurl.dylib").exists():
-                build.extend(["--native", examples / "homebrew-curl.link"])
-            subprocess.run([*build, "-o", client], check=True, timeout=90)
-            if subprocess.check_output([client], timeout=10).strip() != b"true":
-                self.skipTest("linked libcurl has no HTTP/3 support")
+            subprocess.run([ROOT / "vela", "build", examples / "protocol.vel", "-o", client],
+                           check=True, timeout=90)
+            self.assertEqual(subprocess.check_output([client], timeout=10).strip(), b"true")
             modern["certificates"](openssl, d)
             listener = d / "listener.vel"
             listener.write_text("""

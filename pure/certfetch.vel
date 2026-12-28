@@ -1,0 +1,299 @@
+// The certificate controls a URI, never credentials, redirects, cookies,
+// anchors, proxy configuration or an unrestricted connection target.
+import cert
+import certnames
+import client
+import linuxsys
+import resolve
+import sock
+
+fn extension(der: u8[], pos: u64[], issuer: bool) -> cert.Field {
+    none = cert.Field(0, 0)
+    if pos.len < 19 { return none }
+    wrapper = cert.field(der, pos[14], pos[1], 163)
+    list = cert.field(der, wrapper.data, wrapper.end, 48)
+    if wrapper.end == 0 || list.end != wrapper.end { return none }
+    aia = [43,6,1,5,5,7,1,1]
+    cdp = [85,29,31]
+    at = list.data
+    while at < list.end {
+        entry = cert.field(der, at, list.end, 48)
+        oid = cert.field(der, entry.data, entry.end, 6)
+        if entry.end == 0 || oid.end == 0 { return none }
+        n = oid.end - oid.data
+        if (issuer && n == 8 && certnames.equal(der, oid.data, aia, 0, n, false)) ||
+            (!issuer && n == 3 && certnames.equal(der, oid.data, cdp, 0, n, false)) {
+            return cert.field(der, oid.end, entry.end, 4)
+        }
+        at = entry.end
+    }
+    return none
+}
+
+// Advertising an unsupported OCSP location still requires evidence in
+// advertised mode. Malformed access descriptions fail closed as well.
+fn advertisesOCSP(der: u8[], aia: cert.Field) -> bool {
+    if aia.end == 0 { return false }
+    list = cert.field(der, aia.data, aia.end, 48)
+    if list.end != aia.end || list.data == list.end { return true }
+    method = [43,6,1,5,5,7,48,1]
+    at = list.data
+    while at < list.end {
+        entry = cert.field(der, at, list.end, 48)
+        oid = cert.field(der, entry.data, entry.end, 6)
+        if entry.end == 0 || oid.end == 0 || oid.end == entry.end { return true }
+        if oid.end - oid.data == 8 && certnames.equal(der, oid.data, method, 0, 8, false) { return true }
+        at = entry.end
+    }
+    return false
+}
+
+// Select a fullName distribution point (0), OCSP responder (1) or
+// caIssuers (2). A CRL must cover the entire issuer and all reasons.
+fn location(der: u8[], ext: cert.Field, kind: u64, index: u64) -> cert.Field {
+    issuer = kind != 0
+    none = cert.Field(0, 0)
+    items = cert.field(der, ext.data, ext.end, 48)
+    if items.end != ext.end { return none }
+    method = [43,6,1,5,5,7,48,2]
+    method[7] = kind
+    at = items.data
+    seen = 0
+    while at < items.end {
+        item = cert.field(der, at, items.end, 48)
+        if item.end == 0 || item.data == item.end { return none }
+        start = item.end
+        if issuer {
+            oid = cert.field(der, item.data, item.end, 6)
+            if oid.end - oid.data == 8 && certnames.equal(der, oid.data, method, 0, 8, false) {
+                start = oid.end
+            }
+        } else {
+            point = cert.field(der, item.data, item.end, 160)
+            name = cert.field(der, point.data, point.end, 160)
+            if point.end == item.end && name.end == point.end { start = name.data }
+        }
+        while start < item.end {
+            part = cert.field(der, start, item.end, der[start])
+            if part.end == 0 || (issuer && part.end != item.end) { return none }
+            if der[start] == 134 && part.end - part.data <= 2048 &&
+                part.end - part.data > 7 && client.matches(der, part.data, part.data + 7, "http://") {
+                if seen == index { return part }
+                seen = seen + 1
+            }
+            start = part.end
+        }
+        at = item.end
+    }
+    return none
+}
+
+fn publicAddress(ip: u64) -> bool {
+    a = ip >> 24
+    b = (ip >> 16) & 255
+    c = (ip >> 8) & 255
+    if a == 0 || a == 10 || a == 127 || a >= 224 { return false }
+    if (a == 100 && b >= 64 && b < 128) || (a == 169 && b == 254) ||
+        (a == 172 && b >= 16 && b < 32) || (a == 192 && b == 168) { return false }
+    if a == 192 && ((b == 0 && (c == 0 || c == 2)) || (b == 88 && c == 99)) { return false }
+    if a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)) { return false }
+    // Azure platform virtual address and TEST-NET-3.
+    return ip != 0xa83f8110 && !(a == 203 && b == 0 && c == 113)
+}
+
+fn destination(der: u8[], first: u64, last: u64, port: u64, policy: u8[], deadline: u64) -> u64 {
+    addr = bytes(4)
+    if !certnames.dnsName(der, first, last) { return ~0 }
+    ip = 0
+    if certnames.ipv4Range(der, first, last, mut addr, 0) {
+        for i in 0..4 { ip = ip * 256 + addr[i] }
+        if policy[3] == 2 && ip == sock.unpack(policy, 8) &&
+            port == policy[4] + policy[5] * 256 { return ip }
+    } else {
+        resolver = sock.unpack(policy, 16)
+        if policy[3] != 1 || port != 80 || resolver == 0 || der[last - 1] <= '9' { return ~0 }
+        label = first
+        for i in first..last { if der[i] == '.' { label = i + 1 } }
+        if label == first || client.matches(der, label, last, "localhost") ||
+            client.matches(der, label, last, "internal") || client.matches(der, label, last, "local") ||
+            client.matches(der, label, last, "test") || client.matches(der, label, last, "invalid") ||
+            client.matches(der, label, last, "example") || client.matches(der, label, last, "onion") ||
+            client.matches(der, label, last, "arpa") { return ~0 }
+        fd = sock.udp(resolver, 53)
+        if fd == ~0 { return ~0 }
+        host = bytes(253)
+        linuxsys.copy(mut host, 0, der, first, last - first)
+        ip = resolve.exchange(fd, host, last - first, deadline)
+        sock.close(fd)
+    }
+    if policy[3] == 1 && port == 80 && publicAddress(ip) { return ip }
+    return ~0
+}
+
+// Resolve once, filter the final address and connect to that same number.
+// The enclosing path search shares a single fetch budget and deadline.
+fn get(der: u8[], uri: cert.Field, policy: u8[], deadline: u64, mut output: u8[]) -> u64 {
+    empty = bytes(1)
+    return exchange(der, uri, policy, deadline, empty, 0, mut output)
+}
+
+fn exchange(der: u8[], uri: cert.Field, policy: u8[], deadline: u64, body: u8[], count: u64, mut output: u8[]) -> u64 {
+    if count > body.len || count > 512 || uri.end > der.len || uri.end <= uri.data + 7 || uri.end - uri.data > 2048 ||
+        policy.len < 32 || policy[3] == 0 || sock.now() >= deadline { return 0 }
+    first = uri.data + 7
+    last = first
+    while last < uri.end && der[last] != '/' && der[last] != ':' { last = last + 1 }
+    port = 80
+    path = last
+    if path < uri.end && der[path] == ':' {
+        path = path + 1
+        port = 0
+        while path < uri.end && der[path] != '/' {
+            if der[path] < '0' || der[path] > '9' || path - last > 5 { return 0 }
+            port = port * 10 + der[path] - '0'
+            path = path + 1
+        }
+        if port == 0 || port > 65535 { return 0 }
+    }
+    if path == uri.end || der[path] != '/' { return 0 }
+    for i in path..uri.end {
+        if der[i] <= 32 || der[i] >= 127 || der[i] == '#' || der[i] == 92 { return 0 }
+    }
+    ip = destination(der, first, last, port, policy, deadline)
+    if ip == ~0 { return 0 }
+    request = bytes(2560)
+    n = client.put(mut request, 0, "GET ")
+    method = 0
+    if count > 0 {
+        method = 1
+        n = client.put(mut request, 0, "POST ")
+    }
+    if !linuxsys.copy(mut request, n, der, path, uri.end - path) { return 0 }
+    n = client.put(mut request, n + uri.end - path, " HTTP/1.1\r\nHost: ")
+    if !linuxsys.copy(mut request, n, der, first, path - first) { return 0 }
+    n = client.put(mut request, n + path - first, "\r\nAccept-Encoding: identity\r\nConnection: close\r\n")
+    if count > 0 {
+        n = client.put(mut request, n, "Content-Type: application/ocsp-request\r\nAccept: application/ocsp-response\r\nContent-Length: ")
+        n = client.decimal(mut request, n, count)
+        n = client.put(mut request, n, "\r\n")
+    }
+    n = client.put(mut request, n, "\r\n")
+    left = client.remaining(deadline)
+    if left == 0 { return 0 }
+    fd = sock.connect(ip, port, left)
+    if fd == ~0 { return 0 }
+    head = bytes(8192)
+    reply = client.exchange(fd, request, n, body, count, deadline, method, mut head, mut output)
+    sock.close(fd)
+    if reply.error != 0 || reply.status != 200 { return 0 }
+    coding = client.header(reply, head, "content-encoding")
+    if coding.start != 0 && !client.matches(head, coding.start, coding.stop, "identity") { return 0 }
+    return reply.bodyBytes
+}
+
+// RFC 5280 caIssuers accepts a DER certificate or a certs-only CMS
+// ContentInfo. Only the CMS wrapper can use BER indefinite lengths. Walk
+// its fixed schema, consuming end markers at field boundaries, never by
+// scanning certificate bytes for a pair of zeros.
+struct CMSField {
+    data: u64
+    end: u64
+    indefinite: bool
+}
+
+fn cmsField(input: u8[], pos: u64, limit: u64, tag: u64) -> CMSField {
+    bad = CMSField(0, 0, false)
+    if limit > input.len || pos >= limit || limit - pos < 2 || input[pos] != tag { return bad }
+    size = input[pos + 1]
+    at = pos + 2
+    if size == 128 {
+        if (tag & 32) == 0 { return bad }
+        return CMSField(at, limit, true)
+    }
+    if size > 128 {
+        width = size - 128
+        if width == 127 || width > limit - at { return bad }
+        size = 0
+        for i in at..at + width {
+            if size > limit / 256 { return bad }
+            size = size * 256 + input[i]
+        }
+        at = at + width
+    }
+    if size > limit - at { return bad }
+    return CMSField(at, at + size, false)
+}
+
+fn cmsEnd(input: u8[], field: CMSField, pos: u64) -> u64 {
+    if field.data == 0 || pos < field.data || pos > field.end { return 0 }
+    if field.indefinite {
+        if field.end - pos < 2 || input[pos] != 0 || input[pos + 1] != 0 { return 0 }
+        return pos + 2
+    }
+    if pos != field.end { return 0 }
+    return pos
+}
+
+fn cmsType(input: u8[], parent: CMSField, kind: u64) -> u64 {
+    oid = cmsField(input, parent.data, parent.end, 6)
+    expected = [42,134,72,134,247,13,1,7,0]
+    expected[8] = kind
+    if oid.end - oid.data != 9 || !certnames.equal(input, oid.data, expected, 0, 9, false) { return 0 }
+    return oid.end
+}
+
+// Require X.509 Certificate choices, even for unrelated siblings. The
+// path builder verifies each selected certificate and its signature.
+fn certificateEnd(input: u8[], at: u64, limit: u64) -> u64 {
+    outer = cert.field(input, at, limit, 48)
+    body = cert.field(input, outer.data, outer.end, 48)
+    if body.data == body.end { return 0 }
+    algorithm = cert.field(input, body.end, outer.end, 48)
+    if algorithm.data == algorithm.end { return 0 }
+    signature = cert.field(input, algorithm.end, outer.end, 3)
+    if signature.end != outer.end || signature.end - signature.data < 2 || input[signature.data] != 0 { return 0 }
+    return outer.end
+}
+
+// Return zero unless the entire response is well framed. On success
+// offsets[0..count+1] delimit the candidates inside the original response.
+fn issuers(input: u8[], n: u64, mut offsets: u64[]) -> u64 {
+    if n == 0 || n > input.len || n > 16384 || offsets.len < 10 { return 0 }
+    if certificateEnd(input, 0, n) == n {
+        offsets[0] = 0
+        offsets[1] = n
+        return 1
+    }
+    outer = cmsField(input, 0, n, 48)
+    at = cmsType(input, outer, 2) // id-signedData
+    if at == 0 { return 0 }
+    explicit = cmsField(input, at, outer.end, 160)
+    signed = cmsField(input, explicit.data, explicit.end, 48)
+    version = cmsField(input, signed.data, signed.end, 2)
+    if version.end - version.data != 1 || input[version.data] != 1 { return 0 }
+    digests = cmsField(input, version.end, signed.end, 49)
+    at = cmsEnd(input, digests, digests.data)
+    if at == 0 { return 0 }
+    content = cmsField(input, at, signed.end, 48)
+    at = cmsEnd(input, content, cmsType(input, content, 1)) // id-data, absent eContent
+    if at == 0 { return 0 }
+    list = cmsField(input, at, signed.end, 160)
+    at = list.data
+    offsets[0] = at
+    count = 0
+    while at < list.end && input[at] == 48 {
+        if count == 9 { return 0 }
+        at = certificateEnd(input, at, list.end)
+        if at == 0 { return 0 }
+        count = count + 1
+        offsets[count] = at
+    }
+    at = cmsEnd(input, list, at)
+    if count == 0 || at == 0 { return 0 }
+    signers = cmsField(input, at, signed.end, 49)
+    at = cmsEnd(input, signers, signers.data)
+    at = cmsEnd(input, signed, at)
+    at = cmsEnd(input, explicit, at)
+    if cmsEnd(input, outer, at) != n { return 0 }
+    return count
+}

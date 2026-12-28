@@ -1,0 +1,26 @@
+// PORT [METHOD [IP]]. GET / by default, 1 sends a binary POST to /echo.
+import h2client
+import sock
+
+fn run(mut out: u8[]) {
+    fields = bytes(8192)
+    body = [0, 255, 65, 13, 10]
+    port = sock.argNumber(1, 0)
+    method = sock.argNumber(2, 0)
+    ip = sock.argNumber(3, 2130706433)
+    if method > 1 { sock.quit(1) }
+    target = "/"
+    count = 0
+    if method == 1 {
+        target = "/echo"
+        count = body.len
+    }
+    reply = h2client.request(ip, port, "localhost", target, method == 1, body, count, mut fields, mut out)
+    if reply.status == 0 { sock.quit(2) }
+    sock.output(out, 0, reply.bodyBytes)
+}
+
+fn main() {
+    out = bytes(16384)
+    run(mut out)
+}

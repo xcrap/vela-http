@@ -1,0 +1,48 @@
+import sock
+
+fn local6(port: u64) {
+    ip = bytes(16)
+    ip[15] = 1
+    listener = sock.listen6(ip, port)
+    if listener == ~0 { fail("IPv6 listen") }
+    sender = sock.connect6(ip, port, 2000)
+    if sender == ~0 { fail("IPv6 connect") }
+    receiver = sock.accept(listener, 2000)
+    if receiver == ~0 { fail("IPv6 accept") }
+    sock.close(listener)
+    bytesOut = [1, 0, 255]
+    if sock.send(sender, bytesOut, 1, 2, 2000) != 2 { fail("IPv6 send") }
+    sock.close(sender)
+    data = bytes(3)
+    received = 0
+    while received < 2 {
+        n = sock.read(receiver, mut data, 1 + received, 2 - received, 2000)
+        if n == 0 || n > 2 - received { fail("IPv6 read") }
+        received = received + n
+    }
+    sock.close(receiver)
+    if data[1] != 0 || data[2] != 255 { fail("IPv6 payload") }
+}
+
+fn main() {
+    port = sock.argNumber(1, 0)
+    if port != 0 { local6(port) }
+    retry = sock.error() - 1
+    if sock.acceptResult(0 - 103) != retry || sock.acceptResult(0 - 11) != retry ||
+        sock.acceptResult(0 - 4) != retry || sock.acceptResult(0 - 101) != retry {
+        fail("transient accept errors must preserve the listener")
+    }
+    if sock.acceptResult(0 - 9) != sock.error() || sock.acceptResult(3) != 3 {
+        fail("accept result")
+    }
+    if sock.kWait(~0, 0, 60000) != 0 || sock.kWait(4294967297, 1, 60000) != 0 {
+        fail("invalid descriptor polled")
+    }
+    data = bytes(1)
+    if sock.send(1, data, ~0, 1, 1) != ~0 || sock.read(0, mut data, 1, 1, 1) != ~0 {
+        fail("invalid buffer range")
+    }
+    if sock.listen(0) != ~0 || sock.connect(4294967296, 80, 10) != ~0 {
+        fail("invalid socket address")
+    }
+}

@@ -1,0 +1,60 @@
+// Download publication uses a private, exclusive file next to the target.
+// Never truncate a destination while a transfer can still fail.
+fn readPath(path: string, maximum: u64) -> Result<Blob> {
+    fd = linuxsys.osOpen(path, 0)
+    if fd > 2147483647 { return failure("cannot open HTTP input file") }
+    info = bytes(64)
+    if linuxsys.osFileInfo(fd, mut info) != 0 || (sock.unpack(info, 16) & 61440) != 32768 {
+        linuxsys.osClose(fd)
+        return failure("expected a regular HTTP input file")
+    }
+    length = sock.unpack(info, 0)
+    if length > maximum {
+        linuxsys.osClose(fd)
+        return failure("HTTP input file too large")
+    }
+    data = heap(length)
+    part = heap(65536)
+    offset = 0
+    while offset < length {
+        count = length - offset
+        if count > part.len { count = part.len }
+        n = linuxsys.osFileRead(fd, offset, mut part, count)
+        if n != 0 - 4 {
+            if n == 0 || n > count {
+                linuxsys.osClose(fd)
+                return failure("short read from HTTP input file")
+            }
+            linuxsys.copy(mut data, offset, part, 0, n)
+            offset = offset + n
+        }
+    }
+    linuxsys.osClose(fd)
+    return success(freeze(data))
+}
+
+fn atomicWrite(path: string, data: u8[]) -> Result {
+    random = bytes(16)
+    if linuxsys.osRandom(mut random, 0) != random.len { return failure("HTTP temporary filename failed") }
+    temporary = path + ".tmp." + text(sock.unpack(random, 0)) + "." + text(sock.unpack(random, 8))
+    fd = linuxsys.osOpen(temporary, 3)
+    if fd > 2147483647 { return failure("cannot create HTTP download") }
+    offset = 0
+    while offset < data.len {
+        n = linuxsys.osFileWrite(fd, data, offset, data.len - offset)
+        if n != 0 - 4 {
+            if n == 0 || n > data.len - offset {
+                linuxsys.osClose(fd)
+                linuxsys.osUnlink(temporary)
+                return failure("HTTP download write failed")
+            }
+            offset = offset + n
+        }
+    }
+    linuxsys.osClose(fd)
+    if linuxsys.osRename(temporary, path) != 0 {
+        linuxsys.osUnlink(temporary)
+        return failure("HTTP download publication failed")
+    }
+    return success("")
+}

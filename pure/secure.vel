@@ -1,0 +1,108 @@
+// Authenticated clients and servers. These methods require a configured
+// Ed25519 leaf, a trusted SHA-256 pin on the client and a fresh TLS session.
+// There is no plaintext fallback on a failed TLS negotiation.
+import tlsio
+import sock
+import client
+import serve
+import h2client
+import h2
+import ws
+import wsclient
+
+// Own the TCP descriptor for the whole exchange. A failed relay invalidates
+// the result, including an otherwise complete close-delimited response.
+fn request(ip: u64, port: u64, host: string, pin: u8[], method: u64, target: string,
+           fields: u8[], fieldBytes: u64, body: u8[], count: u64, acceptGzip: bool,
+           mut head: u8[], mut data: u8[]) -> client.Reply {
+    if pin.len != 32 || !client.validHost(host) || count > body.len || head.len == 0 {
+        return client.rejected(1)
+    }
+    outgoing = bytes(4096)
+    n = client.httpHead(mut outgoing, ip, port, method, host, target, acceptGzip, fields, fieldBytes, count, 443)
+    if n == 0 { return client.rejected(1) }
+    fd = sock.connect(ip, port, 5000)
+    if fd == ~0 { return client.rejected(2) }
+    channel = tlsio.client(fd, host, "http/1.1", pin)
+    if channel.fd == ~0 {
+        sock.close(fd)
+        return client.rejected(13)
+    }
+    response = client.exchange(channel.fd, outgoing, n, body, count, sock.now() + 10000, method, mut head, mut data)
+    ok = tlsio.finish(channel)
+    sock.close(fd)
+    if !ok { return client.rejected(14) }
+    return response
+}
+
+fn get(ip: u64, port: u64, host: string, pin: u8[], target: string,
+       mut head: u8[], mut data: u8[]) -> client.Reply {
+    empty = bytes(1)
+    return request(ip, port, host, pin, 0, target, empty, 0, empty, 0, false, mut head, mut data)
+}
+
+fn request2(ip: u64, port: u64, host: string, pin: u8[], target: string,
+            post: bool, body: u8[], count: u64, mut fields: u8[], mut out: u8[]) -> h2client.Reply {
+    bad = h2client.Reply(0, 0, 0)
+    if pin.len != 32 || !client.validHost(host) || count > body.len { return bad }
+    encoded = bytes(4608)
+    n = h2client.blockFor(host, port, target, post, count, "https", mut encoded)
+    if n == 0 { return bad }
+    fd = sock.connect(ip, port, 5000)
+    if fd == ~0 { return bad }
+    channel = tlsio.client(fd, host, "h2", pin)
+    if channel.fd == ~0 {
+        sock.close(fd)
+        return bad
+    }
+    result = h2client.exchange(channel.fd, sock.now() + 10000, encoded, n, body, count, mut fields, mut out)
+    ok = tlsio.finish(channel)
+    sock.close(fd)
+    if !ok { return bad }
+    return result
+}
+
+// Server entry points borrow an accepted TCP descriptor. Handlers receive
+// plaintext only after the handshake has completed in both directions.
+fn https(fd: u64, seed: u8[], der: u8[], dn: u64, limit: u64,
+         handle: fn(serve.Request, u8[], u8[], mut u8[]) -> serve.Reply) -> bool {
+    channel = tlsio.server(fd, "http/1.1", seed, der, dn)
+    if channel.fd == ~0 { return false }
+    serve.connection(channel.fd, limit, handle)
+    return tlsio.finish(channel)
+}
+
+fn http2(fd: u64, seed: u8[], der: u8[], dn: u64,
+         handle: fn(h2.Request, u8[], u8[], mut u8[]) -> h2.Reply) -> bool {
+    channel = tlsio.server(fd, "h2", seed, der, dn)
+    if channel.fd == ~0 { return false }
+    result = h2.serveFor(channel.fd, "https", handle)
+    ok = tlsio.finish(channel)
+    return ok && result == 0
+}
+
+fn wss(fd: u64, seed: u8[], der: u8[], dn: u64,
+       handle: fn(u64, u8[], u64, mut u8[]) -> u64) -> bool {
+    channel = tlsio.server(fd, "http/1.1", seed, der, dn)
+    if channel.fd == ~0 { return false }
+    ws.session(channel.fd, handle)
+    return tlsio.finish(channel)
+}
+
+// The caller owns the TCP fd and the returned channel. Call tlsio.finish
+// once after the closing handshake. Preserve the input buffer and pending
+// count across calls to wsclient.receive.
+fn openWebSocket(fd: u64, host: string, port: u64, pin: u8[], path: string,
+                 mut input: u8[], mut pending: u64[]) -> tlsio.Channel {
+    bad = tlsio.Channel(~0, 0)
+    if pending.len == 0 || !client.validHost(host) || pin.len != 32 { return bad }
+    channel = tlsio.client(fd, host, "http/1.1", pin)
+    if channel.fd == ~0 { return bad }
+    n = wsclient.upgrade(channel.fd, host, port, path, mut input)
+    if n == ~0 {
+        tlsio.finish(channel)
+        return bad
+    }
+    pending[0] = n
+    return channel
+}

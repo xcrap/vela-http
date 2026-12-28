@@ -1,0 +1,207 @@
+import multipart
+
+// Copy a literal into a stack buffer and return the offset after it.
+fn put(mut out: u8[], at: u64, value: string) -> u64 {
+    if at > out.len || value.len > out.len - at { fail("test buffer too small") }
+    for i in 0..value.len { out[at + i] = value[i] }
+    return at + value.len
+}
+
+fn same(data: u8[], at: u64, expected: string) -> bool {
+    if at > data.len || expected.len > data.len - at { return false }
+    for i in 0..expected.len {
+        if data[at + i] != expected[i] { return false }
+    }
+    return true
+}
+
+fn scanCode(data: u8[], n: u64, pos: u64, boundary: u8[], bn: u64) -> u64 {
+    info = array(10)
+    return multipart.scan(data, n, pos, boundary, bn, mut info)
+}
+
+fn testBoundary() {
+    raw = bytes(160)
+    boundary = bytes(70)
+    n = put(mut raw, 0, "x: Multipart/Form-Data; charset=UTF-8; Boundary = \"Pico / 7\"")
+    if multipart.formBoundary(raw, 3, n, mut boundary) != 8 || !same(boundary, 0, "Pico / 7") {
+        fail("quoted boundary")
+    }
+    n = put(mut raw, n, "; boundary=again")
+    if multipart.formBoundary(raw, 3, n, mut boundary) != 0 { fail("duplicate boundary") }
+    n = put(mut raw, 0, "multipart/form-data; boundary=broken!")
+    if multipart.formBoundary(raw, 0, n, mut boundary) != 0 { fail("invalid boundary character") }
+    n = put(mut raw, 0, "multipart/form-data; boundary=Short")
+    if multipart.formBoundary(raw, 0, n, mut boundary) != 5 { fail("token boundary") }
+
+    info = array(10)
+    n = put(mut raw, 0, "--Short\r\nContent-Disposition: form-data; name=f\r\n\r\n")
+    value = "xy\r\n--Shorter\r\n--Short--inside"
+    n = put(mut raw, n, value)
+    n = put(mut raw, n, "\r\n--Short--\r\n")
+    if multipart.scan(raw, n, 0, boundary, 5, mut info) != 1 ||
+        info[8] != value.len || !same(raw, info[7], value) { fail("boundary suffix corrupted data") }
+}
+
+fn main() {
+    testBoundary()
+    boundary = bytes(16)
+    bn = put(mut boundary, 0, "vela-7Q9z")
+    title = bytes(8)
+    tn = put(mut title, 0, "title")
+    hello = bytes(8)
+    hn = put(mut hello, 0, "hello")
+    upload = bytes(8)
+    un = put(mut upload, 0, "upload")
+    fname = bytes(8)
+    fnn = put(mut fname, 0, "a.bin")
+    noType = bytes(1)
+    data = [0, 13, 10, 45, 45, 255, 65, 13]
+
+    // Encode a field, a binary file with the default type, then close.
+    out = bytes(512)
+    p = multipart.field(boundary, bn, title, tn, hello, hn, mut out, 0)
+    fieldPart = "--vela-7Q9z\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhello\r\n"
+    if p != fieldPart.len || !same(out, 0, fieldPart) { fail("field bytes") }
+    q = multipart.file(boundary, bn, upload, un, fname, fnn, noType, 0, data, data.len, mut out, p)
+    fileHead = "--vela-7Q9z\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"a.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+    if q != p + fileHead.len + data.len + 2 || !same(out, p, fileHead) { fail("file head bytes") }
+    for i in 0..data.len {
+        if out[p + fileHead.len + i] != data[i] { fail("file data bytes") }
+    }
+    if !same(out, q - 2, "\r\n") { fail("file end bytes") }
+    r = multipart.finish(boundary, bn, mut out, q)
+    if r != q + 15 || !same(out, q, "--vela-7Q9z--\r\n") { fail("finish bytes") }
+
+    // Scan it back: field, file, close.
+    fieldName = "--vela-7Q9z\r\nContent-Disposition: form-data; name=\""
+    beforeFile = "--vela-7Q9z\r\nContent-Disposition: form-data; name=\"upload\"; filename=\""
+    beforeType = "--vela-7Q9z\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"a.bin\"\r\nContent-Type: "
+    info = array(10)
+    s = multipart.scan(out, r, 0, boundary, bn, mut info)
+    if s != 1 { fail("scan field") }
+    if info[0] != fieldName.len || info[1] != 5 || !same(out, info[0], "title") { fail("field name") }
+    if info[2] != 0 || info[3] != 0 || info[4] != 0 || info[5] != 0 || info[6] != 0 { fail("field options") }
+    if info[7] != p - 7 || info[8] != 5 || !same(out, info[7], "hello") { fail("field body") }
+    if info[9] != p { fail("field next") }
+
+    nextPos = info[9]
+    s = multipart.scan(out, r, nextPos, boundary, bn, mut info)
+    if s != 1 { fail("scan file") }
+    if info[0] != p + fieldName.len || info[1] != 6 || !same(out, info[0], "upload") { fail("file name") }
+    if info[4] != 1 || info[2] != p + beforeFile.len || info[3] != 5 || !same(out, info[2], "a.bin") {
+        fail("file filename")
+    }
+    if info[5] != p + beforeType.len || info[6] != 24 || !same(out, info[5], "application/octet-stream") {
+        fail("file type")
+    }
+    if info[7] != p + fileHead.len || info[8] != data.len || info[9] != q { fail("file body offsets") }
+    bodyAt = info[7]
+    for i in 0..data.len {
+        if out[bodyAt + i] != data[i] { fail("file body bytes") }
+    }
+
+    nextPos = info[9]
+    s = multipart.scan(out, r, nextPos, boundary, bn, mut info)
+    if s != 3 || info[9] != r - 2 { fail("scan close") }
+
+    // Truncation. The second delimiter requires its CRLF suffix.
+    cuts = [0, 1, 2, 11, 12, 13, 40, 57, 58, 59, 60, 61, 64, 66, 67, 68, 70, 78]
+    for cut in cuts {
+        if scanCode(out, cut, 0, boundary, bn) != 0 { fail("truncated field") }
+    }
+    if scanCode(out, p + 2 + bn, 0, boundary, bn) != 0 { fail("field at delimiter prefix") }
+    if scanCode(out, p + 3 + bn, 0, boundary, bn) != 0 { fail("field at delimiter CR") }
+    if scanCode(out, p + 4 + bn, 0, boundary, bn) != 1 { fail("field at complete delimiter") }
+    if scanCode(out, p + 1, p, boundary, bn) != 0 || scanCode(out, p + 30, p, boundary, bn) != 0 ||
+        scanCode(out, p + fileHead.len - 1, p, boundary, bn) != 0 ||
+        scanCode(out, p + fileHead.len + 3, p, boundary, bn) != 0 ||
+        scanCode(out, q - 1, p, boundary, bn) != 0 || scanCode(out, q + bn + 1, p, boundary, bn) != 0 {
+        fail("truncated file")
+    }
+    if scanCode(out, q + 3, q, boundary, bn) != 0 || scanCode(out, q + bn + 3, q, boundary, bn) != 0 {
+        fail("truncated close")
+    }
+
+    // Wrong boundaries.
+    other = bytes(16)
+    on = put(mut other, 0, "vela-7Q9y")
+    if scanCode(out, r, 0, other, on) != 2 { fail("wrong boundary") }
+    prefix = bytes(8)
+    pn = put(mut prefix, 0, "vela")
+    if scanCode(out, r, 0, prefix, pn) != 2 { fail("prefix boundary") }
+
+    // Header rules.
+    bad = bytes(256)
+    m = put(mut bad, 0, "--vela-7Q9z\r\nContent-Type: text/plain\r\n\r\nhi\r\n--vela-7Q9z--\r\n")
+    if scanCode(bad, m, 0, boundary, bn) != 2 { fail("missing disposition") }
+    m = put(mut bad, 0, "--vela-7Q9z\r\nContent-Disposition: attachment; name=\"a\"\r\n\r\nhi\r\n--vela-7Q9z--\r\n")
+    if scanCode(bad, m, 0, boundary, bn) != 2 { fail("attachment disposition") }
+    m = put(mut bad, 0, "--vela-7Q9z\r\nContent-Disposition: form-data\r\n\r\nhi\r\n--vela-7Q9z--\r\n")
+    if scanCode(bad, m, 0, boundary, bn) != 2 { fail("disposition without name") }
+    m = put(mut bad, 0, "--vela-7Q9z\r\nBogus\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--vela-7Q9z--\r\n")
+    if scanCode(bad, m, 0, boundary, bn) != 2 { fail("header without colon") }
+    m = put(mut bad, 0, "--vela-7Q9z\r\ncontent-disposition: FORM-DATA; NAME=\"a\"\r\nX-Note: 1\r\n\r\nhi\r\n--vela-7Q9z--\r\n")
+    s = multipart.scan(bad, m, 0, boundary, bn, mut info)
+    if s != 1 || info[1] != 1 || !same(bad, info[0], "a") || info[8] != 2 || !same(bad, info[7], "hi") {
+        fail("case-insensitive headers")
+    }
+    nextPos = info[9]
+    if scanCode(bad, m, nextPos, boundary, bn) != 3 { fail("case-insensitive close") }
+
+    m = put(mut bad, 0, "--vela-7Q9z\r\n")
+    for i in 0..7 { m = put(mut bad, m, "X: 1\r\n") }
+    m = put(mut bad, m, "Content-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--vela-7Q9z--\r\n")
+    if scanCode(bad, m, 0, boundary, bn) != 1 { fail("eight header lines") }
+    m = put(mut bad, 0, "--vela-7Q9z\r\n")
+    for i in 0..8 { m = put(mut bad, m, "X: 1\r\n") }
+    m = put(mut bad, m, "Content-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--vela-7Q9z--\r\n")
+    if scanCode(bad, m, 0, boundary, bn) != 2 { fail("nine header lines") }
+
+    few = array(9)
+    if multipart.scan(out, r, 0, boundary, bn, mut few) != 2 { fail("short info") }
+
+    // Boundary length and characters.
+    small = bytes(256)
+    wide = bytes(80)
+    for i in 0..71 { wide[i] = 'a' }
+    if multipart.field(wide, 71, title, tn, hello, hn, mut small, 0) != 0 { fail("71-byte boundary") }
+    if multipart.finish(wide, 71, mut small, 0) != 0 { fail("71-byte finish") }
+    if scanCode(out, r, 0, wide, 71) != 2 { fail("71-byte scan boundary") }
+    if multipart.field(wide, 70, title, tn, hello, hn, mut small, 0) == 0 { fail("70-byte boundary") }
+    wide[69] = ' '
+    if multipart.field(wide, 70, title, tn, hello, hn, mut small, 0) != 0 { fail("trailing space boundary") }
+
+    // Parameter validation.
+    quoted = bytes(8)
+    qn = put(mut quoted, 0, "a\"b")
+    if multipart.field(boundary, bn, quoted, qn, hello, hn, mut small, 0) != 0 { fail("quoted name") }
+    if multipart.field(boundary, bn, title, 0, hello, hn, mut small, 0) != 0 { fail("empty name") }
+    if multipart.file(boundary, bn, upload, un, quoted, qn, noType, 0, data, data.len, mut small, 0) != 0 {
+        fail("quoted filename")
+    }
+    crlf = [97, 13, 10]
+    if multipart.file(boundary, bn, upload, un, fname, fnn, crlf, 3, data, data.len, mut small, 0) != 0 {
+        fail("CRLF content type")
+    }
+
+    // An explicit content type round-trips.
+    plain = bytes(16)
+    ptn = put(mut plain, 0, "text/plain")
+    t = multipart.file(boundary, bn, upload, un, fname, fnn, plain, ptn, hello, hn, mut small, 0)
+    if t == 0 { fail("explicit type encode") }
+    t = multipart.finish(boundary, bn, mut small, t)
+    s = multipart.scan(small, t, 0, boundary, bn, mut info)
+    if t == 0 || s != 1 || info[6] != 10 || !same(small, info[5], "text/plain") { fail("explicit type scan") }
+
+    // Too little room.
+    tiny = bytes(67)
+    if multipart.field(boundary, bn, title, tn, hello, hn, mut tiny, 0) != 0 { fail("small field output") }
+    if multipart.file(boundary, bn, upload, un, fname, fnn, noType, 0, data, data.len, mut tiny, 0) != 0 {
+        fail("small file output")
+    }
+    if multipart.finish(boundary, bn, mut tiny, 60) != 0 { fail("small finish output") }
+    exact = bytes(68)
+    if multipart.field(boundary, bn, title, tn, hello, hn, mut exact, 0) != 68 { fail("exact field output") }
+    if multipart.field(boundary, bn, title, tn, hello, hn, mut out, 500) != 0 { fail("late position") }
+}

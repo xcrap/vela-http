@@ -1,0 +1,261 @@
+fn hsIncoming(s: u64) -> Result<u64> {
+    fd = sock.acceptResult(linuxsys.osAccept(slotGet(s, 0), 2048 + 524288))
+    if fd == sock.error() - 1 { return success(0) }
+    if sock.socketDescriptor(fd) == sock.error() { return failure("HTTP accept failed") }
+    // Send small flow-control frames immediately. A peer can be waiting
+    // for a WINDOW_UPDATE before it sends its next chunk of an upload.
+    noDelay = bytes(4)
+    noDelay[0] = 1
+    if linuxsys.osSetOption(fd, 6, 1, noDelay) != 0 {
+        sock.close(fd)
+        return failure("cannot configure TCP_NODELAY")
+    }
+    remote = bytes(28)
+    if linuxsys.osPeer(fd, mut remote) != 0 {
+        sock.close(fd)
+        return failure("cannot read HTTP peer address")
+    }
+    id = slotNew(2)
+    if id == 0 {
+        sock.close(fd)
+        return failure("HTTP connection setup failed")
+    }
+    slotPut(id, 7, hsPeerName(remote))
+    stream = hostAcceptFD(s, fd, id)
+    if stream == sock.error() {
+        slotFree(id)
+        hsCount(s, 14)
+        return success(0)
+    }
+    hsAttach(s, id, stream, 0, slotGet(s, 7), 0)
+    hsCount(s, 11)
+    return success(id)
+}
+
+fn hsPollEntry(mut descriptors: u8[], i: u64, fd: u64) {
+    sock.pack(mut descriptors, i * 8, fd + 4294967296, 8)
+}
+
+fn hsPollReady(descriptors: u8[], i: u64) -> bool {
+    return descriptors[8 * i + 6] != 0 || descriptors[8 * i + 7] != 0
+}
+
+// Never read from a dispatched socket. An incomplete upload only consumes
+// one bounded read per pass. New and reused peers join the tail of the list.
+fn hsPoll(key: string, deadline: u64) -> Result {
+    s = hsListener(key)
+    if s == 0 { return failure(hsClosed()) }
+    slotSet(s, 2, 1)
+    first = true
+    concurrent = slotGet(s, 23) != 0
+    // Reserve room for the listener, UDP endpoint and up to 32 live
+    // QUIC peer reports in addition to TCP peers and stream workers.
+    capacity = slotGet(s, 6) + slotGet(s, 23) + 34
+    descriptors = heap(capacity * 8)
+    pending = array(capacity)
+    timeout = bytes(16)
+    while true {
+        now = sock.now()
+        wait = 2147483647
+        if deadline != sock.error() {
+            if now >= deadline {
+                if !first { return success("") }
+                wait = 0
+            } else { wait = deadline - now }
+        }
+        draining = slotGet(s, 25) != 0
+        if draining {
+            if now >= slotGet(s, 26) { return success("") }
+            wait = slotGet(s, 26) - now
+        } else if concurrent && slotGet(s, 20) != 0 {
+            if linuxsys.osDraining() != 0 { return success("") }
+            if wait > 100 { wait = 100 }
+        }
+        first = false
+        used = 0
+        id = slotGet(s, 17)
+        while id != 0 {
+            next = slotGet(id, 11)
+            mode = slotGet(id, 2)
+            if mode == 5 {
+                if draining {
+                    hsDrop(id, true)
+                    return success("")
+                }
+                hsPollEntry(mut descriptors, used, slotGet(id, 4))
+                pending[used] = id
+                used = used + 1
+            } else if mode == 3 {
+                until = slotGet(id, 3)
+                if slotGet(id, 8) == 0 && until <= now {
+                    hhClose(id)
+                    return success("")
+                }
+                hsPollEntry(mut descriptors, used, slotGet(id, 0))
+                pending[used] = id
+                used = used + 1
+                unread = slotBlob(id, 0)
+                if hhComplete(unread) { wait = 0 }
+                if slotGet(id, 8) == 0 && wait > until - now { wait = until - now }
+            } else if mode == 4 {
+                until = slotGet(id, 3)
+                if until <= now {
+                    hhCancel(id, 408)
+                    return success("")
+                }
+                if wait > until - now { wait = until - now }
+            } else if mode == 2 {
+                if hhStream(id) && slotGet(id, 23) == 0 {
+                    if slotGet(id, 12) != 6 {
+                        until = slotGet(id, 24)
+                        if until <= now {
+                            hhCancel(id, 408)
+                            return success("")
+                        }
+                        if wait > until - now { wait = until - now }
+                    }
+                    if hhReady(id) {
+                        hhService(id, 0)
+                        return success("")
+                    }
+                    events = hhEvents(id)
+                    if events != 0 {
+                        hsPollEntry(mut descriptors, used, slotGet(id, 0))
+                        descriptors[8 * used + 4] = events
+                        pending[used] = id
+                        used = used + 1
+                    }
+                } else {
+                    hsPollEntry(mut descriptors, used, slotGet(id, 4))
+                    pending[used] = id
+                    used = used + 1
+                }
+            } else if !draining && mode == 0 {
+                until = slotGet(id, 3)
+                if until <= now { hsReject(id, slotGet(id, 26)) }
+                else {
+                    hsPollEntry(mut descriptors, used, slotGet(id, 0))
+                    pending[used] = id
+                    used = used + 1
+                    unread = slotBlob(id, 0)
+                    if unread.len != 0 { wait = 0 }
+                    if wait > until - now { wait = until - now }
+                }
+            }
+            id = next
+        }
+        count = used
+        if concurrent || (!draining && slotGet(s, 10) < slotGet(s, 6)) {
+            hsPollEntry(mut descriptors, used, slotGet(s, 0))
+            count = count + 1
+        }
+        // Peer reports remain active while draining. Process them before
+        // new Initial packets so finished peers release their slots first.
+        reports = count
+        if concurrent {
+            peer = hqPeers(s)
+            while peer != 0 {
+                if count - reports >= 32 { return failure("QUIC peer table capacity exceeded") }
+                hsPollEntry(mut descriptors, count, slotGet(peer, 0))
+                pending[count] = peer
+                count = count + 1
+                peer = slotGet(peer, 11)
+            }
+        }
+        incoming = count
+        if concurrent && (!draining || hqPeers(s) != 0) && count < 4096 {
+            udp = hostQuicFD(s)
+            if udp != sock.error() {
+                hsPollEntry(mut descriptors, count, udp)
+                count = count + 1
+            }
+        }
+        if count == 0 { return failure("respond to outstanding HTTP requests first") }
+        sock.pack(mut timeout, 0, wait / 1000, 8)
+        sock.pack(mut timeout, 8, wait % 1000 * 1000000, 8)
+        ready = linuxsys.osPollMany(mut descriptors, count, mut timeout)
+        if ready > count && ready != 0 - 4 { return failure("HTTP poll failed") }
+        if ready <= count {
+            for i in reports..incoming {
+                if hsPollReady(descriptors, i) {
+                    slotPut(s, 10, text(pending[i]))
+                    slotSet(s, 31, 2)
+                    return success("")
+                }
+            }
+            if incoming < count && hsPollReady(descriptors, incoming) {
+                slotPut(s, 10, "")
+                slotSet(s, 31, 2)
+                return success("")
+            }
+            if reports > used && hsPollReady(descriptors, used) {
+                if draining || slotGet(s, 10) >= slotGet(s, 6) {
+                    fd = linuxsys.osAccept(slotGet(s, 0), 2048 + 524288)
+                    if fd <= 2147483647 {
+                        if draining {
+                            block = bytes(160)
+                            state = array(1)
+                            state[0] = 503
+                            blank = bytes(1)
+                            n = directWrite(blank, mut block, state, 1)
+                            sock.kWrite(fd, block, 0, n)
+                        }
+                        sock.close(fd)
+                        hsCount(s, 14)
+                    }
+                } else {
+                    fresh = hsIncoming(s)?
+                    if fresh != 0 {
+                        pending[used] = fresh
+                        used = used + 1
+                    }
+                }
+            }
+            for i in 0..used {
+                peerId = pending[i]
+                rest = slotBlob(peerId, 0)
+                if slotGet(peerId, 2) == 5 {
+                    if hsPollReady(descriptors, i) {
+                        hsDrop(peerId, true)
+                        return success("")
+                    }
+                } else if slotGet(peerId, 2) == 3 {
+                    if hhComplete(rest) || hsPollReady(descriptors, i) {
+                        hsRotate(s, peerId)
+                        code = hhRead(peerId)
+                        if code != 0 {
+                            if code != sock.error() { h2.goAway(slotGet(peerId, 0), slotGet(peerId, 5), code) }
+                            hhClose(peerId)
+                        }
+                        return success("")
+                    }
+                } else if slotGet(peerId, 2) == 2 {
+                    if hsPollReady(descriptors, i) {
+                        if hhStream(peerId) && slotGet(peerId, 23) == 0 {
+                            hsRotate(s, peerId)
+                            hhService(peerId, descriptors[8 * i + 6])
+                        } else { hsReap(s, peerId, false) }
+                        return success("")
+                    }
+                } else if (rest.len != 0 || hsPollReady(descriptors, i)) && slotGet(peerId, 3) > sock.now() {
+                    status = hsProgress(peerId)
+                    if status == 1 {
+                        hsCount(s, 12)
+                        hsCount(s, 13)
+                        slotSet(peerId, 2, 1)
+                        return success("hr:" + text(peerId))
+                    }
+                    if status != 0 { hsReject(peerId, status) }
+                }
+            }
+        }
+    }
+    return success("")
+}
+
+fn accept(key: string) -> Result { return hsPoll(key, sock.error()) }
+
+fn acceptFor(key: string, ms: u64) -> Result {
+    if ms > 2147483647 { return failure("HTTP poll duration exceeds 2147483647 ms") }
+    return hsPoll(key, sock.now() + ms)
+}

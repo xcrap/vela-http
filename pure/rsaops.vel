@@ -1,0 +1,373 @@
+// Fixed-width, little-endian 32-bit limbs in u64s. All private operations
+// use the same limb counts for a given public modulus length. No CRT result
+// leaves the signer before a complete public-exponent check.
+import rsader
+import linuxsys
+
+// Slots 0..6 hold n, d, p, q, dP, dQ and qInv. Each has space for 128 limbs
+// plus a carry or six blinding words. Slots 7..15 belong to arithmetic,
+// 16..31 to the four-bit power table and 32..43 to the calling operations.
+fn slot(i: u64) -> u64 { return i * 136 }
+
+fn clearWords(mut w: u64[], at: u64, len: u64) {
+    for i in 0..len { w[at + i] = 0 }
+}
+
+fn copyWords(mut w: u64[], out: u64, a: u64, len: u64) {
+    for i in 0..len { w[out + i] = w[a + i] }
+}
+
+fn readWords(mut w: u64[], out: u64, len: u64, data: u8[], start: u64, size: u64) {
+    clearWords(mut w, out, len)
+    for i in 0..size {
+        pos = out + (i >> 2)
+        w[pos] = w[pos] | (data[start + size - 1 - i] << ((i & 3) * 8))
+    }
+}
+
+fn writeWords(w: u64[], at: u64, mut out: u8[], size: u64) {
+    for i in 0..size { out[size - 1 - i] = (w[at + (i >> 2)] >> ((i & 3) * 8)) & 255 }
+}
+
+fn same(w: u64[], a: u64, b: u64, len: u64) -> bool {
+    different = 0
+    for i in 0..len { different = different | (w[a + i] ^ w[b + i]) }
+    return different == 0
+}
+
+fn below(w: u64[], a: u64, b: u64, len: u64) -> bool {
+    borrow = 0
+    for i in 0..len { borrow = (w[a + i] - w[b + i] - borrow) >> 63 }
+    return borrow == 1
+}
+
+fn isOne(w: u64[], at: u64, len: u64) -> bool {
+    bad = w[at] ^ 1
+    for i in 1..len { bad = bad | w[at + i] }
+    return bad == 0
+}
+
+// out = a*b in 2*len limbs. out is distinct from a and b.
+fn product(mut w: u64[], out: u64, a: u64, b: u64, len: u64) {
+    clearWords(mut w, out, len * 2)
+    for i in 0..len {
+        x = w[a + i]
+        carry = 0
+        for j in 0..len {
+            pos = out + i + j
+            v = w[pos] + x * w[b + j] + carry
+            w[pos] = v & 0xffffffff
+            carry = v >> 32
+        }
+        w[out + i + len] = carry
+    }
+}
+
+// Reduce a value below 2m. high is the carry above the low len words.
+// The masked assignment also allows out == a.
+fn once(mut w: u64[], out: u64, a: u64, high: u64, m: u64, len: u64) {
+    tmp = slot(7)
+    borrow = 0
+    for i in 0..len {
+        v = w[a + i] - w[m + i] - borrow
+        w[tmp + i] = v & 0xffffffff
+        borrow = v >> 63
+    }
+    take = 0 - (high | (1 - borrow))
+    for i in 0..len { w[out + i] = w[a + i] ^ (take & (w[a + i] ^ w[tmp + i])) }
+}
+
+fn double(mut w: u64[], out: u64, bit: u64, m: u64, len: u64) {
+    carry = bit
+    for i in 0..len {
+        v = w[out + i] * 2 + carry
+        w[out + i] = v & 0xffffffff
+        carry = v >> 32
+    }
+    once(mut w, out, out, carry, m, len)
+}
+
+// Fixed-count remainder, including even moduli p-1 and q-1.
+fn reduce(mut w: u64[], out: u64, a: u64, count: u64, m: u64, len: u64) {
+    clearWords(mut w, out, len)
+    for i in 0..count {
+        word = w[a + count - 1 - i]
+        for j in 0..32 { double(mut w, out, (word >> (31 - j)) & 1, m, len) }
+    }
+}
+
+fn subtract(mut w: u64[], out: u64, a: u64, b: u64, m: u64, len: u64) {
+    borrow = 0
+    for i in 0..len {
+        v = w[a + i] - w[b + i] - borrow
+        w[out + i] = v & 0xffffffff
+        borrow = v >> 63
+    }
+    mask = 0 - borrow
+    carry = 0
+    for i in 0..len {
+        v = w[out + i] + (w[m + i] & mask) + carry
+        w[out + i] = v & 0xffffffff
+        carry = v >> 32
+    }
+}
+
+// Prepare -m[0]^-1 mod 2^32, 1, R mod m and R^2 mod m, where R is
+// 2^(32*len). All moduli used here are odd and greater than one.
+fn setup(mut w: u64[], m: u64, len: u64) {
+    inv = w[m]
+    for i in 0..5 { inv = (inv * (2 - w[m] * inv)) & 0xffffffff }
+    w[m + len] = (0 - inv) & 0xffffffff
+    clearWords(mut w, slot(9), len)
+    w[slot(9)] = 1
+    copyWords(mut w, slot(10), slot(9), len)
+    for i in 0..len * 32 { double(mut w, slot(10), 0, m, len) }
+    copyWords(mut w, slot(11), slot(10), len)
+    for i in 0..len * 32 { double(mut w, slot(11), 0, m, len) }
+}
+
+// Coarsely integrated operand scanning Montgomery product. Each multiply
+// and two addends fit one u64. The extra words track row overflow until
+// the shift. Both input slots are consumed before writing the result.
+fn mont(mut w: u64[], out: u64, a: u64, b: u64, m: u64, len: u64) {
+    t = slot(8)
+    factor = w[m + len]
+    clearWords(mut w, t, len + 1)
+    for i in 0..len {
+        x = w[b + i]
+        carry = 0
+        for j in 0..len {
+            v = w[t + j] + w[a + j] * x + carry
+            w[t + j] = v & 0xffffffff
+            carry = v >> 32
+        }
+        high = w[t + len] + carry
+        q = (w[t] * factor) & 0xffffffff
+        carry = (w[t] + q * w[m]) >> 32
+        for j in 1..len {
+            v = w[t + j] + q * w[m + j] + carry
+            w[t + j - 1] = v & 0xffffffff
+            carry = v >> 32
+        }
+        v = high + carry
+        w[t + len - 1] = v & 0xffffffff
+        w[t + len] = v >> 32
+    }
+    once(mut w, out, t, w[t + len], m, len)
+}
+
+// Only the public exponent controls these branches. Input and output
+// are in Montgomery form.
+fn publicPower(mut w: u64[], out: u64, base: u64, e: u64, m: u64, len: u64) {
+    x = slot(12)
+    copyWords(mut w, x, base, len)
+    copyWords(mut w, out, slot(10), len)
+    bits = e
+    while bits != 0 {
+        if (bits & 1) != 0 { mont(mut w, out, out, x, m, len) }
+        bits = bits >> 1
+        if bits != 0 { mont(mut w, x, x, x, m, len) }
+    }
+}
+
+fn publicResult(mut w: u64[], out: u64, a: u64, e: u64, len: u64) -> bool {
+    if !below(w, a, slot(0), len) { return false }
+    setup(mut w, slot(0), len)
+    mont(mut w, out, a, slot(11), slot(0), len)
+    publicPower(mut w, out, out, e, slot(0), len)
+    mont(mut w, out, out, slot(9), slot(0), len)
+    return true
+}
+
+fn recover(key: u8[], signature: u8[], size: u64, mut em: u8[]) -> bool {
+    if size == 0 || size != rsader.width(key) || size > signature.len || size > em.len { return false }
+    len = (size + 7) / 8 * 2
+    w = array(1768)
+    readWords(mut w, slot(0), len, key, 8, size)
+    readWords(mut w, slot(1), len, signature, 0, size)
+    if !publicResult(mut w, slot(2), slot(1), rsader.exponent(key), len) { return false }
+    writeWords(w, slot(2), mut em, size)
+    return true
+}
+
+// Validate all supplied CRT fields, including those that could otherwise
+// be ignored by a signer using only d. The public exponent e is one limb.
+fn checkPrime(mut w: u64[], m: u64, dp: u64, e: u64, len: u64) -> bool {
+    order = slot(32)
+    value = slot(33)
+    residue = slot(34)
+    copyWords(mut w, order, m, len)
+    w[order] = w[order] - 1
+    reduce(mut w, residue, slot(1), len * 2, order, len)
+    if !same(w, residue, dp, len) { return false }
+    carry = 0
+    for i in 0..len {
+        v = w[dp + i] * e + carry
+        w[value + i] = v & 0xffffffff
+        carry = v >> 32
+    }
+    w[value + len] = carry
+    reduce(mut w, residue, value, len + 1, order, len)
+    return isOne(w, residue, len)
+}
+
+fn loadPrivate(mut w: u64[], key: u8[], der: u8[], parts: u64[], size: u64, len: u64) -> bool {
+    readWords(mut w, slot(0), 2 * len, key, 8, size)
+    readWords(mut w, slot(1), 2 * len, der, parts[0], parts[1])
+    for i in 1..6 {
+        readWords(mut w, slot(1 + i), len, der, parts[i * 2], parts[i * 2 + 1])
+    }
+    p = slot(2)
+    q = slot(3)
+    qi = slot(6)
+    if (w[p] & w[q] & 1) != 1 || !below(w, slot(1), slot(0), len * 2) ||
+        !below(w, qi, p, len) { return false }
+    product(mut w, slot(32), p, q, len)
+    if !same(w, slot(0), slot(32), 2 * len) { return false }
+    product(mut w, slot(32), qi, q, len)
+    reduce(mut w, slot(33), slot(32), 2 * len, p, len)
+    e = rsader.exponent(key)
+    return isOne(w, slot(33), len) && checkPrime(mut w, p, slot(4), e, len) &&
+        checkPrime(mut w, q, slot(5), e, len)
+}
+
+fn validate(key: u8[], der: u8[], parts: u64[]) -> bool {
+    size = rsader.width(key)
+    if size == 0 { return false }
+    w = array(4760)
+    ok = loadPrivate(mut w, key, der, parts, size, (size + 7) / 8)
+    clearWords(mut w, 0, w.len)
+    return ok
+}
+
+// Blind an exponent x modulo an odd prime m with x + r*(m - 1), using
+// a fresh 192-bit r. Since x < m - 1, len + 6 limbs always suffice.
+fn blindExponent(mut w: u64[], d: u64, m: u64, len: u64, random: u8[], at: u64) {
+    order = slot(13)
+    noise = slot(14)
+    exp = slot(15)
+    copyWords(mut w, order, m, len)
+    w[order] = w[order] - 1
+    readWords(mut w, noise, 6, random, at, 24)
+    copyWords(mut w, exp, d, len)
+    clearWords(mut w, exp + len, 6)
+    for i in 0..6 {
+        carry = 0
+        for j in 0..len {
+            pos = exp + i + j
+            v = w[order + j] * w[noise + i] + w[pos] + carry
+            w[pos] = v & 0xffffffff
+            carry = v >> 32
+        }
+        w[exp + i + len] = carry
+    }
+}
+
+// Fixed-window private exponentiation in Montgomery form. Scan all sixteen
+// powers for every nibble without using the exponent as an address.
+fn privatePower(mut w: u64[], out: u64, base: u64, m: u64, len: u64) {
+    copyWords(mut w, slot(16), slot(10), len)
+    copyWords(mut w, slot(17), base, len)
+    for i in 2..16 { mont(mut w, slot(16 + i), slot(15 + i), base, m, len) }
+    copyWords(mut w, out, slot(10), len)
+    selected = slot(12)
+    for i in 0..len + 6 {
+        word = w[slot(15) + len + 5 - i]
+        for j in 0..8 {
+            for k in 0..4 { mont(mut w, out, out, out, m, len) }
+            digit = (word >> (28 - j * 4)) & 15
+            clearWords(mut w, selected, len)
+            for k in 0..16 {
+                mask = ((digit ^ k) - 1) >> 63
+                mask = 0 - mask
+                row = slot(16 + k)
+                for t in 0..len { w[selected + t] = w[selected + t] | (w[row + t] & mask) }
+            }
+            mont(mut w, out, out, selected, m, len)
+        }
+    }
+}
+
+// Independent blinding for each CRT factor. Reduce double-width random
+// input to r, sign x * r^e, then remove r with r^(m-2). Blind the two
+// exponents separately and check the inverse before using it.
+fn signPrime(mut w: u64[], out: u64, m: u64, dp: u64, e: u64, len: u64, random: u8[], at: u64) -> bool {
+    setup(mut w, m, len)
+    raw = slot(32)
+    r = slot(33)
+    x = slot(34)
+    tmp = slot(35)
+    inv = slot(36)
+    readWords(mut w, raw, 2 * len, random, at, 8 * len)
+    reduce(mut w, r, raw, 2 * len, m, len)
+    mont(mut w, r, r, slot(11), m, len)
+    publicPower(mut w, tmp, r, e, m, len)
+    reduce(mut w, x, slot(37), 2 * len, m, len)
+    mont(mut w, x, x, slot(11), m, len)
+    mont(mut w, x, x, tmp, m, len)
+    blindExponent(mut w, dp, m, len, random, at + 8 * len)
+    privatePower(mut w, out, x, m, len)
+    copyWords(mut w, tmp, m, len)
+    borrow = 2
+    for i in 0..len {
+        v = w[tmp + i] - borrow
+        w[tmp + i] = v & 0xffffffff
+        borrow = v >> 63
+    }
+    blindExponent(mut w, tmp, m, len, random, at + 8 * len + 24)
+    privatePower(mut w, inv, r, m, len)
+    mont(mut w, tmp, r, inv, m, len)
+    if !same(w, tmp, slot(10), len) { return false }
+    mont(mut w, out, out, inv, m, len)
+    mont(mut w, out, out, slot(9), m, len)
+    return true
+}
+
+// RSASP1, RFC 8017 section 5.2.1. Combine sQ + q * ((sP - sQ) qInv mod p).
+fn crt(mut w: u64[], key: u8[], em: u8[], size: u64, len: u64, random: u8[]) -> bool {
+    p = slot(2)
+    q = slot(3)
+    e = rsader.exponent(key)
+    sp = slot(38)
+    sq = slot(39)
+    h = slot(40)
+    signature = slot(41)
+    readWords(mut w, slot(37), 2 * len, em, 0, size)
+    if !below(w, slot(37), slot(0), 2 * len) ||
+        !signPrime(mut w, sq, q, slot(5), e, len, random, 0) ||
+        !signPrime(mut w, sp, p, slot(4), e, len, random, 8 * len + 48) { return false }
+    // Montgomery constants for p remain active from the second call.
+    reduce(mut w, h, sq, len, p, len)
+    subtract(mut w, h, sp, h, p, len)
+    mont(mut w, h, h, slot(11), p, len)
+    mont(mut w, h, h, slot(6), p, len)
+    product(mut w, signature, q, h, len)
+    carry = 0
+    for i in 0..len {
+        v = w[signature + i] + w[sq + i] + carry
+        w[signature + i] = v & 0xffffffff
+        carry = v >> 32
+    }
+    for i in len..2 * len {
+        v = w[signature + i] + carry
+        w[signature + i] = v & 0xffffffff
+        carry = v >> 32
+    }
+    return carry == 0 && publicResult(mut w, slot(42), signature, e, 2 * len) &&
+        same(w, slot(42), slot(37), len * 2)
+}
+
+fn applyPrivate(key: u8[], der: u8[], parts: u64[], em: u8[], mut out: u8[]) -> bool {
+    size = rsader.width(key)
+    if size == 0 || size > em.len || size > out.len { return false }
+    len = (size + 7) / 8
+    w = array(5984)
+    random = heap(len * 16 + 96)
+    ok = loadPrivate(mut w, key, der, parts, size, len) &&
+        linuxsys.osRandom(mut random, 0) == random.len &&
+        crt(mut w, key, em, size, len, random)
+    if ok { writeWords(w, slot(41), mut out, size) }
+    clearWords(mut w, 0, w.len)
+    for i in 0..random.len { random[i] = 0 }
+    return ok
+}

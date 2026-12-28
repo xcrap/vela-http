@@ -1,0 +1,73 @@
+// Optional interop mode consumes fixed-size test fixtures produced by an
+// independent implementation. This program emits no key or message material.
+import sock
+import cert
+import x25519
+import ed25519
+import sha256
+import sha512
+import gcm
+
+fn equals(a: u8[], b: u8[], n: u64) -> bool {
+    if n > a.len || n > b.len { return false }
+    d = 0
+    for i in 0..n { d = d | (a[i] ^ b[i]) }
+    return d == 0
+}
+
+fn fixture() {
+    seed = bytes(32)
+    peer = bytes(32)
+    expected = bytes(32)
+    point = bytes(32)
+    if !cert.readExact(mut seed, 32) || !cert.readExact(mut peer, 32) ||
+        !cert.readExact(mut expected, 32) { fail("missing X25519 fixture") }
+    if !x25519.exchange(seed, peer, mut point) || !equals(point, expected, 32) { fail("X25519 agreement") }
+    size = bytes(2)
+    if !cert.readExact(mut size, 2) { fail("missing length") }
+    n = size[0] * 256 + size[1]
+    message = heap(n)
+    if !cert.readExact(mut message, n) { fail("missing data") }
+    want = bytes(64)
+    digest = bytes(64)
+    if !cert.readExact(mut want, 32) || !sha256.hash(message, n, mut digest) ||
+        !equals(digest, want, 32) { fail("SHA-256 digest") }
+    if !cert.readExact(mut want, 64) || !sha512.hash(message, n, mut digest) ||
+        !equals(digest, want, 64) { fail("SHA-512 digest") }
+    if !cert.readExact(mut seed, 32) || !cert.readExact(mut expected, 32) ||
+        !cert.readExact(mut want, 64) { fail("missing Ed25519 fixture") }
+    if !ed25519.publicKey(seed, mut point) || !equals(point, expected, 32) { fail("Ed25519 public key") }
+    if !ed25519.sign(seed, message, n, mut digest) || !equals(digest, want, 64) { fail("Ed25519 signature") }
+    if !ed25519.verify(expected, message, n, want) { fail("verify independent Ed25519 signature") }
+    want[0] = want[0] ^ 1
+    if ed25519.verify(expected, message, n, want) { fail("modified signature accepted") }
+    aad = bytes(13)
+    key = bytes(16)
+    iv = bytes(12)
+    wire = heap(n + 16)
+    encoded = heap(n + 16)
+    plain = heap(n)
+    if !cert.readExact(mut key, 16) || !cert.readExact(mut iv, 12) || !cert.readExact(mut aad, 13) ||
+        !cert.readExact(mut wire, n + 16) { fail("missing GCM fixture") }
+    if !gcm.seal(key, iv, aad, 13, message, n, mut encoded) ||
+        !equals(encoded, wire, n + 16) { fail("AES-GCM ciphertext or tag") }
+    if !gcm.open(key, iv, aad, 13, wire, n + 16, mut plain) ||
+        !equals(plain, message, n) { fail("AES-GCM plaintext") }
+}
+
+fn main() {
+    count = sock.argNumber(1, 0)
+    if count > 128 { fail("too many fixtures") }
+    if count == 0 {
+        // Check a deterministic local fixture even without a test driver.
+        generator = bytes(32)
+        generator[0] = 9
+        seed = bytes(32)
+        pub = bytes(32)
+        sig = bytes(64)
+        if !x25519.exchange(seed, generator, mut pub) { fail("base point") }
+        if !ed25519.publicKey(seed, mut pub) || !ed25519.sign(seed, generator, 32, mut sig) ||
+            !ed25519.verify(pub, generator, 32, sig) { fail("signature round trip") }
+    }
+    for i in 0..count { fixture() }
+}

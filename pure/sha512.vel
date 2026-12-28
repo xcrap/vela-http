@@ -1,0 +1,212 @@
+// SHA-512 (FIPS 180-4 sections 4.1.3, 4.2.3, 5.1.2, 5.3.5 and 6.4).
+//
+// hash borrows the first n bytes of input and writes the 64-byte
+// big-endian digest at out[0..64]. It returns false without writing
+// anything when n exceeds input.len or out holds fewer than 64 bytes.
+//
+// Full 128-byte blocks are compressed directly from input. The tail is
+// copied into a local 256-byte buffer and padded with 0x80, zero bytes and
+// the 128-bit big-endian message length in bits, which gives one block
+// when at most 111 bytes remain and two blocks otherwise.
+//
+// Every word is a u64 and all additions wrap modulo 2^64 as the standard
+// requires. The rounds use no data-dependent table index or branch. Only
+// the public length n selects the number of blocks.
+
+fn hash(input: u8[], n: u64, mut out: u8[]) -> bool {
+    if n > input.len || out.len < 64 { return false }
+    k = array(80)
+    if !roundConstants(mut k) { return false }
+    h = array(8)
+    if !initialState(mut h) { return false }
+    w = array(80)
+
+    full = n >> 7
+    for b in 0..full {
+        compress(input, b * 128, k, mut w, mut h)
+    }
+
+    base = full * 128
+    rest = n - base
+    tail = bytes(256)
+    for i in 0..rest { tail[i] = input[base + i] }
+    tail[rest] = 128
+    blocks = 1
+    if rest >= 112 { blocks = 2 }
+    end = blocks * 128
+    start = rest + 1
+    for i in start..end { tail[i] = 0 }
+
+    // Bit length 8n as a 128-bit big-endian integer.
+    high = n >> 61
+    low = n << 3
+    for i in 0..8 {
+        shift = (7 - i) * 8
+        tail[end - 16 + i] = (high >> shift) & 255
+        tail[end - 8 + i] = (low >> shift) & 255
+    }
+    for b in 0..blocks {
+        compress(tail, b * 128, k, mut w, mut h)
+    }
+
+    for i in 0..64 {
+        out[i] = (h[i >> 3] >> ((7 - (i & 7)) * 8)) & 255
+    }
+    return true
+}
+
+// Rotate a 64-bit word right by r, for 1 <= r <= 63.
+fn rotr(x: u64, r: u64) -> u64 {
+    return (x >> r) | (x << (64 - r))
+}
+
+// One application of the compression function to the 128-byte block at
+// data[at..at + 128]. The caller supplies the schedule storage w.
+fn compress(data: u8[], at: u64, k: u64[], mut w: u64[], mut h: u64[]) {
+    for t in 0..16 {
+        p = at + t * 8
+        v = 0
+        for j in 0..8 { v = (v << 8) | data[p + j] }
+        w[t] = v
+    }
+    for t in 16..80 {
+        x = w[t - 15]
+        y = w[t - 2]
+        small0 = rotr(x, 1) ^ rotr(x, 8) ^ (x >> 7)
+        small1 = rotr(y, 19) ^ rotr(y, 61) ^ (y >> 6)
+        w[t] = small1 + w[t - 7] + small0 + w[t - 16]
+    }
+
+    a = h[0]
+    b = h[1]
+    c = h[2]
+    d = h[3]
+    e = h[4]
+    f = h[5]
+    g = h[6]
+    hh = h[7]
+    for t in 0..80 {
+        big1 = rotr(e, 14) ^ rotr(e, 18) ^ rotr(e, 41)
+        choose = g ^ (e & (f ^ g))
+        t1 = hh + big1 + choose + k[t] + w[t]
+        big0 = rotr(a, 28) ^ rotr(a, 34) ^ rotr(a, 39)
+        majority = (a & b) | (c & (a | b))
+        t2 = big0 + majority
+        hh = g
+        g = f
+        f = e
+        e = d + t1
+        d = c
+        c = b
+        b = a
+        a = t1 + t2
+    }
+    h[0] = h[0] + a
+    h[1] = h[1] + b
+    h[2] = h[2] + c
+    h[3] = h[3] + d
+    h[4] = h[4] + e
+    h[5] = h[5] + f
+    h[6] = h[6] + g
+    h[7] = h[7] + hh
+}
+
+// H(0) for SHA-512, FIPS 180-4 section 5.3.5.
+fn initialState(mut h: u64[]) -> bool {
+    if h.len < 8 { return false }
+    h[0] = 0x6a09e667f3bcc908
+    h[1] = 0xbb67ae8584caa73b
+    h[2] = 0x3c6ef372fe94f82b
+    h[3] = 0xa54ff53a5f1d36f1
+    h[4] = 0x510e527fade682d1
+    h[5] = 0x9b05688c2b3e6c1f
+    h[6] = 0x1f83d9abfb41bd6b
+    h[7] = 0x5be0cd19137e2179
+    return true
+}
+
+// K0..K79 for SHA-512, FIPS 180-4 section 4.2.3.
+fn roundConstants(mut k: u64[]) -> bool {
+    if k.len < 80 { return false }
+    k[0] = 0x428a2f98d728ae22
+    k[1] = 0x7137449123ef65cd
+    k[2] = 0xb5c0fbcfec4d3b2f
+    k[3] = 0xe9b5dba58189dbbc
+    k[4] = 0x3956c25bf348b538
+    k[5] = 0x59f111f1b605d019
+    k[6] = 0x923f82a4af194f9b
+    k[7] = 0xab1c5ed5da6d8118
+    k[8] = 0xd807aa98a3030242
+    k[9] = 0x12835b0145706fbe
+    k[10] = 0x243185be4ee4b28c
+    k[11] = 0x550c7dc3d5ffb4e2
+    k[12] = 0x72be5d74f27b896f
+    k[13] = 0x80deb1fe3b1696b1
+    k[14] = 0x9bdc06a725c71235
+    k[15] = 0xc19bf174cf692694
+    k[16] = 0xe49b69c19ef14ad2
+    k[17] = 0xefbe4786384f25e3
+    k[18] = 0x0fc19dc68b8cd5b5
+    k[19] = 0x240ca1cc77ac9c65
+    k[20] = 0x2de92c6f592b0275
+    k[21] = 0x4a7484aa6ea6e483
+    k[22] = 0x5cb0a9dcbd41fbd4
+    k[23] = 0x76f988da831153b5
+    k[24] = 0x983e5152ee66dfab
+    k[25] = 0xa831c66d2db43210
+    k[26] = 0xb00327c898fb213f
+    k[27] = 0xbf597fc7beef0ee4
+    k[28] = 0xc6e00bf33da88fc2
+    k[29] = 0xd5a79147930aa725
+    k[30] = 0x06ca6351e003826f
+    k[31] = 0x142929670a0e6e70
+    k[32] = 0x27b70a8546d22ffc
+    k[33] = 0x2e1b21385c26c926
+    k[34] = 0x4d2c6dfc5ac42aed
+    k[35] = 0x53380d139d95b3df
+    k[36] = 0x650a73548baf63de
+    k[37] = 0x766a0abb3c77b2a8
+    k[38] = 0x81c2c92e47edaee6
+    k[39] = 0x92722c851482353b
+    k[40] = 0xa2bfe8a14cf10364
+    k[41] = 0xa81a664bbc423001
+    k[42] = 0xc24b8b70d0f89791
+    k[43] = 0xc76c51a30654be30
+    k[44] = 0xd192e819d6ef5218
+    k[45] = 0xd69906245565a910
+    k[46] = 0xf40e35855771202a
+    k[47] = 0x106aa07032bbd1b8
+    k[48] = 0x19a4c116b8d2d0c8
+    k[49] = 0x1e376c085141ab53
+    k[50] = 0x2748774cdf8eeb99
+    k[51] = 0x34b0bcb5e19b48a8
+    k[52] = 0x391c0cb3c5c95a63
+    k[53] = 0x4ed8aa4ae3418acb
+    k[54] = 0x5b9cca4f7763e373
+    k[55] = 0x682e6ff3d6b2b8a3
+    k[56] = 0x748f82ee5defb2fc
+    k[57] = 0x78a5636f43172f60
+    k[58] = 0x84c87814a1f0ab72
+    k[59] = 0x8cc702081a6439ec
+    k[60] = 0x90befffa23631e28
+    k[61] = 0xa4506cebde82bde9
+    k[62] = 0xbef9a3f7b2c67915
+    k[63] = 0xc67178f2e372532b
+    k[64] = 0xca273eceea26619c
+    k[65] = 0xd186b8c721c0c207
+    k[66] = 0xeada7dd6cde0eb1e
+    k[67] = 0xf57d4f7fee6ed178
+    k[68] = 0x06f067aa72176fba
+    k[69] = 0x0a637dc5a2c898a6
+    k[70] = 0x113f9804bef90dae
+    k[71] = 0x1b710b35131c471b
+    k[72] = 0x28db77f523047d84
+    k[73] = 0x32caab7b40c72493
+    k[74] = 0x3c9ebe0a15c9bebc
+    k[75] = 0x431d67c49c100d4c
+    k[76] = 0x4cc5d4becb3e42b6
+    k[77] = 0x597f299cfc657e2a
+    k[78] = 0x5fcb6fab3ad6faec
+    k[79] = 0x6c44198c4a475817
+    return true
+}

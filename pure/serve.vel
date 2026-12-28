@@ -1,0 +1,600 @@
+// A serial, bounded HTTP/1 listener. Each invocation lends its handler the
+// metadata (headers followed by trailers), decoded request body and a fresh
+// reply buffer. The spans below are half-open offsets, never borrowed pointers.
+import sock
+import http
+import gzip
+
+struct Request {
+    methodEnd: u64
+    targetEnd: u64
+    headers: u64
+    headEnd: u64
+    tailEnd: u64
+    bodyLen: u64
+    version11: bool
+    keep: bool
+}
+
+struct Span {
+    start: u64
+    stop: u64
+}
+
+// The response buffer starts with 'fields' bytes of CRLF-terminated header
+// lines followed by 'length' bytes of opaque payload. Framing is automatic.
+struct Reply {
+    status: u64
+    fields: u64
+    length: u64
+}
+
+fn method(req: Request, raw: u8[], name: string) -> bool {
+    return http.wireMatches(raw, 0, req.methodEnd, name, false)
+}
+
+fn path(req: Request, raw: u8[], name: string) -> bool {
+    if req.methodEnd >= req.targetEnd || req.targetEnd > raw.len { return false }
+    i = req.methodEnd + 1
+    while i < req.targetEnd && raw[i] != '?' { i = i + 1 }
+    return http.wireMatches(raw, req.methodEnd + 1, i, name, false)
+}
+
+// Use a lowercase name. An absent field has start == 0.
+fn lookup(raw: u8[], start: u64, stop: u64, name: string) -> Span {
+    if stop > raw.len { return Span(0, 0) }
+    i = start
+    while i < stop {
+        end = http.wireLine(raw, i)
+        if end == i || end + 2 > stop { return Span(0, 0) }
+        field = http.wireField(raw, i, end)
+        if field.value == 0 { return Span(0, 0) }
+        if http.wireNamed(raw, field, name) { return Span(field.value, field.stop) }
+        i = end + 2
+    }
+    return Span(0, 0)
+}
+
+fn header(req: Request, raw: u8[], name: string) -> Span {
+    return lookup(raw, req.headers, req.headEnd, name)
+}
+
+// A singleton field is unavailable if the sender supplied multiple values.
+fn uniqueHeader(req: Request, raw: u8[], name: string) -> Span {
+    f = header(req, raw, name)
+    if f.start == 0 { return f }
+    next = http.wireLine(raw, f.stop) + 2
+    duplicate = lookup(raw, next, req.headEnd, name)
+    if duplicate.start != 0 { return Span(0, 0) }
+    return f
+}
+
+fn trailer(req: Request, raw: u8[], name: string) -> Span {
+    return lookup(raw, req.headEnd, req.tailEnd, name)
+}
+
+fn put(mut out: u8[], start: u64, value: string) -> u64 {
+    return http.wireLiteral(mut out, start, value)
+}
+
+fn copy(mut out: u8[], start: u64, data: u8[], first: u64, stop: u64) -> u64 {
+    if first > stop || stop > data.len || start > out.len || stop - first > out.len - start {
+        return out.len + 1
+    }
+    for i in first..stop { out[start + (i - first)] = data[i] }
+    return start + (stop - first)
+}
+
+fn plain(mut out: u8[], status: u64, message: string) -> Reply {
+    fields = put(mut out, 0, "Content-Type: text/plain; charset=utf-8\r\n")
+    end = put(mut out, fields, message)
+    return Reply(status, fields, end - fields)
+}
+
+// Parse a q-value in thousandths, directly on the borrowed request bytes.
+// Malformed weights never promote a coding the client intended to exclude.
+fn quality(raw: u8[], start: u64, end: u64) -> u64 {
+    if start > end || end > raw.len || end - start < 3 ||
+        !http.wireMatches(raw, start, start + 2, "q=", true) { return 0 }
+    whole = raw[start + 2]
+    if whole != '0' && whole != '1' { return 0 }
+    q = (whole - '0') * 1000
+    i = start + 3
+    if i == end { return q }
+    if raw[i] != '.' || end - i > 4 { return 0 }
+    scale = 100
+    i = i + 1
+    while i < end {
+        if raw[i] < '0' || raw[i] > '9' { return 0 }
+        q = q + (raw[i] - '0') * scale
+        scale = scale / 10
+        i = i + 1
+    }
+    if q > 1000 { return 0 }
+    return q
+}
+
+// 1001 distinguishes an omitted coding from an explicit zero. Repeated
+// fields form one list, with the first matching item in wire order winning.
+fn weight(req: Request, raw: u8[], coding: string) -> u64 {
+    next = req.headers
+    while next < req.headEnd {
+        f = lookup(raw, next, req.headEnd, "accept-encoding")
+        if f.start == 0 { return 1001 }
+        i = f.start
+        while i < f.stop {
+            first = http.wireSkipSpace(raw, i, f.stop)
+            comma = http.wsUntil(raw, first, f.stop, ',')
+            end = http.wsTrim(raw, first, comma)
+            semi = http.wsUntil(raw, first, end, ';')
+            if http.wireMatches(raw, first, http.wsTrim(raw, first, semi), coding, true) {
+                if semi == end { return 1000 }
+                return quality(raw, http.wireSkipSpace(raw, semi + 1, end), end)
+            }
+            i = comma + 1
+        }
+        next = http.wireLine(raw, f.stop) + 2
+    }
+    return 1001
+}
+
+// Negotiate a complete binary representation. Only a successful encode
+// gets Content-Encoding. HEAD computes the same length as GET, then the
+// ordinary response writer suppresses the payload.
+fn gzipReply(req: Request, raw: u8[], body: u8[], size: u64, mut out: u8[]) -> Reply {
+    fields = put(mut out, 0, "Vary: Accept-Encoding\r\n")
+    if size > body.len || fields > out.len { return Reply(500, 0, 0) }
+    star = weight(req, raw, "*")
+    identity = weight(req, raw, "identity")
+    coding = weight(req, raw, "gzip")
+    if coding == 1001 { coding = star }
+    if coding == 1001 { coding = 0 }
+    if identity == 1001 && star == 0 { identity = 0 }
+    if coding == 0 && identity == 0 { return Reply(406, fields, 0) }
+    fields = put(mut out, fields, "Content-Type: application/octet-stream\r\n")
+    if coding > 0 && (identity == 1001 || coding >= identity) {
+        packed = bytes(16384)
+        n = gzip.encode(body, size, mut packed)
+        if n == 0 { return Reply(500, 0, 0) }
+        fields = put(mut out, fields, "Content-Encoding: gzip\r\n")
+        if copy(mut out, fields, packed, 0, n) > out.len { return Reply(500, 0, 0) }
+        return Reply(200, fields, n)
+    }
+    if copy(mut out, fields, body, 0, size) > out.len { return Reply(500, 0, 0) }
+    return Reply(200, fields, size)
+}
+
+// Error 1 closes after a response. Error 2 is a disconnect between requests.
+// Larger values are final HTTP error statuses.
+struct Cursor {
+    first: u64
+    last: u64
+    used: u64
+    error: u64
+    deadline: u64
+}
+
+fn problem(input: Cursor, status: u64) -> Cursor {
+    c = input
+    c.error = status
+    return c
+}
+
+fn waitTime(deadline: u64) -> u64 {
+    now = sock.now()
+    if now >= deadline { return 0 }
+    return deadline - now
+}
+
+// Read through CRLFCRLF (phase 0) or CRLF (phase 2). Phase 4 requires an
+// immediate CRLF. Keep any unread bytes for the next field, body, or request.
+fn section(fd: u64, mut cache: u8[], input: Cursor, mut out: u8[], start: u64, limit: u64, phase: u64) -> Cursor {
+    c = input
+    if limit > out.len { return problem(c, 431) }
+    c.used = start
+    matched = 0
+    while c.used < limit {
+        if c.first == c.last {
+            wait = waitTime(c.deadline)
+            if wait == 0 { return problem(c, 408) }
+            n = sock.read(fd, mut cache, 0, cache.len, wait)
+            if n == 0 || n > cache.len {
+                if phase == 0 && c.used == start { return problem(c, 2) }
+                if n == 0 { return problem(c, 400) }
+                return problem(c, 408)
+            }
+            c.first = 0
+            c.last = n
+        }
+        stop = c.last
+        if stop - c.first > limit - c.used { stop = c.first + (limit - c.used) }
+        boundary = http.wireBoundary(cache, c.first, stop, matched, phase)
+        if boundary.end == 0 { return problem(c, 400) }
+        c.used = copy(mut out, c.used, cache, c.first, boundary.end)
+        c.first = boundary.end
+        matched = boundary.matched
+        if boundary.complete { return c }
+    }
+    return problem(c, 431)
+}
+
+fn payload(fd: u64, cache: u8[], input: Cursor, mut body: u8[], start: u64, size: u64) -> Cursor {
+    c = input
+    if start > body.len || size > body.len - start { return problem(c, 413) }
+    n = c.last - c.first
+    if n > size { n = size }
+    c.used = copy(mut body, start, cache, c.first, c.first + n)
+    c.first = c.first + n
+    while c.used < start + size {
+        wait = waitTime(c.deadline)
+        if wait == 0 { return problem(c, 408) }
+        left = start + size - c.used
+        received = sock.read(fd, mut body, c.used, left, wait)
+        if received == 0 { return problem(c, 400) }
+        if received > left { return problem(c, 408) }
+        c.used = c.used + received
+    }
+    return c
+}
+
+// The listener binds IPv4 loopback. A Host field can still name an IPv6
+// authority. Check it here without relying on a platform address parser.
+fn ipv4Tail(raw: u8[], start: u64, stop: u64) -> bool {
+    i = start
+    for part in 0..4 {
+        first = i
+        n = 0
+        while i < stop && raw[i] >= '0' && raw[i] <= '9' {
+            n = n * 10 + raw[i] - '0'
+            if n > 255 || (i != first && raw[first] == '0') { return false }
+            i = i + 1
+        }
+        if i == first { return false }
+        if part == 3 { return i == stop }
+        if i == stop || raw[i] != '.' { return false }
+        i = i + 1
+    }
+    return false
+}
+
+fn ipv6(raw: u8[], start: u64, stop: u64) -> bool {
+    if start >= stop || stop > raw.len || stop - start > 45 { return false }
+    i = start
+    compressed = false
+    if raw[i] == ':' {
+        if i + 1 == stop || raw[i + 1] != ':' { return false }
+        compressed = true
+        i = i + 2
+    }
+    groups = 0
+    while i < stop {
+        first = i
+        while i < stop && http.wireHex(raw[i]) < 16 { i = i + 1 }
+        if i == first || i - first > 4 { return false }
+        if i < stop && raw[i] == '.' {
+            if !ipv4Tail(raw, first, stop) { return false }
+            groups = groups + 2
+            i = stop
+        } else {
+            groups = groups + 1
+            if i < stop {
+                if raw[i] != ':' || i + 1 == stop { return false }
+                i = i + 1
+                if raw[i] == ':' {
+                    if compressed { return false }
+                    compressed = true
+                    i = i + 1
+                }
+            }
+        }
+    }
+    if compressed { return groups < 8 }
+    return groups == 8
+}
+
+fn validHost(raw: u8[], first: u64, stop: u64) -> bool {
+    if first >= stop || stop > raw.len { return false }
+    i = first
+    if raw[i] == '[' {
+        while i < stop && raw[i] != ']' { i = i + 1 }
+        if i == stop || !ipv6(raw, first + 1, i) { return false }
+        i = i + 1
+    } else {
+        while i < stop && raw[i] != ':' {
+            c = http.lowerByte(raw[i])
+            if !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') &&
+                c != '-' && c != '.' && c != '_' { return false }
+            i = i + 1
+        }
+        if i == first || i - first > 254 { return false }
+    }
+    if i == stop { return true }
+    if raw[i] != ':' { return false }
+    i = i + 1
+    if i == stop { return false }
+    port = 0
+    while i < stop {
+        if raw[i] < '0' || raw[i] > '9' { return false }
+        port = port * 10 + raw[i] - '0'
+        if port > 65535 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+struct Plan {
+    error: u64
+    count: u64
+    size: u64
+    chunked: bool
+    expect: bool
+    keep: bool
+}
+
+fn rejected(code: u64) -> Plan { return Plan(code, 0, 0, false, false, false) }
+
+fn preflight(req: Request, raw: u8[], limit: u64) -> Plan {
+    if method(req, raw, "CONNECT") { return rejected(501) }
+    if raw[req.methodEnd + 1] != '/' && !(method(req, raw, "OPTIONS") &&
+        http.wireMatches(raw, req.methodEnd + 1, req.targetEnd, "*", false)) { return rejected(400) }
+    plan = Plan(0, 0, 0, false, false, req.keep)
+    host = false
+    sized = false
+    i = req.headers
+    while i < req.headEnd {
+        end = http.wireLine(raw, i)
+        if end == i {
+            if end + 2 != req.headEnd || (req.version11 && !host) { return rejected(400) }
+            return plan
+        }
+        if plan.count == 100 { return rejected(431) }
+        f = http.wireField(raw, i, end)
+        if f.value == 0 { return rejected(400) }
+        plan.count = plan.count + 1
+        if http.wireNamed(raw, f, "host") {
+            if host || !validHost(raw, f.value, f.stop) { return rejected(400) }
+            host = true
+        } else if http.wireNamed(raw, f, "connection") {
+            if http.wireClose(raw, f) { plan.keep = false }
+        } else if http.wireNamed(raw, f, "content-length") {
+            if sized || plan.chunked || f.value == f.stop { return rejected(400) }
+            sized = true
+            for j in f.value..f.stop {
+                if raw[j] < '0' || raw[j] > '9' { return rejected(400) }
+                plan.size = plan.size * 10 + raw[j] - '0'
+                if plan.size > limit { return rejected(413) }
+            }
+        } else if http.wireNamed(raw, f, "transfer-encoding") {
+            if sized || plan.chunked || !req.version11 ||
+                !http.wireMatches(raw, f.value, f.stop, "chunked", true) { return rejected(400) }
+            plan.chunked = true
+        } else if http.wireNamed(raw, f, "expect") {
+            if plan.expect || !http.wireMatches(raw, f.value, f.stop, "100-continue", true) {
+                return rejected(417)
+            }
+            plan.expect = true
+        }
+        i = end + 2
+    }
+    return rejected(400)
+}
+
+// Chunk extensions may contain semicolons and escaped quotes. The line
+// buffer is fixed, so always stop at the current line's exact length.
+fn extensions(raw: u8[], start: u64, stop: u64) -> bool {
+    i = start
+    while i < stop {
+        i = http.wireSkipSpace(raw, i, stop)
+        if i == stop || raw[i] != ';' { return false }
+        first = http.wireSkipSpace(raw, i + 1, stop)
+        i = http.wireTokenEnd(raw, first, stop)
+        if i == first { return false }
+        eq = http.wireSkipSpace(raw, i, stop)
+        if eq < stop && raw[eq] == '=' {
+            i = http.wireSkipSpace(raw, eq + 1, stop)
+            if i == stop { return false }
+            if raw[i] == 34 {
+                i = i + 1
+                while i < stop && raw[i] != 34 {
+                    if raw[i] == 92 {
+                        i = i + 1
+                        if i == stop { return false }
+                    }
+                    if (raw[i] < 32 && raw[i] != 9) || raw[i] == 127 { return false }
+                    i = i + 1
+                }
+                if i == stop { return false }
+                i = i + 1
+            } else {
+                value = i
+                i = http.wireTokenEnd(raw, i, stop)
+                if i == value { return false }
+            }
+        }
+    }
+    return true
+}
+
+fn chunks(fd: u64, mut cache: u8[], input: Cursor, mut body: u8[]) -> Cursor {
+    line = bytes(2048)
+    c = input
+    total = 0
+    overhead = 0
+    while overhead < 65536 {
+        c = section(fd, mut cache, c, mut line, 0, line.len, 2)
+        if c.error != 0 { return c }
+        overhead = overhead + c.used
+        if overhead > 65536 { return problem(c, 413) }
+        end = c.used - 2
+        n = 0
+        i = 0
+        while i < end && http.wireHex(line[i]) < 16 {
+            if i == 16 { return problem(c, 400) }
+            n = n * 16 + http.wireHex(line[i])
+            i = i + 1
+        }
+        if i == 0 || !extensions(line, i, end) { return problem(c, 400) }
+        if n == 0 {
+            c.used = total
+            return c
+        }
+        c = payload(fd, cache, c, mut body, total, n)
+        if c.error != 0 { return c }
+        total = c.used
+        c = section(fd, mut cache, c, mut line, 0, 2, 4)
+        if c.error != 0 { return c }
+        overhead = overhead + 2
+    }
+    return problem(c, 413)
+}
+
+fn trailers(fd: u64, mut cache: u8[], input: Cursor, mut raw: u8[], start: u64, fields: u64) -> Cursor {
+    c = input
+    i = start
+    count = fields
+    while i < start + 8192 {
+        c = section(fd, mut cache, c, mut raw, i, start + 8192, 2)
+        if c.error != 0 || c.used == i + 2 { return c }
+        if count >= 100 { return problem(c, 431) }
+        f = http.wireField(raw, i, c.used - 2)
+        if f.value == 0 || http.forbiddenTrailer(raw, f) { return problem(c, 400) }
+        i = c.used
+        count = count + 1
+    }
+    return problem(c, 431)
+}
+
+fn control(fd: u64, status: u64) -> bool {
+    out = bytes(160)
+    n = http.wireStatus(mut out, status, true)
+    if status != 100 { n = put(mut out, n, "Connection: close\r\nContent-Length: 0\r\n") }
+    n = put(mut out, n, "\r\n")
+    return n <= out.len && sock.send(fd, out, 0, n, 5000) == n
+}
+
+fn validReply(reply: Reply, out: u8[]) -> bool {
+    if reply.status < 200 || reply.status > 599 || reply.fields > 8192 ||
+        reply.fields > out.len || reply.length > out.len - reply.fields { return false }
+    if (reply.status == 204 || reply.status == 205 || reply.status == 304) &&
+        reply.length != 0 { return false }
+    i = 0
+    count = 0
+    while i < reply.fields {
+        end = http.wireLine(out, i)
+        if end + 2 > reply.fields || count >= 100 { return false }
+        f = http.wireField(out, i, end)
+        if f.value == 0 || http.wireFraming(out, f) { return false }
+        count = count + 1
+        i = end + 2
+    }
+    return true
+}
+
+fn respond(fd: u64, req: Request, raw: u8[], reply: Reply, out: u8[]) -> bool {
+    if !validReply(reply, out) {
+        control(fd, 500)
+        return false
+    }
+    head = bytes(8448)
+    n = http.wireStatus(mut head, reply.status, req.version11)
+    n = copy(mut head, n, out, 0, reply.fields)
+    if reply.status != 204 && reply.status != 304 {
+        n = put(mut head, n, "Content-Length: ")
+        n = http.wireNumber(mut head, n, reply.length, 10)
+        n = put(mut head, n, "\r\n")
+    }
+    if req.keep { n = put(mut head, n, "Connection: keep-alive\r\n\r\n") }
+    else { n = put(mut head, n, "Connection: close\r\n\r\n") }
+    if n > head.len || sock.send(fd, head, 0, n, 5000) != n { return false }
+    if method(req, raw, "HEAD") || reply.length == 0 { return true }
+    return sock.send(fd, out, reply.fields, reply.length, 5000) == reply.length
+}
+
+fn dispatch(fd: u64, req: Request, raw: u8[], body: u8[],
+            handle: fn(Request, u8[], u8[], mut u8[]) -> Reply) -> bool {
+    out = bytes(16384)
+    reply = handle(req, raw, body, mut out)
+    return respond(fd, req, raw, reply, out)
+}
+
+fn receive(fd: u64, mut cache: u8[], input: Cursor, mut raw: u8[], request: Request,
+           handle: fn(Request, u8[], u8[], mut u8[]) -> Reply) -> Cursor {
+    body = bytes(16384)
+    req = request
+    plan = preflight(req, raw, body.len)
+    if plan.error != 0 { return problem(input, plan.error) }
+    req.keep = plan.keep
+    if req.version11 && plan.expect && (plan.chunked || plan.size > 0) {
+        if !control(fd, 100) { return problem(input, 1) }
+    }
+    c = input
+    if plan.chunked { c = chunks(fd, mut cache, c, mut body) }
+    else { c = payload(fd, cache, c, mut body, 0, plan.size) }
+    if c.error != 0 { return c }
+    req.bodyLen = c.used
+    if plan.chunked {
+        c = trailers(fd, mut cache, c, mut raw, req.headEnd, plan.count)
+        if c.error != 0 { return c }
+        req.tailEnd = c.used
+    }
+    if !dispatch(fd, req, raw, body, handle) || !req.keep { return problem(c, 1) }
+    return c
+}
+
+fn request(fd: u64, mut cache: u8[], input: Cursor, keep: bool,
+           handle: fn(Request, u8[], u8[], mut u8[]) -> Reply) -> Cursor {
+    raw = bytes(16384)
+    c = section(fd, mut cache, input, mut raw, 0, 8192, 0)
+    if c.error != 0 { return c }
+    line = http.requestLine(raw)
+    if line.end == 0 { return problem(c, 400) }
+    req = Request(line.methodEnd, line.targetEnd, line.end + 2, c.used, c.used, 0,
+                  line.version11, keep && line.version11)
+    return receive(fd, mut cache, c, mut raw, req, handle)
+}
+
+// Serve up to limit requests on one borrowed, connected descriptor. The caller
+// closes it. An idle disconnect does not spend the request budget.
+fn connection(fd: u64, limit: u64, handle: fn(Request, u8[], u8[], mut u8[]) -> Reply) -> u64 {
+    cache = bytes(8192)
+    c = Cursor(0, 0, 0, 0, 0)
+    count = 0
+    while count < limit && count < 100 {
+        c.deadline = sock.now() + 5000
+        c = request(fd, mut cache, c, count + 1 < limit && count < 99, handle)
+        if c.error == 2 { return count }
+        count = count + 1
+        if c.error != 0 {
+            if c.error >= 400 { control(fd, c.error) }
+            return count
+        }
+    }
+    return count
+}
+
+// A zero request limit runs until the listener fails. The listener and all
+// accepted sockets belong to this call. One connection runs at a time.
+// Return the served request count or sock.error() on a listener failure.
+fn run(port: u64, limit: u64, handle: fn(Request, u8[], u8[], mut u8[]) -> Reply) -> u64 {
+    if limit == sock.error() { return sock.error() }
+    listener = sock.listen(port)
+    if listener == sock.error() { return sock.error() }
+    served = 0
+    while limit == 0 || served < limit {
+        started = sock.now()
+        fd = sock.accept(listener, 60000)
+        if fd == sock.error() {
+            if sock.now() - started < 60000 {
+                sock.close(listener)
+                return sock.error()
+            }
+        } else {
+            left = 100
+            if limit != 0 && limit - served < left { left = limit - served }
+            served = served + connection(fd, left, handle)
+            sock.close(fd)
+        }
+    }
+    sock.close(listener)
+    return served
+}

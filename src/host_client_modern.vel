@@ -1,0 +1,213 @@
+// HTTP/2 and HTTP/3 share the checked field representation. Pseudo-fields
+// precede lowercase application fields. Only the compression layer differs.
+fn hcPseudo(mut out: u8[], start: u64, name: string, value: string) -> u64 {
+    next = hpack.emitText(mut out, start, 1, name)
+    if next == 0 { return 0 }
+    return hpack.emitText(mut out, next, 2, value)
+}
+
+fn hcBlock(origin: HostURL, method: string, fields: string, count: u64, mut out: u8[]) -> Result<u64> {
+    invalid = "invalid or excessive HTTP field section"
+    scheme = "http"
+    if origin.secure { scheme = "https" }
+    n = hcPseudo(mut out, 0, ":method", method)
+    if n == 0 { return failure(invalid) }
+    n = hcPseudo(mut out, n, ":scheme", scheme)
+    if n == 0 { return failure(invalid) }
+    n = hcPseudo(mut out, n, ":authority", hcAuthority(origin, false))
+    if n == 0 { return failure(invalid) }
+    n = hcPseudo(mut out, n, ":path", origin.target)
+    if n == 0 { return failure(invalid) }
+    wire = textBytes(fields)?
+    start = 0
+    while start < wire.len {
+        end = wireLine(wire, start)
+        field = wireField(wire, start, end)
+        if field.value == 0 || field.colon - start > 255 { return failure(invalid) }
+        n = hpack.emit(mut out, n, 1, wire, start, field.colon - start)
+        if n == 0 { return failure(invalid) }
+        for i in n - (field.colon - start)..n { out[i] = lowerByte(out[i]) }
+        n = hpack.emit(mut out, n, 2, wire, field.value, field.stop - field.value)
+        if n == 0 { return failure(invalid) }
+        start = end + 2
+    }
+    if count > 0 || method == "POST" || method == "PUT" || method == "PATCH" {
+        n = h2.decimalField(mut out, n, "content-length", count)
+    }
+    checked = h2.requestWithin(out, n, scheme, 16_777_216)
+    if checked.methodLen == 0 { return failure(invalid) }
+    return success(n)
+}
+
+fn hcFlatten(fields: u8[], n: u64) -> Result {
+    out = heap(16384)
+    at = 0
+    i = 0
+    while i < n {
+        key = i + 1
+        length = fields[i]
+        value = key + length + 2
+        if length == 0 || value > n { return failure("invalid HTTP field section") }
+        size = fields[value - 2] * 256 + fields[value - 1]
+        i = value + size
+        if i > n || at + length + size + 4 > out.len { return failure("invalid HTTP field section") }
+        if fields[key] != ':' {
+            copyBytes(mut out, at, fields, key, length)
+            at = client.put(mut out, at + length, ": ")
+            copyBytes(mut out, at, fields, value, size)
+            at = client.put(mut out, at + size, "\r\n")
+        }
+    }
+    raw = snapshot(out, 0, at)?
+    return bytesText(raw)
+}
+
+fn hcModern(id: u64, origin: HostURL, head: HcHead, body: u8[], size: u64) -> Result {
+    worker = slotGet(id, 25)
+    if worker != 0 {
+        slotSet(id, 10, 3)
+        if !hcReport(id, worker - 1, head.status, head.fields, body, size) { sock.quit(1) }
+        return success("")
+    }
+    // RFC 8470. Retry a rejected early request once at 1-RTT. Neither
+    // normal retry configuration nor a ticket issued with the 425 can
+    // cause a second early attempt. The original job deadline still holds.
+    if head.status == 425 && slotGet(id, 29) != 0 && slotGet(id, 30) == 0 {
+        slotSet(id, 30, 1)
+        slotSet(id, 29, 0)
+        hcForgetTicket(slotGet(id, 9))
+        slotSet(id, 10, 0)
+        return success("")
+    }
+    hcValidate(id, head, origin)?
+    action = hcNext(id, head, origin)?
+    if action != 0 { return success("") }
+    data = snapshot(body, 0, size)?
+    return hcStore(id, head, data)
+}
+
+fn hcH2(id: u64, origin: HostURL, method: string, fields: string, body: u8[]) -> Result {
+    if body.len > 16_777_216 { return failure("HTTP/2 request too large") }
+    block = heap(8192)
+    used = hcBlock(origin, method, fields, body.len, mut block)?
+    encoded = heap(16384)
+    n = hpack.encode(block, used, mut encoded)
+    if n == 0 { return failure("HTTP/2 header encoding failed") }
+    fd = slotGet(id, 11)
+    deadline = slotGet(id, 4)
+    preface = textBytes("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")?
+    settings = [0,1,0,0,0,0, 0,2,0,0,0,0, 0,6,0,0,32,0]
+    flags = 4
+    if body.len == 0 { flags = 5 }
+    sent = body.len
+    last = 1
+    if sent > 16384 {
+        sent = 16384
+        last = 0
+    }
+    if sock.send(fd, preface, 0, 24, client.remaining(deadline)) != 24 ||
+        !h2.sendUntil(fd, h2.Frame(4, 0, 0, 18), settings, 0, deadline) ||
+        !h2.sendUntil(fd, h2.Frame(1, flags, 1, n), encoded, 0, deadline) ||
+        (body.len != 0 && !h2.sendUntil(fd, h2.Frame(0, last, 1, sent), body, 0, deadline)) {
+        return failure("HTTP/2 request write failed")
+    }
+    return success("")
+}
+
+fn hcH2Read(id: u64) -> Result {
+    while slotGet(id, 10) == 1 {
+        origin = hostURL(slotText(id, 1))?
+        request = slotBlob(id, 3)
+        response = heap(16_777_216)
+        fields = heap(8192)
+        sent = request.len
+        if sent > 16384 { sent = 16384 }
+        headOnly = slotText(id, 0) == "HEAD"
+        reply = h2client.exchangeBody(slotGet(id, 11), sent, slotGet(id, 4), request, request.len,
+            response.len, headOnly, mut fields, mut response)
+        if !hcDetachResponse(id, reply.status != 0) || reply.status == 0 { return failure("HTTP/2 response failed") }
+        raw = hcFlatten(fields, reply.fieldBytes)?
+        head = HcHead(reply.status, 20, raw, 2, reply.bodyBytes, 0, 0)
+        hcModern(id, origin, head, response, reply.bodyBytes)?
+    }
+    return success("")
+}
+
+fn hcUDP(origin: HostURL, deadline: u64, mut io: u64[]) -> Result<u64> {
+    addr = hostAddress(origin.host, origin.port, deadline)?
+    if sock.now() >= deadline { return failure("HTTP transfer timed out") }
+    fd = sock.socketDescriptor(linuxsys.osSocket(addr[0], 2 + 2048 + 524288, 0))
+    if fd == ~0 || linuxsys.osConnect(fd, addr) != 0 {
+        sock.close(fd)
+        return failure("HTTP/3 connection failed")
+    }
+    quic.rememberServer(mut io, addr)
+    return success(fd)
+}
+
+fn hcQuic(id: u64, origin: HostURL, method: string, fields: string, body: u8[]) -> Result {
+    if !origin.secure || slotText(id, 4) != "" { return failure("HTTP/3 requires direct HTTPS") }
+    block = heap(8192)
+    used = hcBlock(origin, method, fields, body.len, mut block)?
+    encoded = heap(body.len + 16384)
+    n = quic.message(block, used, body, body.len, mut encoded)
+    if n == 0 { return failure("HTTP/3 request too large") }
+    pin = slotBlob(id, 5)
+    seed = slotBlob(id, 7)
+    certificate = slotBlob(id, 6)
+    io = array(4608)
+    io[29] = 1050
+    ids = bytes(60)
+    if pin.len < 32 || !quic.init(mut io, mut ids, false) { return failure("HTTP/3 initialization failed") }
+    io[2] = slotGet(id, 4)
+    io[27] = 16_777_216 + 32768
+    data = heap(23000)
+    state = heap(131072)
+    key = bytes(44)
+    fd = hcUDP(origin, io[2], mut io)?
+    if fd == ~0 { return failure("HTTP/3 connection failed") }
+    slotSet(id, 29, 0)
+    size = 0
+    if hcMayResume(id, slotGet(id, 9)) { size = 512 }
+    ticket = heap(size)
+    hcTakeTicket(id, origin, method, fields, body.len, mut ticket)
+    if quic.clientHandshakeEarly(fd, mut io, mut ids, mut data, mut state, origin.host, pin, seed, certificate,
+        ticket, encoded, n) != 0 ||
+        !quic.keys(state, io, ids, 2, true, mut key) || !quic.sendControls(fd, mut io, ids, key) {
+        sock.close(fd)
+        return failure("HTTP/3 handshake or request failed")
+    }
+    buf = heap(io[27] + quic.controlBytes())
+    section = heap(8192)
+    info = array(3)
+    count = quic.sendDuplex(fd, mut io, mut ids, state, key, encoded, n, mut data, mut buf, mut section, mut info)
+    if count > 0 && size != 0 {
+        fresh = bytes(512)
+        accepted = 0
+        if quic.earlyAccepted(io) { accepted = 1 }
+        slotSet(id, 29, accepted)
+        if quic.collectTicket(io, state, mut fresh) { hcRememberTicket(id, origin, fresh, accepted) }
+        else { slotSet(slotGet(id, 9), 3, accepted) }
+    }
+    if count > 0 {
+        close = [29, 65, 0, 0]
+        quic.transmit(fd, mut io, ids, 2, key, close, 4)
+    }
+    quic.releasePath(mut io)
+    sock.close(fd)
+    if count == 0 || count > buf.len { return failure("HTTP/3 response failed") }
+    // The QUIC reader preserves the final decoded fields before acknowledging
+    // them. Earlier informational sections cannot leak headers or cookies.
+    end = info[0]
+    size = info[1]
+    reply = h2client.responseWithin(section, size, 16_777_216, method == "HEAD")
+    if reply.status < 200 || end > count { return failure("invalid HTTP/3 response headers") }
+    capacity = count - end
+    if capacity > 16_777_216 { capacity = 16_777_216 }
+    response = heap(capacity)
+    bytesRead = quic.payload(buf, count, end, reply.declared, mut response)
+    if bytesRead > response.len { return failure("invalid HTTP/3 response payload") }
+    raw = hcFlatten(section, size)?
+    head = HcHead(reply.status, 30, raw, 2, bytesRead, 0, 0)
+    return hcModern(id, origin, head, response, bytesRead)
+}

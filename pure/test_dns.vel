@@ -1,0 +1,218 @@
+import dns
+
+fn put(mut buf: u8[], pos: u64, value: u64) -> u64 {
+    buf[pos] = value
+    return pos + 1
+}
+
+fn put16(mut buf: u8[], pos: u64, value: u64) -> u64 {
+    buf[pos] = value >> 8
+    buf[pos + 1] = value & 255
+    return pos + 2
+}
+
+fn putText(mut buf: u8[], pos: u64, value: string) -> u64 {
+    i = pos
+    for c in value {
+        buf[i] = c
+        i = i + 1
+    }
+    return i
+}
+
+fn putLabel(mut buf: u8[], pos: u64, label: string) -> u64 {
+    i = put(mut buf, pos, label.len)
+    return putText(mut buf, i, label)
+}
+
+fn letters(mut buf: u8[], pos: u64, size: u64) -> u64 {
+    for k in 0..size { buf[pos + k] = 'a' }
+    return pos + size
+}
+
+// A 63-byte reply for example.com with id 0x1234. The question starts at
+// 12. A CNAME to www.example.com at 29 has owner c0 0c and RDATA at 41.
+// The A record at 47 has owner c0 29, so its name is compressed twice.
+fn reply(mut p: u8[]) -> u64 {
+    pos = put16(mut p, 0, 0x1234)
+    pos = put16(mut p, pos, 0x8180)
+    pos = put16(mut p, pos, 1)
+    pos = put16(mut p, pos, 2)
+    pos = put16(mut p, pos, 0)
+    pos = put16(mut p, pos, 0)
+    pos = putLabel(mut p, pos, "example")
+    pos = putLabel(mut p, pos, "com")
+    pos = put(mut p, pos, 0)
+    pos = put16(mut p, pos, 1)
+    pos = put16(mut p, pos, 1)
+    pos = put16(mut p, pos, 0xc00c)
+    pos = put16(mut p, pos, 5)
+    pos = put16(mut p, pos, 1)
+    pos = put16(mut p, pos, 0)
+    pos = put16(mut p, pos, 300)
+    pos = put16(mut p, pos, 6)
+    pos = putLabel(mut p, pos, "www")
+    pos = put16(mut p, pos, 0xc00c)
+    pos = put16(mut p, pos, 0xc029)
+    pos = put16(mut p, pos, 1)
+    pos = put16(mut p, pos, 1)
+    pos = put16(mut p, pos, 0)
+    pos = put16(mut p, pos, 300)
+    pos = put16(mut p, pos, 4)
+    pos = put(mut p, pos, 93)
+    pos = put(mut p, pos, 184)
+    pos = put(mut p, pos, 216)
+    return put(mut p, pos, 34)
+}
+
+fn resolves(p: u8[], n: u64, id: u64, host: string) -> bool {
+    name = bytes(64)
+    size = putText(mut name, 0, host)
+    addr = bytes(4)
+    if dns.answer(p, n, id, name, size, mut addr) != 1 { return false }
+    return addr[0] == 93 && addr[1] == 184 && addr[2] == 216 && addr[3] == 34
+}
+
+fn builds(host: string) -> u64 {
+    name = bytes(64)
+    size = putText(mut name, 0, host)
+    out = bytes(512)
+    return dns.query(0x1234, name, size, mut out)
+}
+
+fn main() {
+    // 12 34 01 00 00 01 00 00 00 00 00 00 07 example 03 com 00 00 01 00 01
+    want = [18, 52, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7, 101, 120, 97, 109, 112, 108, 101, 3, 99, 111, 109, 0, 0, 1, 0, 1]
+    name = bytes(300)
+    out = bytes(512)
+    n = putText(mut name, 0, "example.com")
+    size = dns.query(0x1234, name, n, mut out)
+    if size != 29 || want.len != 29 { fail("query length") }
+    for i in 0..29 {
+        if out[i] != want[i] { fail("query byte") }
+    }
+    n = putText(mut name, 0, "example.com.")
+    if dns.query(0x1234, name, n, mut out) != 29 { fail("trailing dot length") }
+    for i in 0..29 {
+        if out[i] != want[i] { fail("trailing dot byte") }
+    }
+
+    n = putText(mut name, 0, "example.com")
+    if dns.queryFor(0x1234, name, n, 28, mut out) != 29 || out[26] != 28 { fail("AAAA query") }
+    if dns.queryFor(1, name, n, 15, mut out) != 0 { fail("invalid query type") }
+    if dns.query(0x1234, name, n, mut out) != 29 { fail("restore A query") }
+    if dns.query(65536, name, n, mut out) != 0 { fail("wide id accepted") }
+    small = bytes(28)
+    if dns.query(0x1234, name, n, mut small) != 0 { fail("short output accepted") }
+    if builds("") != 0 || builds(".") != 0 { fail("empty name accepted") }
+    if builds("a..b") != 0 { fail("empty label accepted") }
+    if builds(".com") != 0 || builds("example.com..") != 0 { fail("edge empty label accepted") }
+    if builds("-a.com") != 0 || builds("a-.com") != 0 { fail("edge hyphen accepted") }
+    if builds("a_b.com") != 0 || builds("a b.com") != 0 { fail("invalid byte accepted") }
+    if builds("a-b.c0m") != 25 { fail("inner hyphen rejected") }
+
+    n = letters(mut name, 0, 63)
+    n = putText(mut name, n, ".com")
+    if dns.query(1, name, n, mut out) != 85 { fail("63-byte label rejected") }
+    n = letters(mut name, 0, 64)
+    n = putText(mut name, n, ".com")
+    if dns.query(1, name, n, mut out) != 0 { fail("64-byte label accepted") }
+
+    // 253 characters encode to exactly 255 bytes. One more is too long.
+    n = 0
+    for k in 0..3 {
+        n = letters(mut name, n, 63)
+        n = put(mut name, n, '.')
+    }
+    n = letters(mut name, n, 61)
+    if dns.query(1, name, n, mut out) != 271 { fail("255-byte name rejected") }
+    n = letters(mut name, n, 1)
+    if dns.query(1, name, n, mut out) != 0 { fail("256-byte name accepted") }
+
+    p = bytes(512)
+    size = reply(mut p)
+    if size != 63 { fail("reply length") }
+    if !resolves(p, size, 0x1234, "example.com") { fail("A record not found") }
+    if !resolves(p, size, 0x1234, "EXAMPLE.Com.") { fail("case-insensitive name rejected") }
+    if dns.name_end(p, size, 12) != 25 || dns.name_end(p, size, 29) != 31 ||
+        dns.name_end(p, size, 41) != 47 || dns.name_end(p, size, 47) != 49 { fail("name_end") }
+    if dns.name_end(p, size, size) != 0 { fail("name_end past the end") }
+
+    if resolves(p, size, 0x1235, "example.com") { fail("wrong id accepted") }
+    if resolves(p, size, 0x1234, "example.org") { fail("mismatched name accepted") }
+    if resolves(p, size, 0x1234, "www.example.com") { fail("longer name accepted") }
+    if resolves(p, size - 1, 0x1234, "example.com") { fail("truncated A RDATA accepted") }
+    if resolves(p, 44, 0x1234, "example.com") { fail("truncated CNAME RDATA accepted") }
+    if resolves(p, 11, 0x1234, "example.com") { fail("short header accepted") }
+
+    size = reply(mut p)
+    p[2] = 0x01
+    if resolves(p, size, 0x1234, "example.com") { fail("QR=0 accepted") }
+    size = reply(mut p)
+    p[3] = 0x83
+    if resolves(p, size, 0x1234, "example.com") { fail("nonzero RCODE accepted") }
+    size = reply(mut p)
+    p[2] = 0x83
+    if resolves(p, size, 0x1234, "example.com") { fail("TC=1 accepted") }
+    size = reply(mut p)
+    p[2] = 0x89
+    if resolves(p, size, 0x1234, "example.com") { fail("nonzero opcode accepted") }
+    size = reply(mut p)
+    p[5] = 2
+    if resolves(p, size, 0x1234, "example.com") { fail("two questions accepted") }
+    size = reply(mut p)
+    p[26] = 28
+    if resolves(p, size, 0x1234, "example.com") { fail("AAAA question accepted") }
+    size = reply(mut p)
+    p[7] = 1
+    if resolves(p, size, 0x1234, "example.com") { fail("CNAME-only reply accepted") }
+
+    size = reply(mut p)
+    p[48] = 12
+    if resolves(p, size, 0x1234, "example.com") { fail("ignored alias target") }
+    size = reply(mut p)
+    p[40] = 5
+    if resolves(p, size, 0x1234, "example.com") { fail("invalid CNAME length") }
+    size = reply(mut p)
+    // The A owner points at itself.
+    size = reply(mut p)
+    p[48] = 47
+    if resolves(p, size, 0x1234, "example.com") { fail("self pointer accepted") }
+    // 47 points to 41, whose suffix pointer now returns to 47.
+    size = reply(mut p)
+    p[46] = 47
+    if resolves(p, size, 0x1234, "example.com") { fail("pointer loop accepted") }
+    if dns.name_end(p, size, 47) != 0 { fail("name_end followed a loop") }
+    size = reply(mut p)
+    p[29] = 0x40
+    if resolves(p, size, 0x1234, "example.com") { fail("label type 0x40 accepted") }
+    size = reply(mut p)
+    p[29] = 0x80
+    if resolves(p, size, 0x1234, "example.com") { fail("label type 0x80 accepted") }
+    // An A record with three bytes of RDATA invalidates the packet.
+    size = reply(mut p)
+    p[58] = 3
+    if resolves(p, size - 1, 0x1234, "example.com") { fail("short A record accepted") }
+
+    putText(mut name, 0, "example.com")
+    // Reuse the compressed CNAME reply for an IPv6-only name.
+    size = reply(mut p)
+    addr = bytes(16)
+    p[7] = 1
+    if dns.address(p, 47, 0x1234, name, 11, 1, mut addr) != 2 { fail("A NODATA") }
+    p[3] = 0x83
+    if dns.address(p, 47, 0x1234, name, 11, 1, mut addr) != 0 { fail("NXDOMAIN") }
+    p[3] = 0x80
+    p[7] = 2
+    p[26] = 28
+    p[50] = 28
+    p[58] = 16
+    for i in 0..16 { p[59 + i] = i }
+    if dns.address(p, 75, 0x1234, name, 11, 28, mut addr) != 1 { fail("AAAA answer") }
+    for i in 0..16 { if addr[i] != i { fail("AAAA payload") } }
+    if dns.address(p, 74, 0x1234, name, 11, 28, mut addr) != 0 { fail("short AAAA payload") }
+    tiny = bytes(15)
+    if dns.address(p, 75, 0x1234, name, 11, 28, mut tiny) != 0 { fail("short AAAA output") }
+    p[58] = 15
+    if dns.address(p, 75, 0x1234, name, 11, 28, mut addr) != 0 { fail("invalid AAAA width") }
+}

@@ -1,0 +1,451 @@
+// WebSocket output for slot kind 5: data messages, the one-message send
+// queue, control frames, the closing handshake and teardown.
+//
+// Sender-owned slot fields (see the shared WebSocket slot contract):
+//   scalar 16  length in octets of the queued frame, 0 when the queue is empty
+//   scalar 17  octets of the queued frame already written to field 0
+//   blob    8  the complete queued frame: header, mask key and payload
+// The queue holds at most one encoded frame. Every other writer drains it
+// first, so a frame is never split by another frame. A receiver that waits
+// for input can pump queued output without blocking through
+// wsFlushNative("W" + text(id), 0): "1" when empty, "0" while octets remain.
+// That call releases the handle only after a write error, as before.
+//
+// Descriptor 0 carries application octets for both plain TCP and TLS. A TLS
+// relay (field 4 != 0) is finished through tlsio.finish, which also closes
+// the descriptor. Bit 4 of field 6 records that the transport is closed.
+
+fn hSendInvalid() -> string { return "unknown or closed WebSocket" }
+
+// sock.kWrite reports EAGAIN and EINTR with this value.
+fn hSendAgain() -> u64 { return 18_446_744_073_709_551_614 }
+
+// Write status: 1 complete, 0 deadline passed, 2 transport failure and
+// 3 local encoding failure.
+fn hSendWhy(status: u64) -> string {
+    if status == 0 { return "WebSocket timeout" }
+    if status == 3 { return "WebSocket frame encoding failed" }
+    return "WebSocket connection interrupted"
+}
+
+// Strict UTF-8: no overlong forms, surrogates, values above U+10FFFF or
+// truncated sequences.
+fn hSendUtf8(data: u8[], first: u64, end: u64) -> bool {
+    if first > end || end > data.len { return false }
+    i = first
+    while i < end {
+        lead = data[i]
+        i = i + 1
+        if lead >= 128 {
+            if lead < 194 || lead > 244 { return false }
+            count = 1
+            if lead >= 240 {
+                count = 3
+            } else if lead >= 224 {
+                count = 2
+            }
+            if count > end - i { return false }
+            second = data[i]
+            if (lead == 224 && second < 160) || (lead == 237 && second > 159) ||
+                (lead == 240 && second < 144) || (lead == 244 && second > 143) { return false }
+            for j in 0..count {
+                if (data[i + j] & 192) != 128 { return false }
+            }
+            i = i + count
+        }
+    }
+    return true
+}
+
+// The minimal RFC 6455 header length, including a client mask key.
+fn hSendHeaderSize(n: u64, masked: bool) -> u64 {
+    size = 2
+    if n >= 65_536 {
+        size = 10
+    } else if n >= 126 {
+        size = 4
+    }
+    if masked { size = size + 4 }
+    return size
+}
+
+// One FIN frame. A client masks every frame with a fresh key from the
+// kernel CSPRNG. RSV1 marks a permessage-deflate payload.
+fn hSendEncode(masked: bool, opcode: u64, payload: u8[], compressed: bool) -> Result<Blob> {
+    n = payload.len
+    if n > 16_777_216 { return failure("WebSocket message exceeds 16 MiB") }
+    key = heap(4)
+    mask = 0
+    flags = 0
+    if masked {
+        if linuxsys.osRandom(mut key, 0) != 4 { return failure("WebSocket frame encoding failed") }
+        mask = key[0] | (key[1] << 8) | (key[2] << 16) | (key[3] << 24)
+        flags = 1
+    }
+    if compressed { flags = flags | 2 }
+    head = heap(14)
+    used = wsWireWrite(mut head, opcode, n, mask, 0, flags)
+    if used == 0 || used != hSendHeaderSize(n, masked) { return failure("WebSocket frame encoding failed") }
+    built = heap(used + n)
+    if !copyBytes(mut built, 0, head, 0, used) { return failure("WebSocket frame encoding failed") }
+    if masked {
+        for i in 0..n { built[used + i] = payload[i] ^ key[i & 3] }
+    } else if n > 0 && !copyBytes(mut built, used, payload, 0, n) {
+        return failure("WebSocket frame encoding failed")
+    }
+    return success(freeze(built))
+}
+
+// Compress every data message when permessage-deflate was negotiated. If
+// the codec fails or the result exceeds the wire limit, send it verbatim.
+fn hSendBuild(slot: u64, opcode: u64, payload: u8[]) -> Result<Blob> {
+    masked = slotGet(slot, 1) == 1
+    if slotGet(slot, 3) == 1 && (opcode == 1 || opcode == 2) {
+        packed = deflateWS(payload)
+        if packed.ok {
+            z = packed.value
+            if z.len <= 16_777_216 { return hSendEncode(masked, opcode, z, true) }
+        }
+    }
+    return hSendEncode(masked, opcode, payload, false)
+}
+
+fn hSendClear(slot: u64) {
+    empty = heap(0)
+    slotSave(slot, 8, empty)
+    slotSet(slot, 16, 0)
+    slotSet(slot, 17, 0)
+}
+
+// Write count octets, waiting for writability until the deadline.
+fn hSendAll(fd: u64, data: u8[], first: u64, count: u64, deadline: u64) -> u64 {
+    if first > data.len || count > data.len - first { return 2 }
+    sent = 0
+    while sent < count {
+        n = sock.kWrite(fd, data, first + sent, count - sent)
+        if n == hSendAgain() {
+            if sock.now() >= deadline { return 0 }
+            if !sock.waitUntil(fd, 1, deadline) {
+                if sock.now() >= deadline { return 0 }
+                return 2
+            }
+        } else if n == 0 || n > count - sent {
+            return 2
+        } else {
+            sent = sent + n
+            if sent < count && sock.now() >= deadline { return 0 }
+        }
+    }
+    return 1
+}
+
+// Write at most 64 KiB of the queued frame without waiting. Return 0 for a
+// transport failure, 1 when the quota ran out, 2 when the descriptor would
+// block and 3 once the queue is empty.
+fn hSendPump(slot: u64, fd: u64) -> u64 {
+    size = slotGet(slot, 16)
+    if size == 0 { return 3 }
+    at = slotGet(slot, 17)
+    data = slotBlob(slot, 8)
+    if at >= size || size > data.len { return 0 }
+    quota = 65_536
+    blocked = false
+    while !blocked && quota > 0 && at < size {
+        want = size - at
+        if want > quota { want = quota }
+        n = sock.kWrite(fd, data, at, want)
+        if n == hSendAgain() {
+            blocked = true
+        } else if n == 0 || n > want {
+            return 0
+        } else {
+            at = at + n
+            quota = quota - n
+        }
+    }
+    if at == size {
+        hSendClear(slot)
+        return 3
+    }
+    slotSet(slot, 17, at)
+    if blocked { return 2 }
+    return 1
+}
+
+// Drain the queue in bounded passes. Return 1 when empty, 0 when octets
+// remain at the deadline and 2 for a transport failure. A zero wait still
+// makes one pass.
+fn hSendFlush(slot: u64, deadline: u64) -> u64 {
+    fd = slotGet(slot, 0)
+    while slotGet(slot, 16) != 0 {
+        step = hSendPump(slot, fd)
+        if step == 0 { return 2 }
+        if step != 3 {
+            if sock.now() >= deadline { return 0 }
+            if step == 2 && !sock.waitUntil(fd, 1, deadline) {
+                if sock.now() >= deadline { return 0 }
+                return 2
+            }
+        }
+    }
+    return 1
+}
+
+// Close the transport exactly once. A graceful TLS finish lets the relay
+// drain and send close_notify. An abort stops the relay first.
+fn hSendShutdown(slot: u64, graceful: bool) {
+    if slotKind(slot) != 5 { return }
+    state = slotGet(slot, 6)
+    if (state & 4) != 0 { return }
+    slotSet(slot, 6, state | 4)
+    fd = slotGet(slot, 0)
+    pid = slotGet(slot, 4)
+    if pid != 0 {
+        if !graceful { linuxsys.osKill(pid, 9) }
+        tlsio.finish(tlsio.Channel(fd, pid))
+    } else if fd <= 2147483647 {
+        sock.close(fd)
+    }
+}
+
+fn hSendRelease(slot: u64) {
+    if slotKind(slot) != 5 { return }
+    hSendShutdown(slot, false)
+    slotFree(slot)
+}
+
+fn hSendLost(slot: u64, status: u64) -> Result {
+    hSendRelease(slot)
+    return failure(hSendWhy(status))
+}
+
+// Drain queued output, then write one control frame in full. The caller
+// has validated the opcode and payload. A close frame sets bit 1.
+fn hSendControl(slot: u64, op: u64, data: u8[], deadline: u64) -> u64 {
+    drained = hSendFlush(slot, deadline)
+    if drained != 1 { return drained }
+    built = hSendEncode(slotGet(slot, 1) == 1, op, data, false)
+    if !built.ok { return 3 }
+    frame = built.value
+    status = hSendAll(slotGet(slot, 0), frame, 0, frame.len, deadline)
+    if status == 1 && op == 8 { slotSet(slot, 6, slotGet(slot, 6) | 1) }
+    return status
+}
+
+// Used by the receiver for pong and close replies. It never closes the
+// transport or releases the slot.
+fn hostWSControl(id: u64, op: u64, data: u8[]) -> Result {
+    if slotKind(id) != 5 { return failure(hSendInvalid()) }
+    if op != 8 && op != 9 && op != 10 { return failure("invalid WebSocket control opcode") }
+    if data.len > 125 { return failure("WebSocket control frame exceeds 125 bytes") }
+    if op == 8 && data.len == 1 { return failure("invalid WebSocket close payload") }
+    state = slotGet(id, 6)
+    if (state & 4) != 0 { return failure(hSendInvalid()) }
+    if op == 8 && (state & 1) != 0 { return failure("WebSocket closing") }
+    status = hSendControl(id, op, data, sock.now() + slotGet(id, 2))
+    if status != 1 { return failure(hSendWhy(status)) }
+    return success("")
+}
+
+// Check arguments before connection state. A
+// rejected argument never consumes the message or invalidates the socket.
+// A queued message is encoded at once, so the caller may reuse its buffer.
+fn hSendData(slot: u64, opcode: u64, payload: u8[], later: bool) -> Result {
+    state = slotGet(slot, 6)
+    if (state & 4) != 0 {
+        slotFree(slot)
+        return failure(hSendInvalid())
+    }
+    if (state & 3) == 1 { return failure("WebSocket closing") }
+    if !later && slotGet(slot, 29) != 0 { return failure("use wsQueue in a WebSocket callback") }
+    if opcode == 9 && payload.len > 125 { return failure("WebSocket ping exceeds 125 bytes") }
+    if payload.len > 16_777_216 { return failure("WebSocket message exceeds 16 MiB") }
+    ended = (state & 2) != 0
+    if later && !ended && slotGet(slot, 16) != 0 { return failure("WebSocket send queue full") }
+    if opcode == 1 && !hSendUtf8(payload, 0, payload.len) { return failure("invalid WebSocket UTF-8") }
+    if ended {
+        hSendRelease(slot)
+        return failure("WebSocket peer closed")
+    }
+    deadline = sock.now() + slotGet(slot, 2)
+    if opcode == 9 {
+        pinged = hSendControl(slot, 9, payload, deadline)
+        if pinged == 3 { return failure(hSendWhy(3)) }
+        if pinged != 1 { return hSendLost(slot, pinged) }
+        return success("")
+    }
+    if !later {
+        drained = hSendFlush(slot, deadline)
+        if drained != 1 { return hSendLost(slot, drained) }
+    }
+    built = hSendBuild(slot, opcode, payload)
+    if !built.ok { return failure(built.error) }
+    if later {
+        queued = built.value
+        slotSave(slot, 8, queued)
+        slotSet(slot, 17, 0)
+        slotSet(slot, 16, queued.len)
+        return success("")
+    }
+    frame = built.value
+    status = hSendAll(slotGet(slot, 0), frame, 0, frame.len, deadline)
+    if status != 1 { return hSendLost(slot, status) }
+    return success("")
+}
+
+fn hSendSlot(id: string) -> u64 { return slotID(id, "W", 5) }
+
+fn hSendText(slot: u64, opcode: u64, message: string, later: bool) -> Result {
+    data = textBytes(message)
+    if !data.ok {
+        if message.len > 16_777_216 { return failure("WebSocket message exceeds 16 MiB") }
+        return failure(data.error)
+    }
+    body = data.value
+    return hSendData(slot, opcode, body, later)
+}
+
+fn wsSend(id: string, message: string) -> Result {
+    slot = hSendSlot(id)
+    if slot == 0 { return failure(hSendInvalid()) }
+    return hSendText(slot, 1, message, false)
+}
+
+fn wsSendBytes(id: string, data: u8[]) -> Result {
+    slot = hSendSlot(id)
+    if slot == 0 { return failure(hSendInvalid()) }
+    return hSendData(slot, 2, data, false)
+}
+
+fn wsQueue(id: string, message: string) -> Result {
+    slot = hSendSlot(id)
+    if slot == 0 { return failure(hSendInvalid()) }
+    return hSendText(slot, 1, message, true)
+}
+
+fn wsQueueBytes(id: string, data: u8[]) -> Result {
+    slot = hSendSlot(id)
+    if slot == 0 { return failure(hSendInvalid()) }
+    return hSendData(slot, 2, data, true)
+}
+
+fn wsPing(id: string, message: string) -> Result {
+    slot = hSendSlot(id)
+    if slot == 0 { return failure(hSendInvalid()) }
+    return hSendText(slot, 9, message, false)
+}
+
+// Return "1" once the queue is empty and "0" if octets remain after ms.
+fn wsFlushNative(id: string, ms: u64) -> Result {
+    slot = hSendSlot(id)
+    if slot == 0 { return failure(hSendInvalid()) }
+    if (slotGet(slot, 6) & 4) != 0 {
+        slotFree(slot)
+        return failure(hSendInvalid())
+    }
+    if ms > 300_000 { return failure("WebSocket wait must be 0..300000 ms") }
+    if ms != 0 && slotGet(slot, 29) != 0 { return failure("use wsFlush(id, 0) in a WebSocket callback") }
+    status = hSendFlush(slot, sock.now() + ms)
+    if status == 2 { return hSendLost(slot, 2) }
+    return success(text(status))
+}
+
+// The closing handshake ended with the peer's close frame. Finish TLS
+// gracefully, then invalidate the handle.
+fn hSendEnded(slot: u64, why: string) -> Result {
+    if slotKind(slot) == 5 && (slotGet(slot, 6) & 2) != 0 {
+        hSendShutdown(slot, true)
+        slotFree(slot)
+        return success("")
+    }
+    hSendRelease(slot)
+    return failure(why)
+}
+
+// After our close frame, wait under the same deadline for the peer's.
+// Data that completes first is consumed and discarded, never delivered.
+fn hSendDrain(slot: u64, handle: string, deadline: u64) -> Result {
+    while true {
+        if slotKind(slot) != 5 { return failure(hSendWhy(2)) }
+        state = slotGet(slot, 6)
+        if (state & 2) != 0 { return hSendEnded(slot, "") }
+        if (state & 4) != 0 {
+            slotFree(slot)
+            return failure(hSendWhy(2))
+        }
+        now = sock.now()
+        if now >= deadline { return hSendLost(slot, 0) }
+        waited = wsPollNative(handle, deadline - now)
+        if !waited.ok { return hSendEnded(slot, waited.error) }
+        if waited.value == "1" && slotKind(slot) == 5 && (slotGet(slot, 6) & 6) == 0 {
+            discarded = wsReadBlob(handle)
+            if !discarded.ok { return hSendEnded(slot, discarded.error) }
+        }
+    }
+    return hSendLost(slot, 0)
+}
+
+fn wsClose(id: string, code: u64, reason: string) -> Result {
+    slot = hSendSlot(id)
+    if slot == 0 { return failure(hSendInvalid()) }
+    state = slotGet(slot, 6)
+    if (state & 4) != 0 {
+        slotFree(slot)
+        return failure(hSendInvalid())
+    }
+    if !wsValidClose(code, slotGet(slot, 1) == 1) { return failure("invalid WebSocket close code") }
+    if slotGet(slot, 29) == 1 { return failure("read the WebSocket message before closing") }
+    if (state & 3) == 1 { return failure("WebSocket closing") }
+    if reason.len > 123 { return failure("WebSocket close reason exceeds 123 bytes") }
+    words = textBytes(reason)
+    if !words.ok { return failure("invalid WebSocket close payload") }
+    raw = words.value
+    if !hSendUtf8(raw, 0, raw.len) { return failure("invalid WebSocket UTF-8") }
+    if (state & 2) != 0 {
+        hSendRelease(slot)
+        return failure("WebSocket peer closed")
+    }
+    n = raw.len
+    payload = heap(n + 2)
+    payload[0] = code >> 8
+    payload[1] = code & 255
+    if n > 0 && !copyBytes(mut payload, 2, raw, 0, n) { return failure("invalid WebSocket close payload") }
+    deadline = sock.now() + slotGet(slot, 2)
+    status = hSendControl(slot, 8, payload, deadline)
+    if status != 1 { return hSendLost(slot, status) }
+    if slotGet(slot, 29) == 2 { return success("") }
+    return hSendDrain(slot, id, deadline)
+}
+
+// Abort closes the transport at once, without a closing handshake.
+fn wsAbort(id: string) -> Result {
+    slot = hSendSlot(id)
+    if slot == 0 { return failure(hSendInvalid()) }
+    if (slotGet(slot, 6) & 4) != 0 {
+        slotFree(slot)
+        return failure(hSendInvalid())
+    }
+    hSendRelease(slot)
+    return success("")
+}
+
+fn wsProtocol(id: string) -> Result {
+    slot = hSendSlot(id)
+    if slot == 0 { return failure(hSendInvalid()) }
+    return success(slotText(slot, 0))
+}
+
+fn wsCompressed(id: string) -> Result {
+    slot = hSendSlot(id)
+    if slot == 0 { return failure(hSendInvalid()) }
+    if slotGet(slot, 3) == 1 { return success("1") }
+    return success("0")
+}
+
+fn wsBinary(id: string) -> Result {
+    slot = hSendSlot(id)
+    if slot == 0 { return failure(hSendInvalid()) }
+    if slotGet(slot, 5) == 2 { return failure("read a WebSocket message first") }
+    if slotGet(slot, 5) == 1 { return success("1") }
+    return success("0")
+}

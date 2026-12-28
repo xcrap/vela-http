@@ -1,0 +1,56 @@
+// Filter stdin through gzip. Use mode 0 to encode or 1 to decode.
+// Both buffers are capped at 16 KiB. Never emit partial output on failure.
+import sock
+import gzip
+import inflate
+
+fn transform(mode: u64, input: u8[], n: u64) {
+    output = bytes(16384)
+    length = 0
+    if mode == 0 {
+        length = gzip.encode(input, n, mut output)
+        if length == 0 {
+            sock.quit(2)
+            return
+        }
+    } else {
+        length = inflate.decode(input, n, mut output)
+    }
+    if length > output.len {
+        sock.quit(3)
+        return
+    }
+    sock.output(output, 0, length)
+}
+
+fn atEnd() -> bool {
+    extra = bytes(1)
+    return sock.read(0, mut extra, 0, 1, 5000) == 0
+}
+
+fn main() {
+    mode = sock.argNumber(1, 0)
+    if mode > 1 {
+        sock.quit(1)
+        return
+    }
+    input = bytes(16384)
+    n = 0
+    while n < input.len {
+        got = sock.read(0, mut input, n, input.len - n, 5000)
+        if got > input.len - n {
+            sock.quit(4)
+            return
+        }
+        if got == 0 {
+            transform(mode, input, n)
+            return
+        }
+        n = n + got
+    }
+    if !atEnd() {
+        sock.quit(4)
+        return
+    }
+    transform(mode, input, n)
+}

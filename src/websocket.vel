@@ -11,7 +11,7 @@ fn wsOptions() -> WsOptions {
     return WsOptions("", 5000, "", false)
 }
 
-// Validate the WebSocket URL before translating only its scheme. libcurl
+// Validate the WebSocket URL before translating only its scheme. Vela
 // then parses the authority and target used for both dialing and Host.
 fn wsTransportURL(url: string) -> Result {
     start = 5
@@ -91,7 +91,7 @@ fn wsRead(id: string) -> Result {
     return bytesText(data)
 }
 
-// Wire callbacks borrow native octets only for the duration of a call.
+// Wire callbacks borrow the input bytes for the duration of a call.
 // A header can contain non-UTF-8 values. Compare protocol names as bytes,
 // folding ASCII case only where the HTTP field grammar permits it.
 fn wsTrim(raw: u8[], first: u64, stop: u64) -> u64 {
@@ -413,7 +413,7 @@ fn wsClosePayload(input: u8[], mut result: u64[], client: bool) -> u64 {
     if input.len == 0 { return 0 }
     code = input[0] * 256 + input[1]
     if !wsValidClose(code, !client) { return 1002 }
-    if !scan.utf8(input, 2, input.len) { return 1007 }
+    if !hReceiveUtf8(input, 2, input.len) { return 1007 }
     result[0] = code
     // A server cannot send 1010, even when acknowledging a client close.
     if code != 1010 { result[1] = input.len }
@@ -445,7 +445,7 @@ fn wsComplete(data: u8[], mut result: u64[], flags: u64, opcode: u64, message: u
     if !final { return 0 }
     if compressed { return 3 }
     if message == 1 {
-        if !scan.utf8(data, 0, data.len) { return 1007 }
+        if !hReceiveUtf8(data, 0, data.len) { return 1007 }
         for c in data {
             if c == 0 { return 1003 }
         }
@@ -535,7 +535,6 @@ fn wsWireParse(input: u8[], mut frame: u64[], flags: u64, size: u64, fragments: 
 }
 
 // Check local arguments and callback eligibility before touching queued I/O.
-// The native adapter copies this diagnostic into a bounded scratch buffer.
 fn wsSendError(opcode: u64, size: u64, flags: u64) -> string {
     queue = (flags & 1) != 0
     callback = (flags & 2) != 0

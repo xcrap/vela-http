@@ -1,0 +1,330 @@
+import qpack
+import qtable
+import h3
+
+// Append one flattened field: name length, name, two-byte value length, value.
+fn put(mut buf: u8[], at: u64, name: string, value: string) -> u64 {
+    if at > buf.len || 3 + name.len + value.len > buf.len - at { fail("test field buffer too small") }
+    buf[at] = name.len
+    i = at + 1
+    for c in name {
+        buf[i] = c
+        i = i + 1
+    }
+    buf[i] = value.len >> 8
+    buf[i + 1] = value.len & 255
+    i = i + 2
+    for c in value {
+        buf[i] = c
+        i = i + 1
+    }
+    return i
+}
+
+fn same(a: u8[], an: u64, b: u8[], bn: u64) -> bool {
+    if an != bn || an > a.len || bn > b.len { return false }
+    for i in 0..an {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+fn textAt(data: u8[], at: u64, expected: string) -> bool {
+    if at > data.len || expected.len > data.len - at { return false }
+    for i in 0..expected.len {
+        if data[at + i] != expected[i] { return false }
+    }
+    return true
+}
+
+// Encode, decode and compare. Return the encoded size, or 0 on mismatch.
+fn roundTrip(fields: u8[], n: u64, mut wire: u8[]) -> u64 {
+    size = qpack.encode(fields, n, mut wire)
+    if size == 0 { return 0 }
+    back = bytes(512)
+    got = qpack.decode(wire, size, mut back)
+    if got != n || !same(back, got, fields, n) { return 0 }
+    return size
+}
+
+fn rejects(wire: u8[]) -> bool {
+    out = bytes(256)
+    return qpack.decode(wire, wire.len, mut out) == 0
+}
+
+fn main() {
+    decoderCases()
+    evictionCases()
+    encoderCases()
+    errorCases()
+
+    fields = bytes(512)
+    wire = bytes(512)
+    back = bytes(512)
+
+    // GET: exact matches 17, 23 and 1, plus a name reference to :authority.
+    n = put(mut fields, 0, ":method", "GET")
+    n = put(mut fields, n, ":scheme", "https")
+    n = put(mut fields, n, ":authority", "example.com")
+    n = put(mut fields, n, ":path", "/")
+    size = qpack.encode(fields, n, mut wire)
+    if size != 18 { fail("GET encode length") }
+    // 00 00 d1 d7 50 0b example.com c1
+    if wire[0] != 0 || wire[1] != 0 || wire[2] != 209 || wire[3] != 215 ||
+        wire[4] != 80 || wire[5] != 11 || !textAt(wire, 6, "example.com") || wire[17] != 193 {
+        fail("GET encode bytes")
+    }
+    got = qpack.decode(wire, size, mut back)
+    if got != n || !same(back, got, fields, n) { fail("GET decode") }
+
+    // The output must hold the whole section.
+    tiny = bytes(17)
+    if qpack.encode(fields, n, mut tiny) != 0 { fail("GET encode overflow") }
+    if qpack.decode(wire, size, mut tiny) != 0 { fail("GET decode overflow") }
+
+    // POST with a literal name and a name reference whose index needs two bytes.
+    n = put(mut fields, 0, ":method", "POST")
+    n = put(mut fields, n, ":path", "/upload")
+    n = put(mut fields, n, "content-type", "application/json")
+    n = put(mut fields, n, "x-request-id", "42")
+    n = put(mut fields, n, "user-agent", "vela")
+    size = roundTrip(fields, n, mut wire)
+    if size != 37 { fail("POST round trip") }
+    // d4, 51 07 /upload, ee, 27 05 x-request-id 02 42, 5f 50 04 vela
+    if wire[2] != 212 || wire[3] != 81 || wire[4] != 7 || !textAt(wire, 5, "/upload") ||
+        wire[12] != 238 || wire[13] != 39 || wire[14] != 5 || !textAt(wire, 15, "x-request-id") ||
+        wire[27] != 2 || !textAt(wire, 28, "42") || wire[30] != 95 || wire[31] != 80 ||
+        wire[32] != 4 || !textAt(wire, 33, "vela") {
+        fail("POST encode bytes")
+    }
+
+    // Response: :status 200 is index 25.
+    n = put(mut fields, 0, ":status", "200")
+    n = put(mut fields, n, "content-type", "text/plain")
+    n = put(mut fields, n, "content-length", "5")
+    n = put(mut fields, n, "server", "vela")
+    size = roundTrip(fields, n, mut wire)
+    if size != 14 { fail("response round trip") }
+    if wire[2] != 217 || wire[3] != 245 || wire[4] != 84 || wire[5] != 1 || wire[6] != '5' ||
+        wire[7] != 95 || wire[8] != 77 || wire[9] != 4 || !textAt(wire, 10, "vela") {
+        fail("response encode bytes")
+    }
+
+    // :status 500 is index 71, beyond the 6-bit prefix: ff 08.
+    n = put(mut fields, 0, ":status", "500")
+    size = roundTrip(fields, n, mut wire)
+    if size != 4 || wire[2] != 255 || wire[3] != 8 { fail("status 500") }
+
+    // Index 98 is the last static entry.
+    last = [0, 0, 255, 35]
+    got = qpack.decode(last, last.len, mut back)
+    n = put(mut fields, 0, "x-frame-options", "sameorigin")
+    if got != n || !same(back, got, fields, n) { fail("static index 98") }
+
+    // Huffman value, RFC 7541 C.4.1: www.example.com.
+    huffValue = [0, 0, 80, 140, 241, 227, 194, 229, 242, 58, 107, 160, 171, 144, 244, 255]
+    got = qpack.decode(huffValue, huffValue.len, mut back)
+    n = put(mut fields, 0, ":authority", "www.example.com")
+    if got != n || !same(back, got, fields, n) { fail("Huffman value") }
+
+    // Huffman literal name and value, RFC 7541 C.4.3: custom-key: custom-value.
+    huffName = [0, 0, 47, 1, 37, 168, 73, 233, 91, 169, 125, 127, 137, 37, 168, 73, 233, 91, 184, 232, 180, 191]
+    got = qpack.decode(huffName, huffName.len, mut back)
+    n = put(mut fields, 0, "custom-key", "custom-value")
+    if got != n || !same(back, got, fields, n) { fail("Huffman name") }
+
+    // A lowercase raw literal name is accepted.
+    lower = [0, 0, 33, 97, 0]
+    got = qpack.decode(lower, lower.len, mut back)
+    if got != 4 || back[0] != 1 || back[1] != 'a' || back[2] != 0 || back[3] != 0 { fail("literal name") }
+
+    // Rejections.
+    insert = [1, 0, 209]
+    if !rejects(insert) { fail("Required Insert Count") }
+    delta = [0, 1, 209]
+    if !rejects(delta) { fail("Delta Base") }
+    sign = [0, 128, 209]
+    if !rejects(sign) { fail("Delta Base sign") }
+    dynamic = [0, 0, 145]
+    if !rejects(dynamic) { fail("dynamic indexed") }
+    dynamicName = [0, 0, 65, 0]
+    if !rejects(dynamicName) { fail("dynamic name reference") }
+    postIndexed = [0, 0, 16]
+    if !rejects(postIndexed) { fail("post-base indexed") }
+    postName = [0, 0, 1, 97, 0]
+    if !rejects(postName) { fail("post-base literal name") }
+    beyond = [0, 0, 255, 36]
+    if !rejects(beyond) { fail("static index 99") }
+    beyondName = [0, 0, 95, 84, 0]
+    if !rejects(beyondName) { fail("static name index 99") }
+    upper = [0, 0, 33, 65, 0]
+    if !rejects(upper) { fail("uppercase name") }
+    empty = [0, 0, 32, 0]
+    if !rejects(empty) { fail("empty name") }
+    truncated = [0, 0, 80, 5, 97, 98]
+    if !rejects(truncated) { fail("truncated value") }
+    openInt = [0, 0, 255]
+    if !rejects(openInt) { fail("truncated integer") }
+    overflow = [0, 0, 255, 128, 128, 128, 128, 128, 1]
+    if !rejects(overflow) { fail("integer overflow") }
+    short = [0]
+    if !rejects(short) { fail("truncated prefix") }
+
+    n = put(mut fields, 0, "Host", "x")
+    if qpack.encode(fields, n, mut wire) != 0 { fail("encode uppercase name") }
+    n = put(mut fields, 0, "", "x")
+    if qpack.encode(fields, n, mut wire) != 0 { fail("encode empty name") }
+    fields[0] = 3
+    if qpack.encode(fields, 3, mut wire) != 0 { fail("encode truncated field") }
+
+}
+
+// RFC 9204 Appendix B.2: insert :authority and :path through static name
+// references, then read both via post-base indexing. Deliver the encoder
+// stream one byte at a time and replay the final prefix.
+fn decoderCases() {
+    rx = heap(qtable.size())
+    actual = bytes(256)
+    expected = bytes(256)
+    commands = [63,189,1, 192,15,'w','w','w','.','e','x','a','m','p','l','e','.','c','o','m',
+                 193,12,'/','s','a','m','p','l','e','/','p','a','t','h']
+    head = [1,4,3,129,16,17]
+    for i in 0..commands.len {
+        if !qpack.instructions(mut rx, commands, 0, i) { fail("fragmented instruction") }
+        wait = h3.readSection(mut rx, 1, head, 0, head.len, mut actual)
+        if !wait.blocked || wait.size != 0 || qtable.pending(rx) != 0 { fail("early unblock or ACK") }
+    }
+    for i in 0..2 {
+        if !qpack.instructions(mut rx, commands, 0, commands.len) { fail("replayed instruction") }
+    }
+    if qtable.limit(rx) != 220 || qtable.count(rx) != 2 || qtable.cost(rx) != 106 { fail("entry cost") }
+    result = h3.readSection(mut rx, 1, head, 0, head.len, mut actual)
+    n = put(mut expected, 0, ":authority", "www.example.com")
+    n = put(mut expected, n, ":path", "/sample/path")
+    if result.end != head.len || result.blocked || !same(actual, result.size, expected, n) { fail("post-base") }
+    if qtable.pending(rx) != 1 || rx[64] != 132 || qtable.known(rx) != 2 { fail("section ACK") }
+    if !qtable.queue(mut rx, 2, 1) { fail("queue another ACK") }
+    qtable.drain(mut rx, 1)
+    if qtable.pending(rx) != 1 || rx[64] != 136 || qtable.sent(rx) != 2 { fail("partial ACK credit") }
+    qtable.drain(mut rx, 1)
+    if qtable.pending(rx) != 0 || qtable.sent(rx) != 3 || qtable.known(rx) != 2 { fail("resume ACKs") }
+    // Both name-reference encodings, including N=1 and a negative delta.
+    names = [3,128,96,1,'X',8,1,'Y']
+    used = qpack.section(rx, names, 0, names.len, mut actual)
+    n = put(mut expected, 0, ":authority", "X")
+    n = put(mut expected, n, ":path", "Y")
+    if !same(actual, used, expected, n) { fail("relative and post-base names") }
+    lower = [3,1,129]
+    used = qpack.section(rx, lower, 0, lower.len, mut actual)
+    n = put(mut expected, 0, ":path", "/sample/path")
+    if !same(actual, used, expected, n) { fail("positive delta base") }
+    over = [3,0,129]
+    if qpack.section(rx, over, 0, over.len, mut actual) != 0 { fail("inflated Required Insert Count") }
+    missing = [3,0,130]
+    if qpack.section(rx, missing, 0, missing.len, mut actual) != 0 { fail("relative underflow") }
+    large = [3,0,16]
+    if qpack.section(rx, large, 0, large.len, mut actual) != 0 { fail("post-base above count") }
+    cap = [63,189,1, 104,37,168,73,233,91,169,125,127,137,37,168,73,233,91,184,232,180,191]
+    huffman = heap(qtable.size())
+    if !qpack.instructions(mut huffman, cap, 0, cap.len) { fail("Huffman insertion") }
+    one = [2,0,128]
+    used = qpack.section(huffman, one, 0, one.len, mut actual)
+    n = put(mut expected, 0, "custom-key", "custom-value")
+    if !same(actual, used, expected, n) { fail("Huffman name and value") }
+}
+
+fn evictionCases() {
+    rx = heap(qtable.size())
+    actual = bytes(32)
+    // 34-byte entries. Duplicate the oldest, then insert a new value using
+    // a dynamic name reference to the entry that will itself be evicted.
+    wire = [63,37, 65,'a',1,'x', 65,'b',1,'y', 1, 129,1,'z', 32]
+    if !qpack.instructions(mut rx, wire, 0, wire.len - 1) { fail("insert+duplicate") }
+    if qtable.count(rx) != 4 || qtable.oldest(rx) != 2 || qtable.cost(rx) != 68 { fail("eviction order") }
+    pair = [5,0,129,128]
+    used = qpack.section(rx, pair, 0, pair.len, mut actual)
+    both = [1,'a',0,1,'x',1,'b',0,1,'z']
+    if !same(actual, used, both, both.len) { fail("evicted name or duplicate data") }
+    old = [3,0,128]
+    if qpack.section(rx, old, 0, old.len, mut actual) != 0 { fail("evicted entry") }
+    if !qpack.instructions(mut rx, wire, 0, wire.len) || qtable.cost(rx) != 0 ||
+        qtable.oldest(rx) != 4 || qtable.limit(rx) != 0 { fail("shrink to zero") }
+    if qpack.required(1, 256) != 256 || qpack.required(256, 260) != 255 ||
+        qpack.required(1, 0) != ~0 || qpack.required(257, 512) != ~0 {
+        fail("Required Insert Count wrap")
+    }
+    // Exercise a wrapped prefix on a real table after 255 duplicates.
+    many = bytes(261)
+    many[0] = 63
+    many[1] = 3
+    many[2] = 65
+    many[3] = 'a'
+    many[4] = 1
+    many[5] = 'x'
+    table = heap(qtable.size())
+    if !qpack.instructions(mut table, many, 0, many.len) { fail("duplicate series") }
+    wrapped = [1,0,128]
+    if qpack.section(table, wrapped, 0, wrapped.len, mut actual) != 5 || actual[4] != 'x' ||
+        qtable.count(table) != 256 || qtable.oldest(table) != 255 { fail("wrapped section") }
+}
+
+fn encoderCases() {
+    tx = heap(qtable.size())
+    rx = heap(qtable.size())
+    fields = bytes(128)
+    wire = bytes(128)
+    commands = bytes(128)
+    output = bytes(128)
+    n = put(mut fields, 0, "server", "vela")
+    n = put(mut fields, n, "set-cookie", "secret")
+    qtable.configure(mut tx, 4096, 1)
+    first = qpack.encodeSection(mut tx, 0, fields, n, mut wire, mut commands, 128)
+    if first.next != 15 || first.out == 0 || wire[0] != 2 || wire[1] != 128 || wire[2] != 16 ||
+        qtable.count(tx) != 1 || qtable.canBlock(tx) { fail("encoder insertion") }
+    if !qpack.instructions(mut rx, commands, 0, first.next) { fail("self instructions") }
+    used = qpack.section(rx, wire, 0, first.out, mut output)
+    if !same(output, used, fields, n) { fail("dynamic round trip") }
+    pending = qpack.encodeSection(mut tx, 1, fields, n, mut wire, mut commands, 128)
+    if pending.next != 0 || pending.out == 0 || wire[0] != 0 { fail("blocked limit exceeded") }
+    ack = [128,72]
+    if !qtable.feedback(mut tx, ack, 0, 1) || qtable.known(tx) != 1 || !qtable.canBlock(tx) { fail("ACK") }
+    reuse = qpack.encodeSection(mut tx, 2, fields, n, mut wire, mut commands, 128)
+    if reuse.next != 0 || wire[0] != 2 || wire[1] != 0 || wire[2] != 128 { fail("relative reuse") }
+    if !qtable.feedback(mut tx, ack, 0, 2) || qtable.outstanding(tx, 2) != 0 { fail("cancellation") }
+    stop = heap(qtable.size())
+    qtable.configure(mut stop, 128, 0)
+    static = qpack.encodeSection(mut stop, 0, fields, n, mut wire, mut commands, 128)
+    if static.next == 0 || static.out == 0 || wire[0] != 0 { fail("speculative insert") }
+    increment = [1]
+    if !qtable.feedback(mut stop, increment, 0, 1) { fail("increment") }
+    later = qpack.encodeSection(mut stop, 1, fields, n, mut wire, mut commands, 128)
+    if later.next != 0 || later.out == 0 || wire[0] != 2 { fail("reuse after increment") }
+    private = heap(qtable.size())
+    qtable.configure(mut private, 4096, 1)
+    n = put(mut fields, 0, "authorization", "secret")
+    n = put(mut fields, n, "cookie", "secret")
+    n = put(mut fields, n, "set-cookie", "secret")
+    skip = qpack.encodeSection(mut private, 0, fields, n, mut wire, mut commands, 128)
+    if skip.next != 0 || skip.out == 0 || qtable.count(private) != 0 { fail("indexed credentials") }
+}
+
+fn errorCases() {
+    t = heap(qtable.size())
+    huge = [63,226,31]
+    if qpack.instructions(mut t, huge, 0, huge.len) { fail("capacity above SETTINGS") }
+    bad = [0]
+    if qpack.instructions(mut t, bad, 0, 1) { fail("duplicate on empty table") }
+    name = [128,0]
+    if qpack.instructions(mut t, name, 0, 2) { fail("unknown dynamic name") }
+    literal = [65,'a',0]
+    if qpack.instructions(mut t, literal, 0, 3) { fail("entry above current capacity") }
+    overflow = [63,128,128,128,128,128,1]
+    if qpack.instructions(mut t, overflow, 0, overflow.len) { fail("oversized prefixed integer") }
+    upper = [63,189,1,65,'A',0]
+    if qpack.instructions(mut t, upper, 0, upper.len) { fail("uppercase dynamic entry") }
+    empty = heap(qtable.size())
+    ack = [128]
+    advance = [1]
+    if qtable.feedback(mut empty, ack, 0, 1) || qtable.feedback(mut empty, bad, 0, 1) ||
+        qtable.feedback(mut empty, advance, 0, 1) { fail("invalid decoder feedback") }
+}

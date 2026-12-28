@@ -1,0 +1,263 @@
+// X25519 Diffie-Hellman (RFC 7748 section 5) over Curve25519.
+//
+// exchange borrows a 32-byte scalar and a 32-byte peer u-coordinate and
+// writes the 32-byte shared u-coordinate at out[0..32]. Pass the base point
+// u = 9 (9 followed by 31 zero bytes) as peer to derive a public key. The
+// result is always written. It returns false when any buffer holds fewer
+// than 32 bytes (nothing is written then) or when the result is all zero,
+// which happens for a low-order peer point.
+//
+// Field elements mod p = 2^255 - 19 use 16 unsigned limbs of 16 bits in one
+// u64 workspace, addressed by slot offsets. Every operation reads its inputs
+// completely before writing its output, so an output slot may equal an
+// input slot. Values stay nonnegative throughout:
+//   - multiplication and squaring outputs have limbs 1..15 below 2^16 and
+//     limb 0 at most 2^16 + 37,
+//   - subtraction adds 4p in a limb form whose limbs (at least 130996)
+//     exceed any subtrahend limb, so sums and differences stay below 2^18,
+//   - a product of two such inputs accumulates at most 16 terms below 2^36
+//     plus a 38-fold of the upper half, which stays below 2^46.
+// The ladder runs a fixed sequence of field operations for every scalar and
+// swaps with masks, so neither branches nor addresses depend on the scalar.
+
+// Workspace slot offsets (16 limbs each) and the 32-limb product scratch.
+fn slotX1() -> u64 { return 0 }
+fn slotX2() -> u64 { return 16 }
+fn slotZ2() -> u64 { return 32 }
+fn slotX3() -> u64 { return 48 }
+fn slotZ3() -> u64 { return 64 }
+fn slotA() -> u64 { return 80 }
+fn slotAA() -> u64 { return 96 }
+fn slotB() -> u64 { return 112 }
+fn slotBB() -> u64 { return 128 }
+fn slotE() -> u64 { return 144 }
+fn slotC() -> u64 { return 160 }
+fn slotD() -> u64 { return 176 }
+fn slotDA() -> u64 { return 192 }
+fn slotCB() -> u64 { return 208 }
+fn slotT1() -> u64 { return 224 }
+fn slotT2() -> u64 { return 240 }
+fn slotBias() -> u64 { return 256 }
+fn slotScratch() -> u64 { return 272 }
+fn workspaceSize() -> u64 { return 304 }
+
+fn exchange(scalar: u8[], peer: u8[], mut out: u8[]) -> bool {
+    if scalar.len < 32 || peer.len < 32 || out.len < 32 { return false }
+
+    // decodeScalar25519 on a local copy.
+    k = bytes(32)
+    for i in 0..32 { k[i] = scalar[i] }
+    k[0] = k[0] & 248
+    k[31] = (k[31] & 127) | 64
+
+    w = array(workspaceSize())
+    for i in 0..workspaceSize() { w[i] = 0 }
+    x1 = slotX1()
+    x2 = slotX2()
+    z2 = slotZ2()
+    x3 = slotX3()
+    z3 = slotZ3()
+    fa = slotA()
+    faa = slotAA()
+    fb = slotB()
+    fbb = slotBB()
+    fe = slotE()
+    fc = slotC()
+    fd = slotD()
+    fda = slotDA()
+    fcb = slotCB()
+    t1 = slotT1()
+    t2 = slotT2()
+    bias = slotBias()
+
+    // decodeUCoordinate: little-endian with bit 255 masked off. Values in
+    // [p, 2^255) are accepted and reduce naturally.
+    for i in 0..16 {
+        w[x1 + i] = peer[2 * i] | (peer[2 * i + 1] << 8)
+    }
+    w[x1 + 15] = w[x1 + 15] & 32767
+
+    // 4p = 2^257 - 76 as limbs 2^17 - 76, then fifteen limbs of 2^17 - 2.
+    w[bias] = 130996
+    for i in 1..16 { w[bias + i] = 131070 }
+
+    // x_2 = 1, z_2 = 0, x_3 = u, z_3 = 1.
+    w[x2] = 1
+    for i in 0..16 { w[x3 + i] = w[x1 + i] }
+    w[z3] = 1
+
+    swapBit = 0
+    for i in 0..255 {
+        pos = 254 - i
+        bit = (k[pos >> 3] >> (pos & 7)) & 1
+        swapBit = swapBit ^ bit
+        fieldSwap(mut w, x2, x3, swapBit)
+        fieldSwap(mut w, z2, z3, swapBit)
+        swapBit = bit
+
+        fieldAdd(mut w, fa, x2, z2)            // A = x_2 + z_2
+        fieldSquare(mut w, faa, fa)            // AA = A^2
+        fieldSub(mut w, fb, x2, z2, bias)      // B = x_2 - z_2
+        fieldSquare(mut w, fbb, fb)            // BB = B^2
+        fieldSub(mut w, fe, faa, fbb, bias)    // E = AA - BB
+        fieldAdd(mut w, fc, x3, z3)            // C = x_3 + z_3
+        fieldSub(mut w, fd, x3, z3, bias)      // D = x_3 - z_3
+        fieldMul(mut w, fda, fd, fa)           // DA = D * A
+        fieldMul(mut w, fcb, fc, fb)           // CB = C * B
+        fieldAdd(mut w, t1, fda, fcb)
+        fieldSquare(mut w, x3, t1)             // x_3 = (DA + CB)^2
+        fieldSub(mut w, t1, fda, fcb, bias)
+        fieldSquare(mut w, t2, t1)
+        fieldMul(mut w, z3, x1, t2)            // z_3 = x_1 * (DA - CB)^2
+        fieldMul(mut w, x2, faa, fbb)          // x_2 = AA * BB
+        fieldScale(mut w, t1, fe, 121665)      // a24 * E
+        fieldAdd(mut w, t1, faa, t1)
+        fieldMul(mut w, z2, fe, t1)            // z_2 = E * (AA + a24 * E)
+    }
+    fieldSwap(mut w, x2, x3, swapBit)
+    fieldSwap(mut w, z2, z3, swapBit)
+
+    // x_2 * z_2^(p - 2), then the canonical encoding.
+    fieldInvert(mut w, t1, z2, t2)
+    fieldMul(mut w, x2, x2, t1)
+    fieldReduce(mut w, x2)
+
+    acc = 0
+    for i in 0..16 {
+        lo = w[x2 + i] & 255
+        hi = (w[x2 + i] >> 8) & 255
+        out[2 * i] = lo
+        out[2 * i + 1] = hi
+        acc = acc | lo | hi
+    }
+
+    for i in 0..32 { k[i] = 0 }
+    for i in 0..workspaceSize() { w[i] = 0 }
+    return acc != 0
+}
+
+// One carry pass. Limb 15 overflows at 2^256, which is 38 mod p.
+fn fieldCarry(mut w: u64[], o: u64) {
+    for i in 0..15 {
+        c = w[o + i] >> 16
+        w[o + i] = w[o + i] & 65535
+        w[o + i + 1] = w[o + i + 1] + c
+    }
+    top = w[o + 15] >> 16
+    w[o + 15] = w[o + 15] & 65535
+    w[o] = w[o] + 38 * top
+}
+
+fn fieldAdd(mut w: u64[], o: u64, a: u64, b: u64) {
+    for i in 0..16 {
+        w[o + i] = w[a + i] + w[b + i]
+    }
+}
+
+// a + 4p - b. The bias limbs exceed every subtrahend limb, so no limb of
+// the result is negative.
+fn fieldSub(mut w: u64[], o: u64, a: u64, b: u64, bias: u64) {
+    for i in 0..16 {
+        w[o + i] = (w[a + i] + w[bias + i]) - w[b + i]
+    }
+}
+
+// Fold the 31-limb product in the scratch area into slot o: limb i + 16
+// weighs 2^256 * 2^(16i), which is 38 * 2^(16i) mod p.
+fn fieldFold(mut w: u64[], o: u64) {
+    t = slotScratch()
+    for i in 0..15 {
+        w[o + i] = w[t + i] + 38 * w[t + i + 16]
+    }
+    w[o + 15] = w[t + 15]
+    fieldCarry(mut w, o)
+    fieldCarry(mut w, o)
+}
+
+fn fieldMul(mut w: u64[], o: u64, a: u64, b: u64) {
+    t = slotScratch()
+    for i in 0..32 { w[t + i] = 0 }
+    for i in 0..16 {
+        ai = w[a + i]
+        for j in 0..16 {
+            w[t + i + j] = w[t + i + j] + ai * w[b + j]
+        }
+    }
+    fieldFold(mut w, o)
+}
+
+// Squaring counts each cross product once and doubles it.
+fn fieldSquare(mut w: u64[], o: u64, a: u64) {
+    t = slotScratch()
+    for i in 0..32 { w[t + i] = 0 }
+    for i in 0..16 {
+        ai = w[a + i]
+        w[t + i + i] = w[t + i + i] + ai * ai
+        twice = ai + ai
+        next = i + 1
+        for j in next..16 {
+            w[t + i + j] = w[t + i + j] + twice * w[a + j]
+        }
+    }
+    fieldFold(mut w, o)
+}
+
+// Multiply by a public constant below 2^17. Limbs stay below 2^35.
+fn fieldScale(mut w: u64[], o: u64, a: u64, factor: u64) {
+    for i in 0..16 {
+        w[o + i] = w[a + i] * factor
+    }
+    fieldCarry(mut w, o)
+    fieldCarry(mut w, o)
+}
+
+// Exchange slots p and q when swapBit is 1, without a branch.
+fn fieldSwap(mut w: u64[], p: u64, q: u64, swapBit: u64) {
+    mask = 0 - swapBit
+    for i in 0..16 {
+        x = mask & (w[p + i] ^ w[q + i])
+        w[p + i] = w[p + i] ^ x
+        w[q + i] = w[q + i] ^ x
+    }
+}
+
+// o = a^(p - 2) by square-and-multiply over the public exponent
+// 2^255 - 21: bits 254..0 are all set except bits 4 and 2. Slot c is a
+// temporary distinct from a. A zero input gives zero.
+fn fieldInvert(mut w: u64[], o: u64, a: u64, c: u64) {
+    for i in 0..16 { w[c + i] = w[a + i] }
+    for i in 0..254 {
+        exponentBit = 253 - i
+        fieldSquare(mut w, c, c)
+        if exponentBit != 2 && exponentBit != 4 {
+            fieldMul(mut w, c, c, a)
+        }
+    }
+    for i in 0..16 { w[o + i] = w[c + i] }
+}
+
+// Reduce slot o to the canonical representative in [0, p). After the carry
+// passes every limb is below 2^16, so the value is below 2^256 = 2p + 38
+// and two masked conditional subtractions of p suffice.
+fn fieldReduce(mut w: u64[], o: u64) {
+    fieldCarry(mut w, o)
+    fieldCarry(mut w, o)
+    fieldCarry(mut w, o)
+    m = slotScratch()
+    for round in 0..2 {
+        borrow = 0
+        for i in 0..16 {
+            limb = 65535
+            if i == 0 { limb = 65517 }   // 0xffed
+            if i == 15 { limb = 32767 }  // 0x7fff
+            v = ((w[o + i] + 65536) - limb) - borrow
+            w[m + i] = v & 65535
+            borrow = 1 - (v >> 16)
+        }
+        // No final borrow means the value was at least p: take the difference.
+        mask = borrow - 1
+        for i in 0..16 {
+            w[o + i] = w[o + i] ^ (mask & (w[o + i] ^ w[m + i]))
+        }
+    }
+}

@@ -1,0 +1,66 @@
+// PORT MODE [IP]. Mode 0 GET /, 1 loopback server, 2 wrong pin,
+// 3 require 2xx, 4 GET /large, 5 POST /echo, 6 strict GET /missing,
+// 7 GET / with fragmented ClientHello, 8 GET / after active migration,
+// 9 loopback server requiring a valid Retry token.
+// Read pin or seed + length-prefixed DER on stdin.
+import quic
+import h2
+import cert
+import sock
+
+fn routes(req: h2.Request, fields: u8[], body: u8[], mut out: u8[]) -> h2.Reply {
+    if h2.path(req, fields, "/echo") && req.size <= out.len {
+        for i in 0..req.size { out[i] = body[i] }
+        return h2.Reply(200, req.size)
+    }
+    if h2.path(req, fields, "/large") {
+        for i in 0..out.len { out[i] = i % 256 }
+        return h2.Reply(200, out.len)
+    }
+    if h2.path(req, fields, "/") {
+        data = [0, 255, 65, 13, 10]
+        for i in 0..data.len { out[i] = data[i] }
+        return h2.Reply(200, data.len)
+    }
+    return h2.Reply(404, 0)
+}
+
+fn server(port: u64, retry: bool) {
+    seed = bytes(32)
+    der = heap(16384)
+    dn = cert.readIdentity(mut seed, mut der)
+    if dn == 0 { sock.quit(4) }
+    if retry { sock.quit(quic.serveRetry(port, seed, der, dn, routes)) }
+    sock.quit(quic.serve(port, seed, der, dn, routes))
+}
+
+fn main() {
+    port = sock.argNumber(1, 0)
+    mode = sock.argNumber(2, 0)
+    if mode > 9 { sock.quit(1) }
+    if mode == 1 || mode == 9 {
+        server(port, mode == 9)
+        return
+    }
+    pin = bytes(32)
+    if !cert.readPin(mut pin) { sock.quit(4) }
+    if mode == 2 { pin[0] = pin[0] ^ 1 }
+    target = "/"
+    data = bytes(8000)
+    n = 0
+    if mode == 4 { target = "/large" }
+    if mode == 5 {
+        target = "/echo"
+        n = data.len
+        for i in 0..n { data[i] = i % 256 }
+    }
+    if mode == 6 { target = "/missing" }
+    out = heap(16384)
+    fragment = 1050
+    if mode == 7 { fragment = 64 }
+    reply = quic.exchangePath(sock.argNumber(3, 2130706433), port, "localhost", pin, target,
+                         mode == 5, data, n, fragment, mode == 8, mut out)
+    if reply.error != 0 { sock.quit(reply.error) }
+    if mode >= 3 && (reply.status < 200 || reply.status >= 300) { sock.quit(62) }
+    sock.output(out, 0, reply.size)
+}

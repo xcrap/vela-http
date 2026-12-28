@@ -1,0 +1,87 @@
+fn hcBoundary() -> Result {
+    seed = bytes(24)
+    if linuxsys.osRandom(mut seed, 0) != seed.len { return failure("HTTP boundary entropy unavailable") }
+    digits = "0123456789abcdef"
+    out = bytes(48)
+    for i in 0..24 {
+        out[i * 2] = digits[seed[i] / 16]
+        out[i * 2 + 1] = digits[seed[i] % 16]
+    }
+    return bytesText(out)
+}
+
+// The span table is validated by checkParts before any files are opened.
+// Build the wire entity once so redirects and retries see the same bytes.
+fn hcMultipart(parts: string, spans: u64[], boundary: string) -> Result<Blob> {
+    if spans.len == 0 || spans[0] == 0 || spans[0] > 64 || spans.len < 1 + spans[0] * 4 {
+        return failure("invalid HTTP multipart description")
+    }
+    body = byteVector(parts.len)
+    start = 0
+    for i in 0..spans[0] {
+        at = 1 + i * 4
+        name = slice(parts, start, spans[at])?
+        media = slice(parts, spans[at] + 1, spans[at + 1])?
+        value = slice(parts, spans[at + 2], spans[at + 3])?
+        start = spans[at + 3]
+        prefix = "--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + name + "\""
+        content = textBytes(value)?
+        if media != "" {
+            first = value.len
+            while first > 0 && value[first - 1] != '/' { first = first - 1 }
+            filename = slice(value, first, value.len)?
+            prefix = prefix + "; filename=\"" + filename + "\"\r\nContent-Type: " + media
+            content = readPath(value, 1_073_741_824)?
+        }
+        prefix = prefix + "\r\n\r\n"
+        suffix = "\r\n"
+        if i + 1 == spans[0] { suffix = suffix + "--" + boundary + "--\r\n" }
+        size = body.len + prefix.len + content.len + suffix.len
+        if size > 1_073_741_824 { return failure("HTTP upload exceeds 1 GiB") }
+        push(mut body, prefix)
+        for j in 0..content.len { push(mut body, content[j]) }
+        push(mut body, suffix)
+    }
+    out = heap(body.len)
+    for i in 0..body.len { out[i] = body[i] }
+    return success(freeze(out))
+}
+
+// osOpen never follows a symlink and accepts only regular files. Retain the
+// original inode and timestamps so a replacement or edit before wait aborts.
+fn hcDestination(path: string) -> Result<Blob> {
+    info = bytes(64)
+    fd = linuxsys.osOpen(path, 0)
+    if fd == 0 - 2 { return snapshot(info, 0, 0) }
+    if fd > 2147483647 { return failure("invalid HTTP download destination") }
+    status = linuxsys.osFileInfo(fd, mut info)
+    sock.close(fd)
+    if status != 0 || (sock.unpack(info, 16) & 61440) != 32768 {
+        return failure("expected a regular HTTP download destination")
+    }
+    return success(freeze(info))
+}
+
+// Only wait may publish. Poll and cancel leave the original path untouched.
+fn hcPublish(id: u64) -> Result {
+    status = statusCode(slotText(id, 11))
+    if status < 200 || status >= 300 { return success("") }
+    path = slotText(id, 9)
+    before = slotBlob(id, 15)
+    after = hcDestination(path)?
+    if before != after { return failure("HTTP download destination changed") }
+    body = slotBlob(id, 12)
+    if slotText(id, 8) != "" {
+        prefix = slotBlob(id, 13)
+        current = readPath(path, 1_073_741_823)?
+        if prefix != current { return failure("HTTP download prefix changed") }
+        if status == 206 {
+            if prefix.len + body.len != slotGet(id, 14) { return failure("incomplete HTTP resume range") }
+            full = heap(prefix.len + body.len)
+            copyBytes(mut full, 0, prefix, 0, prefix.len)
+            copyBytes(mut full, prefix.len, body, 0, body.len)
+            return atomicWrite(path, full)
+        }
+    }
+    return atomicWrite(path, body)
+}

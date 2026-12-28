@@ -1,0 +1,844 @@
+// Pure Vela HTTP content codings behind hasCodec and compressNative.
+// gzip is RFC 1952 from the gzip module. zstd is one RFC 8878 frame with a
+// single-segment header, the exact content size, no checksum and blocks of
+// at most 128 KiB. Brotli is one RFC 7932 stream with a 64 KiB window. Both
+// use greedy LZ77 matches within 32 KiB. zstd blocks carry raw literals and
+// sequences coded with the predefined FSE tables. Brotli meta-blocks carry
+// prefix codes built from their own histograms. A block that would not
+// shrink, or that fails a structural self-check, is stored instead. Output
+// never depends on the destination size: a short destination yields 0.
+
+fn hasCodec(coding: string) -> bool {
+    return coding == "gzip" || coding == "zstd" || coding == "br"
+}
+
+// Mirrors the former provider contract: invalid arguments and unknown
+// codings are errors, while a run that does not fit the destination is an
+// ordinary result of 0 bytes.
+fn compressNative(coding: string, input: u8[], mut output: u8[], level: u64) -> Result<u64> {
+    if output.len == 0 || output.len > 4294967295 || input.len > 4294967295 || level > 2147483647 {
+        return failure("invalid HTTP compression arguments")
+    }
+    if !hasCodec(coding) { return failure("HTTP codec unavailable") }
+    chain = 16 + 4 * level
+    if level > 12 { chain = 64 }
+    written = 0
+    if coding == "gzip" {
+        written = gzip.encode(input, input.len, mut output)
+    } else if coding == "zstd" {
+        written = hCompressZstd(input, input.len, mut output, chain)
+    } else {
+        written = hCompressBrotli(input, input.len, mut output, chain)
+    }
+    if written > output.len { written = 0 }
+    return success(written)
+}
+
+// Bit writer state: 0 byte position, 1 pending bits, 2 pending count,
+// 3 exclusive byte limit, 4 overflow flag, 5 self-check failure. Bits are
+// packed least significant first. After an overflow the position keeps
+// counting, so sizes stay comparable, but nothing more is written.
+fn hCompressBits(mut out: u8[], mut st: u64[], value: u64, count: u64) {
+    pos = st[0]
+    acc = st[1] | ((value & ((1 << count) - 1)) << st[2])
+    filled = st[2] + count
+    limit = st[3]
+    while filled >= 8 {
+        if pos < limit && pos < out.len {
+            out[pos] = acc & 255
+        } else {
+            st[4] = 1
+        }
+        pos = pos + 1
+        acc = acc >> 8
+        filled = filled - 8
+    }
+    st[0] = pos
+    st[1] = acc
+    st[2] = filled
+}
+
+// floor(log2(x)) for x >= 1.
+fn hCompressLog2(x: u64) -> u64 {
+    r = 0
+    while (x >> (r + 1)) != 0 { r = r + 1 }
+    return r
+}
+
+// Prefix codes are canonical and most significant bit first, so reverse
+// each code for the least-significant-first writer.
+fn hCompressReverse(code: u64, width: u64) -> u64 {
+    result = 0
+    k = 0
+    while k < width {
+        result = (result << 1) | ((code >> k) & 1)
+        k = k + 1
+    }
+    return result
+}
+
+// Hash of the four bytes at i into 32768 buckets. Requires i + 3 < input.len.
+fn hCompressHash(input: u8[], i: u64) -> u64 {
+    key = input[i] | (input[i + 1] << 8) | (input[i + 2] << 16) | (input[i + 3] << 24)
+    return ((key * 2654435761) >> 17) & 32767
+}
+
+// Greedy LZ77 over input[bs..be). Hash heads hold position + 1 (0 is
+// empty) and prev links positions in a ring of 32768, so the chains also
+// reach earlier blocks. A match never crosses be, is at least 4 bytes and
+// lies at most 32767 bytes back. Sequence c inserts runs[c] literals, then
+// copies sizes[c] bytes from dists[c] back. Literals after the last
+// sequence remain pending for the caller. At most (be - bs) / 4 sequences.
+fn hCompressScan(input: u8[], n: u64, bs: u64, be: u64, chain: u64, mut head: u64[], mut prev: u64[], mut runs: u64[], mut sizes: u64[], mut dists: u64[]) -> u64 {
+    i = bs
+    from = bs
+    count = 0
+    while i < be {
+        best = 0
+        far = 0
+        if i + 3 < n {
+            h = hCompressHash(input, i)
+            cand = head[h]
+            prev[i & 32767] = cand
+            head[h] = i + 1
+            most = be - i
+            tries = 0
+            while cand != 0 && tries < chain && best < most && best < 256 && i + 1 - cand <= 32767 {
+                back = cand - 1
+                k = 0
+                while k < most && input[back + k] == input[i + k] { k = k + 1 }
+                if k > best {
+                    best = k
+                    far = i - back
+                }
+                cand = prev[back & 32767]
+                tries = tries + 1
+            }
+        }
+        if best >= 4 {
+            runs[count] = i - from
+            sizes[count] = best
+            dists[count] = far
+            count = count + 1
+            j = i + 1
+            i = i + best
+            while j < i {
+                if j + 3 < n {
+                    slot = hCompressHash(input, j)
+                    prev[j & 32767] = head[slot]
+                    head[slot] = j + 1
+                }
+                j = j + 1
+            }
+            from = i
+        } else {
+            i = i + 1
+        }
+    }
+    return count
+}
+
+// ---------------------------------------------------------------- zstd
+
+// One predefined FSE table (RFC 8878 4.1.1) from its normalized counts,
+// one digit per symbol with "0" standing for the -1 probability. With
+// S = 2^log, t[at..) holds the bit count per state, t[at + S..) the
+// baseline, t[at + 2S..) the symbol and t[at + 3S + s * S + x] the state
+// that decodes symbol s and moves to state x. Returns false when the
+// counts or the resulting transitions are inconsistent.
+fn hCompressFse(norm: string, log: u64, mut t: u64[], at: u64) -> bool {
+    size = 1 << log
+    mask = size - 1
+    syms = norm.len
+    total = 0
+    for s in 0..syms {
+        c = norm[s] - '0'
+        if c == 0 { c = 1 }
+        total = total + c
+    }
+    if total != size { return false }
+    high = size - 1
+    for s in 0..syms {
+        if norm[s] == '0' {
+            t[at + 2 * size + high] = s
+            high = high - 1
+        }
+    }
+    step = (size >> 1) + (size >> 3) + 3
+    p = 0
+    for s in 0..syms {
+        for k in 0..norm[s] - '0' {
+            t[at + 2 * size + p] = s
+            p = (p + step) & mask
+            while p > high { p = (p + step) & mask }
+        }
+    }
+    if p != 0 { return false }
+    for k in 0..syms * size { t[at + 3 * size + k] = size }
+    next = array(syms)
+    for s in 0..syms {
+        next[s] = norm[s] - '0'
+        if next[s] == 0 { next[s] = 1 }
+    }
+    for u in 0..size {
+        s = t[at + 2 * size + u]
+        x = next[s]
+        next[s] = x + 1
+        b = log - hCompressLog2(x)
+        first = (x << b) - size
+        t[at + u] = b
+        t[at + size + u] = first
+        for r in first..first + (1 << b) {
+            if r >= size || t[at + 3 * size + s * size + r] != size { return false }
+            t[at + 3 * size + s * size + r] = u
+        }
+    }
+    for k in 0..syms * size {
+        if t[at + 3 * size + k] == size { return false }
+    }
+    return true
+}
+
+// Literal length baselines in tab[0..36) with extra bits in tab[36..72),
+// match length baselines in tab[72..125) with extra bits in tab[125..178).
+// Extra bit counts above the zero-bit codes are letters from 'a' = 0.
+fn hCompressZstdLengths(mut tab: u64[]) {
+    literals = "bbbbccddeghijklmnopq"
+    matches = "bbbbccddeefhijklmnopq"
+    base = 0
+    for c in 0..36 {
+        x = 0
+        if c >= 16 { x = literals[c - 16] - 'a' }
+        tab[c] = base
+        tab[36 + c] = x
+        base = base + (1 << x)
+    }
+    base = 3
+    for c in 0..53 {
+        x = 0
+        if c >= 32 { x = matches[c - 32] - 'a' }
+        tab[72 + c] = base
+        tab[125 + c] = x
+        base = base + (1 << x)
+    }
+}
+
+// Codes for one sequence: q[0..3) literal length code, extra value and
+// bit count, q[3..6) the same for the match length, q[6] the offset code
+// and q[7] its extra value. Offsets are always sent as new offsets, so
+// Offset_Value = offset + 3 and no repeat offset is ever referenced.
+fn hCompressZstdCodes(ll: u64, ml: u64, off: u64, tab: u64[], mut q: u64[]) {
+    a = ll
+    if ll >= 16 {
+        a = 16
+        while a < 35 && tab[a + 1] <= ll { a = a + 1 }
+    }
+    b = 0
+    if ml < 35 {
+        b = ml - 3
+    } else {
+        b = 32
+        while b < 52 && tab[73 + b] <= ml { b = b + 1 }
+    }
+    v = off + 3
+    o = hCompressLog2(v)
+    q[0] = a
+    q[1] = ll - tab[a]
+    q[2] = tab[36 + a]
+    q[3] = b
+    q[4] = ml - tab[72 + b]
+    q[5] = tab[125 + b]
+    q[6] = o
+    q[7] = v - (1 << o)
+}
+
+// Compressed block content at out[start..): raw literals, then the
+// sequences in Predefined_Mode for all three codes. The backward bitstream
+// is written last sequence first, so the decoder reads the initial states
+// (literal length, offset, match length), then for each sequence the offset,
+// match length and literal length extra bits followed by the literal length,
+// match length and offset state updates. Returns the end, or 0 when out is
+// too small. Requires count > 0.
+fn hCompressZstdBody(input: u8[], bs: u64, be: u64, count: u64, runs: u64[], sizes: u64[], dists: u64[], fse: u64[], tab: u64[], mut out: u8[], start: u64) -> u64 {
+    copied = 0
+    for c in 0..count { copied = copied + sizes[c] }
+    lits = be - bs - copied
+    p = start
+    wide = 1
+    if lits > 31 { wide = 2 }
+    if lits > 4095 { wide = 3 }
+    if p > out.len || out.len - p < wide + lits + 4 { return 0 }
+    if wide == 1 {
+        out[p] = lits << 3
+    } else if wide == 2 {
+        out[p] = ((lits & 15) << 4) | 4
+        out[p + 1] = lits >> 4
+    } else {
+        out[p] = ((lits & 15) << 4) | 12
+        out[p + 1] = (lits >> 4) & 255
+        out[p + 2] = lits >> 12
+    }
+    p = p + wide
+    cursor = bs
+    for c in 0..count {
+        for k in 0..runs[c] { out[p + k] = input[cursor + k] }
+        p = p + runs[c]
+        cursor = cursor + runs[c] + sizes[c]
+    }
+    while cursor < be {
+        out[p] = input[cursor]
+        p = p + 1
+        cursor = cursor + 1
+    }
+    if count < 128 {
+        out[p] = count
+        p = p + 1
+    } else if count < 32512 {
+        out[p] = (count >> 8) + 128
+        out[p + 1] = count & 255
+        p = p + 2
+    } else {
+        out[p] = 255
+        out[p + 1] = (count - 32512) & 255
+        out[p + 2] = (count - 32512) >> 8
+        p = p + 3
+    }
+    out[p] = 0
+    p = p + 1
+    st = array(6)
+    st[0] = p
+    st[3] = out.len
+    q = array(8)
+    j = count - 1
+    hCompressZstdCodes(runs[j], sizes[j], dists[j], tab, mut q)
+    stateLL = fse[192 + q[0] * 64]
+    stateML = fse[2688 + q[3] * 64]
+    stateOF = fse[6176 + q[6] * 32]
+    hCompressBits(mut out, mut st, q[1], q[2])
+    hCompressBits(mut out, mut st, q[4], q[5])
+    hCompressBits(mut out, mut st, q[7], q[6])
+    while j > 0 {
+        j = j - 1
+        hCompressZstdCodes(runs[j], sizes[j], dists[j], tab, mut q)
+        d = fse[6176 + q[6] * 32 + stateOF]
+        hCompressBits(mut out, mut st, stateOF - fse[6112 + d], fse[6080 + d])
+        stateOF = d
+        d = fse[2688 + q[3] * 64 + stateML]
+        hCompressBits(mut out, mut st, stateML - fse[2560 + d], fse[2496 + d])
+        stateML = d
+        d = fse[192 + q[0] * 64 + stateLL]
+        hCompressBits(mut out, mut st, stateLL - fse[64 + d], fse[d])
+        stateLL = d
+        hCompressBits(mut out, mut st, q[1], q[2])
+        hCompressBits(mut out, mut st, q[4], q[5])
+        hCompressBits(mut out, mut st, q[7], q[6])
+    }
+    hCompressBits(mut out, mut st, stateML, 6)
+    hCompressBits(mut out, mut st, stateOF, 5)
+    hCompressBits(mut out, mut st, stateLL, 6)
+    hCompressBits(mut out, mut st, 1, 1)
+    hCompressBits(mut out, mut st, 0, (8 - st[2]) % 8)
+    if st[4] != 0 { return 0 }
+    return st[0]
+}
+
+// One block with its 3-byte header at out[pos]. A compressed block must be
+// strictly smaller than its content, otherwise the block is raw.
+fn hCompressZstdBlock(input: u8[], bs: u64, be: u64, last: u64, count: u64, runs: u64[], sizes: u64[], dists: u64[], fse: u64[], tab: u64[], mut out: u8[], pos: u64) -> u64 {
+    raw = be - bs
+    if pos > out.len || out.len - pos < 3 { return 0 }
+    start = pos + 3
+    end = 0
+    if count > 0 {
+        end = hCompressZstdBody(input, bs, be, count, runs, sizes, dists, fse, tab, mut out, start)
+    }
+    kind = 2
+    if end == 0 || end - start >= raw {
+        if out.len - start < raw { return 0 }
+        for k in 0..raw { out[start + k] = input[bs + k] }
+        end = start + raw
+        kind = 0
+    }
+    word = last | (kind << 1) | ((end - start) << 3)
+    out[pos] = word & 255
+    out[pos + 1] = (word >> 8) & 255
+    out[pos + 2] = (word >> 16) & 255
+    return end
+}
+
+// Magic 28 B5 2F FD, a Single_Segment descriptor with the smallest
+// Frame_Content_Size field (1 byte, 2 bytes storing size - 256, or 4
+// bytes), no dictionary and no checksum, then the blocks. Empty input is
+// one empty last raw block.
+fn hCompressZstd(input: u8[], n: u64, mut out: u8[], chain: u64) -> u64 {
+    if n > input.len || n > 4294967295 { return 0 }
+    hdr = 6
+    if n > 255 { hdr = 7 }
+    if n > 65791 { hdr = 9 }
+    if out.len < hdr + 3 { return 0 }
+    out[0] = 40
+    out[1] = 181
+    out[2] = 47
+    out[3] = 253
+    if n <= 255 {
+        out[4] = 32
+        out[5] = n
+    } else if n <= 65791 {
+        out[4] = 96
+        out[5] = (n - 256) & 255
+        out[6] = (n - 256) >> 8
+    } else {
+        out[4] = 160
+        for k in 0..4 { out[5 + k] = (n >> (8 * k)) & 255 }
+    }
+    if n == 0 {
+        out[hdr] = 1
+        out[hdr + 1] = 0
+        out[hdr + 2] = 0
+        return hdr + 3
+    }
+    // Literal length (log 6), match length (log 6) and offset (log 5).
+    fse = array(7104)
+    ready = hCompressFse("4322222222222111" + "2222222223211111" + "0000", 6, mut fse, 0)
+    if ready {
+        ready = hCompressFse("1432222221111111" + "1111111111111111" + "1111111111111100" + "00000", 6, mut fse, 2496)
+    }
+    if ready {
+        ready = hCompressFse("1111112221111111" + "1111111100000", 5, mut fse, 6080)
+    }
+    tab = array(178)
+    hCompressZstdLengths(mut tab)
+    head = array(32768)
+    prev = array(32768)
+    runs = array(32770)
+    sizes = array(32770)
+    dists = array(32770)
+    pos = hdr
+    start = 0
+    while start < n {
+        stop = start + 131072
+        if stop > n { stop = n }
+        count = 0
+        if ready {
+            count = hCompressScan(input, n, start, stop, chain, mut head, mut prev, mut runs, mut sizes, mut dists)
+        }
+        last = 0
+        if stop == n { last = 1 }
+        pos = hCompressZstdBlock(input, start, stop, last, count, runs, sizes, dists, fse, tab, mut out, pos)
+        if pos == 0 { return 0 }
+        start = stop
+    }
+    return pos
+}
+
+// -------------------------------------------------------------- Brotli
+
+// Insert length baselines tab[0..24) and extra bits tab[24..48), copy
+// length baselines tab[48..72) and extra bits tab[72..96) (RFC 7932 5).
+fn hCompressBrotliLengths(mut tab: u64[]) {
+    inserts = "bbccddeeffghijkmoy"
+    copies = "bbccddeeffghijky"
+    a = 0
+    b = 2
+    for c in 0..24 {
+        x = 0
+        if c >= 6 { x = inserts[c - 6] - 'a' }
+        y = 0
+        if c >= 8 { y = copies[c - 8] - 'a' }
+        tab[c] = a
+        tab[24 + c] = x
+        tab[48 + c] = b
+        tab[72 + c] = y
+        a = a + (1 << x)
+        b = b + (1 << y)
+    }
+}
+
+// The largest length code whose baseline does not exceed v.
+fn hCompressBrotliCode(tab: u64[], at: u64, v: u64) -> u64 {
+    c = 0
+    while c < 23 && tab[at + c + 1] <= v { c = c + 1 }
+    return c
+}
+
+// Insert-and-copy symbol that reads an explicit distance (128..703).
+fn hCompressBrotliCommand(ic: u64, cc: u64) -> u64 {
+    cell = (ic >> 3) * 3 + (cc >> 3)
+    base = 128
+    if cell == 1 { base = 192 } else if cell == 2 { base = 384 } else if cell == 3 { base = 256 }
+    if cell == 4 { base = 320 } else if cell == 5 { base = 512 } else if cell == 6 { base = 448 }
+    if cell == 7 { base = 576 } else if cell == 8 { base = 640 }
+    return base + ((ic & 7) << 3) + (cc & 7)
+}
+
+// Distance symbol 16.. for a backward distance d >= 1 with NPOSTFIX = 0
+// and NDIRECT = 0. Its extra field is the low hCompressLog2(d + 3) - 1 bits
+// of d + 3.
+fn hCompressBrotliDistance(d: u64) -> u64 {
+    v = d + 3
+    nb = hCompressLog2(v) - 1
+    return 16 + 2 * (nb - 1) + ((v >> nb) & 1)
+}
+
+// ISLAST = 0, MNIBBLES and MLEN - 1 with the fewest nibbles.
+fn hCompressBrotliLength(mut out: u8[], mut st: u64[], m: u64) {
+    v = m - 1
+    nibbles = 4
+    if v >= 65536 { nibbles = 5 }
+    if v >= 1048576 { nibbles = 6 }
+    hCompressBits(mut out, mut st, 0, 1)
+    hCompressBits(mut out, mut st, nibbles - 4, 2)
+    hCompressBits(mut out, mut st, v, 4 * nibbles)
+}
+
+// Uncompressed meta-block: header, ISUNCOMPRESSED, zero padding, bytes.
+fn hCompressBrotliStored(input: u8[], bs: u64, be: u64, mut out: u8[], mut st: u64[]) {
+    hCompressBrotliLength(mut out, mut st, be - bs)
+    hCompressBits(mut out, mut st, 1, 1)
+    hCompressBits(mut out, mut st, 0, (8 - st[2]) % 8)
+    for k in bs..be { hCompressBits(mut out, mut st, input[k], 8) }
+}
+
+// Index of the lightest live node below total, lowest index on ties.
+fn hCompressLightest(weight: u64[], alive: u64[], total: u64) -> u64 {
+    best = total
+    for k in 0..total {
+        if alive[k] != 0 && (best == total || weight[k] < weight[best]) { best = k }
+    }
+    return best
+}
+
+// Huffman code lengths for freq[at..at + n) into depth[at..), at most
+// limit bits. Small counts are raised to a doubling floor until the tree
+// fits; equal weights always fit because the alphabets hold at most
+// 2^limit used symbols. One used symbol gets length 1, none gets nothing.
+fn hCompressHuffman(freq: u64[], at: u64, n: u64, limit: u64, mut depth: u64[]) {
+    used = 0
+    for j in 0..n {
+        depth[at + j] = 0
+        if freq[at + j] != 0 { used = used + 1 }
+    }
+    if used == 0 { return }
+    if used == 1 {
+        for j in 0..n {
+            if freq[at + j] != 0 { depth[at + j] = 1 }
+        }
+        return
+    }
+    nodes = 2 * used - 1
+    weight = array(nodes)
+    parent = array(nodes)
+    alive = array(nodes)
+    rank = array(nodes)
+    symbols = array(used)
+    least = 1
+    done = false
+    while !done {
+        m = 0
+        for j in 0..n {
+            if freq[at + j] != 0 {
+                w = freq[at + j]
+                if w < least { w = least }
+                weight[m] = w
+                alive[m] = 1
+                symbols[m] = j
+                m = m + 1
+            }
+        }
+        total = used
+        while total < nodes {
+            a = hCompressLightest(weight, alive, total)
+            alive[a] = 0
+            b = hCompressLightest(weight, alive, total)
+            alive[b] = 0
+            weight[total] = weight[a] + weight[b]
+            alive[total] = 1
+            parent[a] = total
+            parent[b] = total
+            total = total + 1
+        }
+        // Parents always follow their children, so walk down from the root.
+        rank[nodes - 1] = 0
+        deepest = 0
+        k = nodes - 1
+        while k > 0 {
+            k = k - 1
+            rank[k] = rank[parent[k]] + 1
+            if rank[k] > deepest { deepest = rank[k] }
+        }
+        if deepest <= limit {
+            for j in 0..used { depth[at + symbols[j]] = rank[j] }
+            done = true
+        } else {
+            least = least * 2
+        }
+    }
+}
+
+// Canonical codes (by length, then symbol) for depth[at..at + n), bit
+// reversed for the writer. Lengths are at most 15.
+fn hCompressCanon(depth: u64[], at: u64, n: u64, mut code: u64[]) {
+    count = array(17)
+    for j in 0..n { count[depth[at + j]] = count[depth[at + j]] + 1 }
+    count[0] = 0
+    next = array(17)
+    c = 0
+    for b in 1..16 {
+        c = (c + count[b - 1]) << 1
+        next[b] = c
+    }
+    for j in 0..n {
+        d = depth[at + j]
+        code[at + j] = 0
+        if d != 0 {
+            code[at + j] = hCompressReverse(next[d], d)
+            next[d] = next[d] + 1
+        }
+    }
+}
+
+// Complex prefix code (RFC 7932 3.5) for a complete set of lengths. Zero
+// runs use one repeat code 17 of 3..10 at a time and never two in a row, so
+// no repeat count is ever extended. Lengths after the last used symbol are
+// implied. HSKIP is 0 and trailing zero code length code lengths are
+// omitted once the code length code is complete. A code length code with a
+// single symbol is read with zero bits per length.
+fn hCompressComplex(depth: u64[], at: u64, n: u64, mut out: u8[], mut st: u64[]) {
+    last = 0
+    space = 0
+    for j in 0..n {
+        d = depth[at + j]
+        if d != 0 {
+            last = j
+            if d > 15 { st[5] = 1 } else { space = space + (32768 >> d) }
+        }
+    }
+    if space != 32768 { st[5] = 1 }
+    tokens = array(n + 1)
+    extras = array(n + 1)
+    t = 0
+    i = 0
+    while i <= last {
+        d = depth[at + i]
+        if d != 0 {
+            tokens[t] = d
+            t = t + 1
+            i = i + 1
+        } else {
+            run = 0
+            while i + run < last && depth[at + i + run] == 0 { run = run + 1 }
+            i = i + run
+            joined = false
+            while run > 0 {
+                if run >= 3 && !joined {
+                    k = run
+                    if k > 10 { k = 10 }
+                    tokens[t] = 17
+                    extras[t] = k - 3
+                    run = run - k
+                    joined = true
+                } else {
+                    tokens[t] = 0
+                    run = run - 1
+                    joined = false
+                }
+                t = t + 1
+            }
+        }
+    }
+    hist = array(18)
+    for k in 0..t { hist[tokens[k]] = hist[tokens[k]] + 1 }
+    lengths = array(18)
+    hCompressHuffman(hist, 0, 18, 5, mut lengths)
+    codes = array(18)
+    hCompressCanon(lengths, 0, 18, mut codes)
+    kinds = 0
+    room = 0
+    for k in 0..18 {
+        if lengths[k] != 0 {
+            kinds = kinds + 1
+            room = room + (32 >> lengths[k])
+        }
+    }
+    if kinds == 0 || (kinds > 1 && room != 32) { st[5] = 1 }
+    // Storage order 1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, ..., 15 as 'a' + value.
+    order = "bcdeafrgqhijklmnop"
+    stop = 18
+    if kinds > 1 {
+        while stop > 0 && lengths[order[stop - 1] - 'a'] == 0 { stop = stop - 1 }
+    }
+    hCompressBits(mut out, mut st, 0, 2)
+    for k in 0..stop {
+        v = lengths[order[k] - 'a']
+        // Static code: 0 = 00, 1 = 0111, 2 = 011, 3 = 10, 4 = 01, 5 = 1111,
+        // read right to left.
+        if v == 0 {
+            hCompressBits(mut out, mut st, 0, 2)
+        } else if v == 1 {
+            hCompressBits(mut out, mut st, 7, 4)
+        } else if v == 2 {
+            hCompressBits(mut out, mut st, 3, 3)
+        } else if v == 3 {
+            hCompressBits(mut out, mut st, 2, 2)
+        } else if v == 4 {
+            hCompressBits(mut out, mut st, 1, 2)
+        } else {
+            hCompressBits(mut out, mut st, 15, 4)
+        }
+    }
+    for k in 0..t {
+        s = tokens[k]
+        if kinds > 1 { hCompressBits(mut out, mut st, codes[s], lengths[s]) }
+        if s == 17 { hCompressBits(mut out, mut st, extras[k], 3) }
+    }
+}
+
+// Prefix code for freq[at..at + n) with ALPHABET_BITS = width. Up to four
+// used symbols take a simple code: one symbol costs zero bits, two have
+// length 1, three have lengths 1, 2, 2 in listed order (the most frequent
+// first), four have length 2 (tree-select 0). An unused alphabet sends
+// symbol 0 alone. Fills depth and code at the same offsets.
+fn hCompressPrefix(freq: u64[], at: u64, n: u64, width: u64, mut depth: u64[], mut code: u64[], mut out: u8[], mut st: u64[]) {
+    used = 0
+    syms = array(4)
+    for j in 0..n {
+        depth[at + j] = 0
+        if freq[at + j] != 0 {
+            if used < 4 { syms[used] = j }
+            used = used + 1
+        }
+    }
+    if used > 4 {
+        hCompressHuffman(freq, at, n, 15, mut depth)
+        hCompressComplex(depth, at, n, mut out, mut st)
+    } else {
+        if used == 0 { used = 1 }
+        if used == 3 {
+            top = 0
+            if freq[at + syms[1]] > freq[at + syms[top]] { top = 1 }
+            if freq[at + syms[2]] > freq[at + syms[top]] { top = 2 }
+            first = syms[top]
+            syms[top] = syms[0]
+            syms[0] = first
+        }
+        hCompressBits(mut out, mut st, 1, 2)
+        hCompressBits(mut out, mut st, used - 1, 2)
+        for k in 0..used { hCompressBits(mut out, mut st, syms[k], width) }
+        if used == 4 { hCompressBits(mut out, mut st, 0, 1) }
+        if used > 1 {
+            for k in 0..used { depth[at + syms[k]] = 2 }
+            if used == 2 { depth[at + syms[1]] = 1 }
+            if used <= 3 { depth[at + syms[0]] = 1 }
+        }
+    }
+    hCompressCanon(depth, at, n, mut code)
+}
+
+// One command: insert-and-copy symbol, insert extra bits, copy extra bits
+// and the inserted literals. A zero copy marks the final insert-only
+// command, which uses copy code 0 and ends the meta-block before any
+// distance is read.
+fn hCompressBrotliInsert(input: u8[], at: u64, inserts: u64, copies: u64, tab: u64[], depth: u64[], code: u64[], mut out: u8[], mut st: u64[]) {
+    ic = hCompressBrotliCode(tab, 0, inserts)
+    cc = 0
+    if copies != 0 { cc = hCompressBrotliCode(tab, 48, copies) }
+    sym = 256 + hCompressBrotliCommand(ic, cc)
+    hCompressBits(mut out, mut st, code[sym], depth[sym])
+    hCompressBits(mut out, mut st, inserts - tab[ic], tab[24 + ic])
+    if copies != 0 { hCompressBits(mut out, mut st, copies - tab[48 + cc], tab[72 + cc]) }
+    for k in 0..inserts {
+        b = input[at + k]
+        hCompressBits(mut out, mut st, code[b], depth[b])
+    }
+}
+
+// Compressed meta-block for input[bs..be): one block type per category,
+// NPOSTFIX = 0, NDIRECT = 0, one literal tree (context mode LSB6) and one
+// distance tree. freq, depth and code hold literals at 0, insert-and-copy
+// symbols at 256 and distance symbols at 960.
+fn hCompressBrotliBlock(input: u8[], bs: u64, be: u64, count: u64, runs: u64[], sizes: u64[], dists: u64[], tab: u64[], mut freq: u64[], mut depth: u64[], mut code: u64[], mut out: u8[], mut st: u64[]) {
+    for k in 0..1024 { freq[k] = 0 }
+    cursor = bs
+    for c in 0..count {
+        for k in 0..runs[c] { freq[input[cursor + k]] = freq[input[cursor + k]] + 1 }
+        sym = 256 + hCompressBrotliCommand(hCompressBrotliCode(tab, 0, runs[c]), hCompressBrotliCode(tab, 48, sizes[c]))
+        freq[sym] = freq[sym] + 1
+        far = 960 + hCompressBrotliDistance(dists[c])
+        freq[far] = freq[far] + 1
+        cursor = cursor + runs[c] + sizes[c]
+    }
+    tail = be - cursor
+    if tail > 0 {
+        for k in 0..tail { freq[input[cursor + k]] = freq[input[cursor + k]] + 1 }
+        sym = 256 + hCompressBrotliCommand(hCompressBrotliCode(tab, 0, tail), 0)
+        freq[sym] = freq[sym] + 1
+    }
+    hCompressBrotliLength(mut out, mut st, be - bs)
+    // ISUNCOMPRESSED, NBLTYPESL, NBLTYPESI, NBLTYPESD, NPOSTFIX (2),
+    // NDIRECT (4), CMODE (2), NTREESL and NTREESD are all zero.
+    hCompressBits(mut out, mut st, 0, 14)
+    hCompressPrefix(freq, 0, 256, 8, mut depth, mut code, mut out, mut st)
+    hCompressPrefix(freq, 256, 704, 10, mut depth, mut code, mut out, mut st)
+    hCompressPrefix(freq, 960, 64, 6, mut depth, mut code, mut out, mut st)
+    cursor = bs
+    for c in 0..count {
+        hCompressBrotliInsert(input, cursor, runs[c], sizes[c], tab, depth, code, mut out, mut st)
+        v = dists[c] + 3
+        nb = hCompressLog2(v) - 1
+        far = 960 + hCompressBrotliDistance(dists[c])
+        hCompressBits(mut out, mut st, code[far], depth[far])
+        hCompressBits(mut out, mut st, v & ((1 << nb) - 1), nb)
+        cursor = cursor + runs[c] + sizes[c]
+    }
+    if tail > 0 {
+        hCompressBrotliInsert(input, cursor, tail, 0, tab, depth, code, mut out, mut st)
+    }
+}
+
+// WBITS = 16 (a single 0 bit; distances up to 65520), then meta-blocks of
+// at most 128 KiB, each compressed or stored, and a final empty ISLAST
+// meta-block with zero padding. Empty input is the single byte 06.
+fn hCompressBrotli(input: u8[], n: u64, mut out: u8[], chain: u64) -> u64 {
+    if n > input.len || n > 4294967295 { return 0 }
+    st = array(6)
+    st[3] = out.len
+    hCompressBits(mut out, mut st, 0, 1)
+    if n > 0 {
+        tab = array(96)
+        hCompressBrotliLengths(mut tab)
+        head = array(32768)
+        prev = array(32768)
+        runs = array(32770)
+        sizes = array(32770)
+        dists = array(32770)
+        freq = array(1024)
+        depth = array(1024)
+        code = array(1024)
+        start = 0
+        while start < n {
+            stop = start + 131072
+            if stop > n { stop = n }
+            count = hCompressScan(input, n, start, stop, chain, mut head, mut prev, mut runs, mut sizes, mut dists)
+            mark = st[0]
+            pending = st[1]
+            filled = st[2]
+            before = mark * 8 + filled
+            hCompressBrotliBlock(input, start, stop, count, runs, sizes, dists, tab, mut freq, mut depth, mut code, mut out, mut st)
+            if st[5] != 0 || st[0] * 8 + st[2] - before >= 8 * (stop - start) {
+                st[0] = mark
+                st[1] = pending
+                st[2] = filled
+                st[4] = 0
+                st[5] = 0
+                hCompressBrotliStored(input, start, stop, mut out, mut st)
+            }
+            if st[4] != 0 { return 0 }
+            start = stop
+        }
+    }
+    // ISLAST = 1, ISLASTEMPTY = 1.
+    hCompressBits(mut out, mut st, 3, 2)
+    hCompressBits(mut out, mut st, 0, (8 - st[2]) % 8)
+    if st[4] != 0 { return 0 }
+    return st[0]
+}

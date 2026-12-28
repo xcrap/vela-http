@@ -1,0 +1,169 @@
+// RFC 6455 framing over caller-owned buffers. Nothing here allocates.
+// Every function reads at most n input bytes and checks each index against
+// both n and the capacity of every buffer it touches.
+//
+// parse validates one frame at a time. Sequencing across frames is the
+// caller's job: a continuation (opcode 0) must follow an unfinished text or
+// binary frame, a new text or binary frame must not interrupt one, and
+// control frames may arrive between fragments. Text payloads and close
+// reasons still need UTF-8 validation, and the caller should bound info[5]
+// by its buffer size, because a larger frame stays incomplete forever.
+
+fn validOpcode(opcode: u64) -> bool {
+    return opcode <= 2 || (opcode >= 8 && opcode <= 10)
+}
+
+// Close codes a peer may send on the wire.
+fn validClose(code: u64) -> bool {
+    return (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014) ||
+        (code >= 3000 && code <= 4999)
+}
+
+// Result: 1 complete frame, 0 incomplete, 2 invalid.
+// info needs at least 6 words:
+//   0 opcode
+//   1 payload offset
+//   2 payload length
+//   3 FIN bit (1 or 0)
+//   4 mask key offset (0 when unmasked)
+//   5 total frame length
+// info is cleared first. While the header, extended length or mask key is
+// partial, parse returns 0 and info[5] stays 0. Once the header is complete,
+// info describes the frame even if parse returns 0 for a missing payload, so
+// info[5] tells the caller how many bytes to wait for. A server reading
+// client frames passes masked=true, a client reading server frames false.
+// n beyond input.len or an info shorter than 6 words is invalid.
+fn parse(input: u8[], n: u64, masked: bool, mut info: u64[]) -> u64 {
+    if info.len < 6 { return 2 }
+    for k in 0..6 { info[k] = 0 }
+    if n > input.len { return 2 }
+    if n == 0 { return 0 }
+    first = input[0]
+    opcode = first & 15
+    fin = first >> 7
+    // 112 covers RSV1, RSV2 and RSV3. No extension is negotiated here.
+    if (first & 112) != 0 || !validOpcode(opcode) { return 2 }
+    if opcode >= 8 && fin == 0 { return 2 }
+    if n < 2 { return 0 }
+    second = input[1]
+    isMasked = second >= 128
+    if isMasked != masked { return 2 }
+    size = second & 127
+    if opcode >= 8 && size > 125 { return 2 }
+    pos = 2
+    if size == 126 {
+        if n < 4 { return 0 }
+        size = input[2] * 256 + input[3]
+        if size < 126 { return 2 }
+        pos = 4
+    } else if size == 127 {
+        if n < 10 { return 0 }
+        if input[2] >= 128 { return 2 }
+        size = 0
+        for i in 2..10 { size = (size << 8) | input[i] }
+        if size <= 65535 { return 2 }
+        pos = 10
+    }
+    key = 0
+    if masked {
+        if n < pos + 4 { return 0 }
+        key = pos
+        pos = pos + 4
+    }
+    total = pos + size
+    if total < pos { return 2 }
+    if opcode == 8 && size == 1 { return 2 }
+    info[0] = opcode
+    info[1] = pos
+    info[2] = size
+    info[3] = fin
+    info[4] = key
+    info[5] = total
+    if total > n { return 0 }
+    if opcode == 8 && size >= 2 {
+        // The status code is the first two payload bytes, after unmasking.
+        high = input[pos]
+        low = input[pos + 1]
+        if masked {
+            high = high ^ input[key]
+            low = low ^ input[key + 1]
+        }
+        code = high * 256 + low
+        // Code 1010 is reserved for clients reporting missing extensions.
+        if !validClose(code) || (code == 1010 && !masked) { return 2 }
+    }
+    return 1
+}
+
+// XOR data[start, start + len) with a key packed little-endian in mask.
+// Byte i of the range uses key byte i % 4, so start must be the first
+// payload byte. Return 0 without writing when the range is out of bounds.
+fn applyMask(mut data: u8[], start: u64, len: u64, mask: u64) -> u64 {
+    if start > data.len || len > data.len - start { return 0 }
+    for i in 0..len {
+        data[start + i] = data[start + i] ^ ((mask >> ((i & 3) * 8)) & 255)
+    }
+    return 1
+}
+
+// Unmask in place with the 4-byte key at key_buf[key_offset, key_offset + 4).
+// Return 1, or 0 without writing if either range is out of bounds. Vela
+// never lends one buffer as mutable and shared in the same call, so when
+// the key sits in the frame itself use unmask_frame instead.
+fn unmask(mut data: u8[], start: u64, len: u64, key_buf: u8[], key_offset: u64) -> u64 {
+    if key_offset > key_buf.len || key_buf.len - key_offset < 4 { return 0 }
+    mask = 0
+    for i in 0..4 { mask = mask | (key_buf[key_offset + i] << (8 * i)) }
+    return applyMask(mut data, start, len, mask)
+}
+
+// Same-buffer form: unmask_frame(mut frame, info[1], info[2], info[4]).
+// The key is read before any byte changes, so overlap cannot corrupt it.
+fn unmask_frame(mut frame: u8[], start: u64, len: u64, key_offset: u64) -> u64 {
+    if key_offset > frame.len || frame.len - key_offset < 4 { return 0 }
+    mask = 0
+    for i in 0..4 { mask = mask | (frame[key_offset + i] << (8 * i)) }
+    return applyMask(mut frame, start, len, mask)
+}
+
+// Write one unmasked server frame with FIN=1 and the shortest length form.
+// Return the frame length, or 0 when nothing valid could be written.
+fn encode(opcode: u64, payload: u8[], n: u64, mut output: u8[]) -> u64 {
+    return write_part(opcode, true, payload, n, mut output)
+}
+
+// Write one unmasked frame, possibly a fragment. A fragmented message is a
+// text or binary frame with fin=false, then continuations (opcode 0), the
+// last with fin=true. Return 0 for an invalid opcode, n beyond payload, a
+// control frame that is fragmented or longer than 125 bytes, a close
+// payload of 1 byte or with an invalid status code, or too little output.
+fn write_part(opcode: u64, fin: bool, payload: u8[], n: u64, mut output: u8[]) -> u64 {
+    if !validOpcode(opcode) || n > payload.len { return 0 }
+    if opcode >= 8 && (!fin || n > 125) { return 0 }
+    if opcode == 8 && n == 1 { return 0 }
+    if opcode == 8 && n >= 2 {
+        code = payload[0] * 256 + payload[1]
+        if !validClose(code) || code == 1010 { return 0 }
+    }
+    head = 2
+    if n >= 65536 {
+        head = 10
+    } else if n >= 126 {
+        head = 4
+    }
+    if output.len < head || n > output.len - head { return 0 }
+    output[0] = opcode
+    if fin { output[0] = opcode | 128 }
+    if head == 2 {
+        output[1] = n
+    } else if head == 4 {
+        output[1] = 126
+        output[2] = n >> 8
+        output[3] = n & 255
+    } else {
+        output[1] = 127
+        for i in 0..8 { output[2 + i] = (n >> ((7 - i) * 8)) & 255 }
+    }
+    for i in 0..n { output[head + i] = payload[i] }
+    return head + n
+}

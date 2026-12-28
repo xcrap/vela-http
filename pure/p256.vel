@@ -1,0 +1,695 @@
+// NIST P-256 (FIPS 186-5, SEC 1) ECDSA with SHA-256 for TLS
+// (ecdsa_secp256r1_sha256).
+import linuxsys
+import sha256
+//
+// publicKey(seed, mut key) writes the 65-byte SEC 1 uncompressed point
+// 04 || X || Y for the 32-byte big-endian private scalar d = seed[0..32].
+// sign(seed, message, n, mut out) writes the strict DER signature
+// SEQUENCE { INTEGER r, INTEGER s } over SHA-256 of message[0..n] and returns
+// its length (at most 72), or 0 on failure. verify(key, message, n,
+// signature, sn) checks the DER signature signature[0..sn] against the
+// 65-byte uncompressed key[0..65].
+//
+// Private scalars must satisfy 1 <= d < n, otherwise publicKey returns false
+// and sign returns 0. The nonce k is drawn from linuxsys.osRandom with
+// rejection sampling until 1 <= k < n, r != 0 and s != 0.
+//
+// verify accepts only DER with minimal lengths: tag 0x30, a one-byte length
+// equal to sn - 2, two INTEGERs with no superfluous leading zero and no sign
+// bit, and nothing after s. It requires 1 <= r, s < n, key[0] = 4,
+// coordinates below p and a point on y^2 = x^3 - 3x + b. The cofactor is 1.
+//
+// Integers modulo p or n are 8 limbs of 32 bits held in u64 words, little
+// endian: value = sum of limb[i] * 2^(32 i). Every stored element is fully
+// reduced. Multiplication is CIOS Montgomery with R = 2^256: a limb product
+// plus a limb plus a carry is at most (2^32 - 1)^2 + 2 (2^32 - 1) = 2^64 - 1,
+// so no u64 sum wraps. Field elements and point coordinates stay in
+// Montgomery form; scalars stay in normal form except where noted.
+//
+// Points are Jacobian (X, Y, Z) with x = X/Z^2 and y = Y/Z^3; Z = 0 is the
+// point at infinity. Addition computes the general sum, the doubling and
+// both pass-through cases, then picks the result with masks.
+//
+// Secret scalars only drive masked selects over fixed loop bounds. Field
+// inversion and the exponent bits it branches on are public (p - 2, n - 2).
+// Everything lives in one u64 workspace addressed by word offsets; an output
+// offset may equal an input offset. Layout in words:
+//     0  Montgomery scratch (24)
+//    24  addition and subtraction scratch (16)
+//    40  p and its Montgomery factor at 48
+//    56  n and its Montgomery factor at 64
+//    72  R^2 mod p, R^2 mod n, R mod p, R mod n, b (Montgomery)
+//   112  p - 2, n - 2, the integer 1, exponentiation temporary
+//   144  sixteen field temporaries, 272 twelve doubling temporaries
+//   368  eight scalar slots
+//   432  points G, Q, four table entries, accumulator, entry, sum, double
+//   672  end
+
+fn workWords() -> u64 { return 672 }
+fn modP() -> u64 { return 40 }
+fn modN() -> u64 { return 56 }
+fn r2P() -> u64 { return 72 }
+fn r2N() -> u64 { return 80 }
+fn oneP() -> u64 { return 88 }
+fn oneN() -> u64 { return 96 }
+fn curveB() -> u64 { return 104 }
+fn expP() -> u64 { return 112 }
+fn expN() -> u64 { return 120 }
+fn oneInt() -> u64 { return 128 }
+fn powTemp() -> u64 { return 136 }
+fn tmp(i: u64) -> u64 { return 144 + 8 * i }
+fn dtmp(i: u64) -> u64 { return 272 + 8 * i }
+fn scalar(i: u64) -> u64 { return 368 + 8 * i }
+fn pointG() -> u64 { return 432 }
+fn pointQ() -> u64 { return 456 }
+fn table(i: u64) -> u64 { return 480 + 24 * i }
+fn pointAcc() -> u64 { return 576 }
+fn pointEntry() -> u64 { return 600 }
+fn pointSum() -> u64 { return 624 }
+fn pointDouble() -> u64 { return 648 }
+fn mask32() -> u64 { return 4_294_967_295 }
+
+// ---------------------------------------------------------------------------
+// Public interface
+
+fn publicKey(seed: u8[], mut key: u8[]) -> bool {
+    if seed.len < 32 || key.len < 65 { return false }
+    w = array(workWords())
+    d = scalar(0)
+    ok = setup(mut w)
+    if ok {
+        loadLimbs(mut w, d, seed, 0)
+        ok = scalarValid(w, d)
+    }
+    if ok {
+        mul2(mut w, d, scalar(7), pointG(), pointG())
+        ok = affine(mut w, pointAcc(), scalar(1), scalar(2))
+    }
+    if ok {
+        key[0] = 4
+        storeLimbs(w, scalar(1), mut key, 1)
+        storeLimbs(w, scalar(2), mut key, 33)
+    }
+    wipeWords(mut w)
+    return ok
+}
+
+fn sign(seed: u8[], message: u8[], n: u64, mut out: u8[]) -> u64 {
+    if seed.len < 32 || n > message.len { return 0 }
+    digest = bytes(32)
+    if !sha256.hash(message, n, mut digest) { return 0 }
+    w = array(workWords())
+    der = bytes(72)
+    size = 0
+    if setup(mut w) { size = signDigest(mut w, seed, digest, mut der) }
+    wipeWords(mut w)
+    if size == 0 || size > out.len { return 0 }
+    for i in 0..size { out[i] = der[i] }
+    return size
+}
+
+fn verify(key: u8[], message: u8[], n: u64, signature: u8[], sn: u64) -> bool {
+    if key.len < 65 || n > message.len || sn > signature.len { return false }
+    if key[0] != 4 { return false }
+    rb = bytes(32)
+    sb = bytes(32)
+    if !parseSignature(signature, sn, mut rb, mut sb) { return false }
+    w = array(workWords())
+    if !setup(mut w) { return false }
+    x = scalar(0)
+    y = scalar(1)
+    e = scalar(2)
+    r = scalar(3)
+    s = scalar(4)
+    si = scalar(5)
+    u1 = scalar(6)
+    u2 = scalar(7)
+    loadLimbs(mut w, r, rb, 0)
+    loadLimbs(mut w, s, sb, 0)
+    if !scalarValid(w, r) || !scalarValid(w, s) { return false }
+
+    // Q from 04 || X || Y with X, Y < p and Q on the curve.
+    loadLimbs(mut w, x, key, 1)
+    loadLimbs(mut w, y, key, 33)
+    if below(w, x, modP()) == 0 || below(w, y, modP()) == 0 { return false }
+    q = pointQ()
+    mmul(mut w, q, x, r2P(), modP())
+    mmul(mut w, q + 8, y, r2P(), modP())
+    fcopy(mut w, q + 16, oneP())
+    if !onCurve(mut w, q, q + 8) { return false }
+
+    digest = bytes(32)
+    if !sha256.hash(message, n, mut digest) { return false }
+    loadLimbs(mut w, e, digest, 0)
+    reduceOnce(mut w, e, modN())
+
+    // s^-1 in Montgomery form; a normal operand times it is normal.
+    mmul(mut w, si, s, r2N(), modN())
+    mpow(mut w, si, si, expN(), modN(), oneN())
+    mmul(mut w, u1, e, si, modN())
+    mmul(mut w, u2, r, si, modN())
+    mul2(mut w, u1, u2, pointG(), q)
+    if !affine(mut w, pointAcc(), x, y) { return false }
+    reduceOnce(mut w, x, modN())
+    return fequal(w, x, r)
+}
+
+// ---------------------------------------------------------------------------
+// ECDSA signing
+
+// d = seed, e = digest mod n; draw nonces until one yields a signature.
+// Scalar slot 7 stays zero as the second scalar of mul2.
+fn signDigest(mut w: u64[], seed: u8[], digest: u8[], mut der: u8[]) -> u64 {
+    d = scalar(0)
+    e = scalar(1)
+    loadLimbs(mut w, d, seed, 0)
+    if !scalarValid(w, d) { return 0 }
+    loadLimbs(mut w, e, digest, 0)
+    reduceOnce(mut w, e, modN())
+    nonce = bytes(32)
+    size = 0
+    tries = 0
+    while size == 0 && tries < 64 {
+        tries = tries + 1
+        if linuxsys.osRandom(mut nonce, 0) != 32 {
+            wipe(mut nonce)
+            return 0
+        }
+        size = signNonce(mut w, nonce, mut der)
+    }
+    wipe(mut nonce)
+    return size
+}
+
+// One attempt with k = nonce: R = [k]G, r = x(R) mod n,
+// s = k^-1 (e + r d) mod n. Returns 0 to ask for a fresh nonce.
+fn signNonce(mut w: u64[], nonce: u8[], mut der: u8[]) -> u64 {
+    d = scalar(0)
+    e = scalar(1)
+    k = scalar(2)
+    r = scalar(3)
+    s = scalar(4)
+    ki = scalar(5)
+    loadLimbs(mut w, k, nonce, 0)
+    if !scalarValid(w, k) { return 0 }
+    mul2(mut w, k, scalar(7), pointG(), pointG())
+    if !affine(mut w, pointAcc(), r, scalar(6)) { return 0 }
+    reduceOnce(mut w, r, modN())
+    if zeroMask(w, r) != 0 { return 0 }
+    mmul(mut w, ki, k, r2N(), modN())
+    mpow(mut w, ki, ki, expN(), modN(), oneN())     // k^-1, Montgomery
+    mmul(mut w, s, d, r2N(), modN())                // d, Montgomery
+    mmul(mut w, s, r, s, modN())                    // r d
+    madd(mut w, s, s, e, modN())                    // e + r d
+    mmul(mut w, s, s, ki, modN())                   // (e + r d) k^-1
+    for i in 0..8 { w[k + i] = 0 }
+    for i in 0..8 { w[ki + i] = 0 }
+    if zeroMask(w, s) != 0 { return 0 }
+    rb = bytes(32)
+    sb = bytes(32)
+    storeLimbs(w, r, mut rb, 0)
+    storeLimbs(w, s, mut sb, 0)
+    pos = derInt(rb, mut der, 2)
+    pos = derInt(sb, mut der, pos)
+    der[0] = 48                                     // SEQUENCE
+    der[1] = pos - 2
+    return pos
+}
+
+// ---------------------------------------------------------------------------
+// DER
+
+// INTEGER for the 32-byte big-endian positive value v at out[pos]: minimal
+// length, with one zero byte when the top bit is set. Returns the end.
+fn derInt(v: u8[], mut out: u8[], pos: u64) -> u64 {
+    i = 0
+    while i < 31 && v[i] == 0 { i = i + 1 }
+    pad = 0
+    if v[i] >= 128 { pad = 1 }
+    out[pos] = 2
+    out[pos + 1] = 32 - i + pad
+    at = pos + 2
+    if pad == 1 {
+        out[at] = 0
+        at = at + 1
+    }
+    for j in i..32 {
+        out[at] = v[j]
+        at = at + 1
+    }
+    return at
+}
+
+// Strict SEQUENCE { INTEGER r, INTEGER s } filling sig[0..sn] exactly.
+// r and s are written as 32-byte big-endian values.
+fn parseSignature(sig: u8[], sn: u64, mut r: u8[], mut s: u8[]) -> bool {
+    if sn < 8 || sn > 72 { return false }
+    if sig[0] != 48 || sig[1] != sn - 2 { return false }
+    pos = derRead(sig, sn, 2, mut r)
+    if pos == 0 { return false }
+    pos = derRead(sig, sn, pos, mut s)
+    return pos == sn
+}
+
+// One nonnegative minimal INTEGER of at most 32 value bytes at sig[pos].
+// Returns the end offset, or 0 when malformed.
+fn derRead(sig: u8[], sn: u64, pos: u64, mut v: u8[]) -> u64 {
+    if pos > sn || sn - pos < 3 { return 0 }
+    if sig[pos] != 2 { return 0 }
+    size = sig[pos + 1]
+    if size == 0 || size > 33 || size > sn - pos - 2 { return 0 }
+    at = pos + 2
+    first = sig[at]
+    if first >= 128 { return 0 }
+    if first == 0 && size > 1 {
+        if sig[at + 1] < 128 { return 0 }
+    }
+    if size == 33 {
+        if first != 0 { return 0 }
+        at = at + 1
+        size = 32
+    }
+    for i in 0..32 { v[i] = 0 }
+    for i in 0..size { v[32 - size + i] = sig[at + i] }
+    return at + size
+}
+
+// ---------------------------------------------------------------------------
+// Setup and conversions
+
+fn wipe(mut data: u8[]) {
+    for i in 0..data.len { data[i] = 0 }
+}
+
+fn wipeWords(mut data: u64[]) {
+    for i in 0..data.len { data[i] = 0 }
+}
+
+// Moduli, Montgomery constants, b and the base point G. Fails unless G
+// satisfies the curve equation, which also guards the constant tables.
+fn setup(mut w: u64[]) -> bool {
+    if w.len < workWords() { return false }
+    for i in 0..w.len { w[i] = 0 }
+    p = modP()
+    n = modN()
+    if !hexLoad("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff", mut w, p) { return false }
+    if !hexLoad("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551", mut w, n) { return false }
+    if !hexLoad("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b", mut w, tmp(0)) { return false }
+    if !hexLoad("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296", mut w, tmp(1)) { return false }
+    if !hexLoad("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5", mut w, tmp(2)) { return false }
+    w[p + 8] = montFactor(w[p])
+    w[n + 8] = montFactor(w[n])
+    negate(mut w, oneP(), p)                        // R mod p = 2^256 - p
+    negate(mut w, oneN(), n)
+    fcopy(mut w, r2P(), oneP())
+    fcopy(mut w, r2N(), oneN())
+    for i in 0..256 {
+        madd(mut w, r2P(), r2P(), r2P(), p)
+        madd(mut w, r2N(), r2N(), r2N(), n)
+    }
+    fcopy(mut w, expP(), p)
+    w[expP()] = w[expP()] - 2                       // low limbs exceed 2
+    fcopy(mut w, expN(), n)
+    w[expN()] = w[expN()] - 2
+    w[oneInt()] = 1
+    mmul(mut w, curveB(), tmp(0), r2P(), p)
+    g = pointG()
+    mmul(mut w, g, tmp(1), r2P(), p)
+    mmul(mut w, g + 8, tmp(2), r2P(), p)
+    fcopy(mut w, g + 16, oneP())
+    return onCurve(mut w, g, g + 8)
+}
+
+// -m^-1 mod 2^32 for an odd low limb m0. Newton steps double the correct
+// low bits from 3 (m0 m0 = 1 mod 8) past 32.
+fn montFactor(m0: u64) -> u64 {
+    inv = m0
+    for i in 0..5 { inv = (inv * (2 - m0 * inv)) & mask32() }
+    return (0 - inv) & mask32()
+}
+
+// o = 2^256 - m for 0 < m < 2^256: the complement plus one.
+fn negate(mut w: u64[], o: u64, m: u64) {
+    c = 1
+    for i in 0..8 {
+        v = (w[m + i] ^ mask32()) + c
+        w[o + i] = v & mask32()
+        c = v >> 32
+    }
+}
+
+// 64 lowercase hex digits, most significant first, into limbs at o.
+fn hexLoad(text: string, mut w: u64[], o: u64) -> bool {
+    if text.len != 64 { return false }
+    for g in 0..8 {
+        value = 0
+        for j in 0..8 {
+            digit = hexDigit(text[g * 8 + j])
+            if digit > 15 { return false }
+            value = (value << 4) | digit
+        }
+        w[o + 7 - g] = value
+    }
+    return true
+}
+
+fn hexDigit(c: u64) -> u64 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    return 16
+}
+
+// 32 big-endian bytes at src[at] into limbs at o.
+fn loadLimbs(mut w: u64[], o: u64, src: u8[], at: u64) {
+    for i in 0..8 {
+        pos = at + 28 - 4 * i
+        w[o + i] = (src[pos] << 24) | (src[pos + 1] << 16) | (src[pos + 2] << 8) | src[pos + 3]
+    }
+}
+
+// Limbs at o as 32 big-endian bytes at out[at].
+fn storeLimbs(w: u64[], o: u64, mut out: u8[], at: u64) {
+    for i in 0..8 {
+        pos = at + 28 - 4 * i
+        v = w[o + i]
+        out[pos] = (v >> 24) & 255
+        out[pos + 1] = (v >> 16) & 255
+        out[pos + 2] = (v >> 8) & 255
+        out[pos + 3] = v & 255
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Arithmetic modulo m (p or n), fixed time
+
+fn fcopy(mut w: u64[], o: u64, a: u64) {
+    for i in 0..8 { w[o + i] = w[a + i] }
+}
+
+fn fequal(w: u64[], a: u64, b: u64) -> bool {
+    diff = 0
+    for i in 0..8 { diff = diff | (w[a + i] ^ w[b + i]) }
+    return diff == 0
+}
+
+// All ones when the element at a is zero, otherwise 0.
+fn zeroMask(w: u64[], a: u64) -> u64 {
+    acc = 0
+    for i in 0..8 { acc = acc | w[a + i] }
+    return ((acc | (0 - acc)) >> 63) - 1
+}
+
+// All ones when x = y, otherwise 0.
+fn eqMask(x: u64, y: u64) -> u64 {
+    d = x ^ y
+    return ((d | (0 - d)) >> 63) - 1
+}
+
+// 1 when a < m, otherwise 0: the final borrow of a - m.
+fn below(w: u64[], a: u64, m: u64) -> u64 {
+    bw = 0
+    for i in 0..8 {
+        v = w[a + i] - w[m + i] - bw
+        bw = v >> 63
+    }
+    return bw
+}
+
+// 1 <= s < n.
+fn scalarValid(w: u64[], s: u64) -> bool {
+    return below(w, s, modN()) == 1 && zeroMask(w, s) == 0
+}
+
+// o = o mod m for o < 2m. Scratch: w[32..40].
+fn reduceOnce(mut w: u64[], o: u64, m: u64) {
+    bw = 0
+    for i in 0..8 {
+        v = w[o + i] - w[m + i] - bw
+        w[32 + i] = v & mask32()
+        bw = v >> 63
+    }
+    take = bw - 1
+    for i in 0..8 { w[o + i] = w[o + i] ^ (take & (w[o + i] ^ w[32 + i])) }
+}
+
+// o = a + b mod m for a, b < m. Scratch: w[24..40].
+fn madd(mut w: u64[], o: u64, a: u64, b: u64, m: u64) {
+    c = 0
+    for i in 0..8 {
+        v = w[a + i] + w[b + i] + c
+        w[24 + i] = v & mask32()
+        c = v >> 32
+    }
+    bw = 0
+    for i in 0..8 {
+        v = w[24 + i] - w[m + i] - bw
+        w[32 + i] = v & mask32()
+        bw = v >> 63
+    }
+    // Take the difference when the sum carried out or a - m did not borrow.
+    take = 0 - (c | (1 - bw))
+    for i in 0..8 { w[o + i] = w[24 + i] ^ (take & (w[24 + i] ^ w[32 + i])) }
+}
+
+// o = a - b mod m for a, b < m. Scratch: w[32..40].
+fn msub(mut w: u64[], o: u64, a: u64, b: u64, m: u64) {
+    bw = 0
+    for i in 0..8 {
+        v = w[a + i] - w[b + i] - bw
+        w[32 + i] = v & mask32()
+        bw = v >> 63
+    }
+    fix = 0 - bw
+    c = 0
+    for i in 0..8 {
+        v = w[32 + i] + (w[m + i] & fix) + c
+        w[o + i] = v & mask32()
+        c = v >> 32
+    }
+}
+
+// o = a b R^-1 mod m for a, b < m (CIOS). The factor -m^-1 mod 2^32 sits at
+// w[m + 8]. t = w[0..10] stays below 2m after each row; the final masked
+// subtraction uses w[10..18]. Inputs are read in full before o is written.
+fn mmul(mut w: u64[], o: u64, a: u64, b: u64, m: u64) {
+    mask = mask32()
+    k = w[m + 8]
+    for j in 0..10 { w[j] = 0 }
+    for i in 0..8 {
+        bi = w[b + i]
+        c = 0
+        for j in 0..8 {
+            v = w[j] + w[a + j] * bi + c
+            w[j] = v & mask
+            c = v >> 32
+        }
+        v = w[8] + c
+        w[8] = v & mask
+        w[9] = v >> 32
+        q = (w[0] * k) & mask
+        v = w[0] + q * w[m]
+        c = v >> 32
+        for j in 1..8 {
+            v = w[j] + q * w[m + j] + c
+            w[j - 1] = v & mask
+            c = v >> 32
+        }
+        v = w[8] + c
+        w[7] = v & mask
+        w[8] = w[9] + (v >> 32)
+    }
+    bw = 0
+    for j in 0..8 {
+        v = w[j] - w[m + j] - bw
+        w[10 + j] = v & mask
+        bw = v >> 63
+    }
+    take = 0 - (w[8] | (1 - bw))
+    for j in 0..8 { w[o + j] = w[j] ^ (take & (w[j] ^ w[10 + j])) }
+}
+
+// o = a^e in Montgomery form, one = R mod m. The exponent limbs at e are
+// public, so the multiply may branch on them. a must not be the temporary.
+fn mpow(mut w: u64[], o: u64, a: u64, e: u64, m: u64, one: u64) {
+    t = powTemp()
+    fcopy(mut w, t, one)
+    for k in 0..256 {
+        i = 255 - k
+        mmul(mut w, t, t, t, m)
+        if ((w[e + (i >> 5)] >> (i & 31)) & 1) == 1 { mmul(mut w, t, t, a, m) }
+    }
+    fcopy(mut w, o, t)
+}
+
+// y^2 = x^3 - 3x + b for Montgomery coordinates at x and y.
+fn onCurve(mut w: u64[], x: u64, y: u64) -> bool {
+    p = modP()
+    lhs = tmp(13)
+    rhs = tmp(14)
+    t = tmp(15)
+    mmul(mut w, lhs, y, y, p)
+    mmul(mut w, rhs, x, x, p)
+    mmul(mut w, rhs, rhs, x, p)
+    madd(mut w, t, x, x, p)
+    madd(mut w, t, t, x, p)
+    msub(mut w, rhs, rhs, t, p)
+    madd(mut w, rhs, rhs, curveB(), p)
+    return fequal(w, lhs, rhs)
+}
+
+// ---------------------------------------------------------------------------
+// Jacobian points: X at +0, Y at +8, Z at +16
+
+fn pcopy(mut w: u64[], o: u64, a: u64) {
+    for i in 0..24 { w[o + i] = w[a + i] }
+}
+
+// (1, 1, 0) in Montgomery form.
+fn pinf(mut w: u64[], o: u64) {
+    fcopy(mut w, o, oneP())
+    fcopy(mut w, o + 8, oneP())
+    for i in 0..8 { w[o + 16 + i] = 0 }
+}
+
+// Replace the point at o by the one at a under an all-ones mask.
+fn pselect(mut w: u64[], o: u64, a: u64, mask: u64) {
+    for i in 0..24 { w[o + i] = w[o + i] ^ (mask & (w[o + i] ^ w[a + i])) }
+}
+
+// o = 2a with a = -3 (dbl-2001-b). Infinity maps to Z = 2 Y Z = 0.
+fn pdbl(mut w: u64[], o: u64, a: u64) {
+    p = modP()
+    delta = dtmp(0)
+    gamma = dtmp(1)
+    beta = dtmp(2)
+    alpha = dtmp(3)
+    t1 = dtmp(4)
+    t2 = dtmp(5)
+    x3 = dtmp(6)
+    y3 = dtmp(7)
+    z3 = dtmp(8)
+    mmul(mut w, delta, a + 16, a + 16, p)           // Z1^2
+    mmul(mut w, gamma, a + 8, a + 8, p)             // Y1^2
+    mmul(mut w, beta, a, gamma, p)                  // X1 Y1^2
+    msub(mut w, t1, a, delta, p)
+    madd(mut w, t2, a, delta, p)
+    mmul(mut w, alpha, t1, t2, p)
+    madd(mut w, t1, alpha, alpha, p)
+    madd(mut w, alpha, t1, alpha, p)                // 3 (X1 - delta)(X1 + delta)
+    mmul(mut w, x3, alpha, alpha, p)
+    madd(mut w, t1, beta, beta, p)
+    madd(mut w, t1, t1, t1, p)                      // 4 beta
+    madd(mut w, t2, t1, t1, p)                      // 8 beta
+    msub(mut w, x3, x3, t2, p)                      // X3 = alpha^2 - 8 beta
+    madd(mut w, z3, a + 8, a + 16, p)
+    mmul(mut w, z3, z3, z3, p)
+    msub(mut w, z3, z3, gamma, p)
+    msub(mut w, z3, z3, delta, p)                   // Z3 = (Y1 + Z1)^2 - gamma - delta
+    msub(mut w, t1, t1, x3, p)
+    mmul(mut w, y3, alpha, t1, p)
+    mmul(mut w, t2, gamma, gamma, p)
+    madd(mut w, t2, t2, t2, p)
+    madd(mut w, t2, t2, t2, p)
+    madd(mut w, t2, t2, t2, p)                      // 8 gamma^2
+    msub(mut w, y3, y3, t2, p)                      // Y3 = alpha (4 beta - X3) - 8 gamma^2
+    fcopy(mut w, o, x3)
+    fcopy(mut w, o + 8, y3)
+    fcopy(mut w, o + 16, z3)
+}
+
+// o = a + b for any inputs. The general formula (add-1998-cmo-2) is
+// replaced under masks by 2a when a = b, by b when a is infinity and by a
+// when b is infinity; a = -b yields Z3 = 0 by itself.
+fn padd(mut w: u64[], o: u64, a: u64, b: u64) {
+    p = modP()
+    z1z1 = tmp(0)
+    z2z2 = tmp(1)
+    u1 = tmp(2)
+    u2 = tmp(3)
+    s1 = tmp(4)
+    s2 = tmp(5)
+    h = tmp(6)
+    r = tmp(7)
+    hh = tmp(8)
+    hhh = tmp(9)
+    v = tmp(10)
+    t1 = tmp(11)
+    t2 = tmp(12)
+    sum = pointSum()
+    dbl = pointDouble()
+    mmul(mut w, z1z1, a + 16, a + 16, p)
+    mmul(mut w, z2z2, b + 16, b + 16, p)
+    mmul(mut w, u1, a, z2z2, p)                     // U1 = X1 Z2^2
+    mmul(mut w, u2, b, z1z1, p)                     // U2 = X2 Z1^2
+    mmul(mut w, s1, a + 8, b + 16, p)
+    mmul(mut w, s1, s1, z2z2, p)                    // S1 = Y1 Z2^3
+    mmul(mut w, s2, b + 8, a + 16, p)
+    mmul(mut w, s2, s2, z1z1, p)                    // S2 = Y2 Z1^3
+    msub(mut w, h, u2, u1, p)                       // H = U2 - U1
+    msub(mut w, r, s2, s1, p)                       // r = S2 - S1
+    mmul(mut w, hh, h, h, p)
+    mmul(mut w, hhh, h, hh, p)
+    mmul(mut w, v, u1, hh, p)                       // V = U1 H^2
+    mmul(mut w, sum, r, r, p)
+    msub(mut w, sum, sum, hhh, p)
+    madd(mut w, t1, v, v, p)
+    msub(mut w, sum, sum, t1, p)                    // X3 = r^2 - H^3 - 2V
+    msub(mut w, t1, v, sum, p)
+    mmul(mut w, sum + 8, r, t1, p)
+    mmul(mut w, t2, s1, hhh, p)
+    msub(mut w, sum + 8, sum + 8, t2, p)            // Y3 = r (V - X3) - S1 H^3
+    mmul(mut w, sum + 16, a + 16, b + 16, p)
+    mmul(mut w, sum + 16, sum + 16, h, p)           // Z3 = Z1 Z2 H
+
+    same = zeroMask(w, h) & zeroMask(w, r)
+    aInf = zeroMask(w, a + 16)
+    bInf = zeroMask(w, b + 16)
+    pdbl(mut w, dbl, a)
+    pselect(mut w, sum, dbl, same)
+    pselect(mut w, sum, b, aInf)
+    pselect(mut w, sum, a, bInf)
+    pcopy(mut w, o, sum)
+}
+
+// Accumulator = [s1]A + [s2]B for the 256-bit scalars at s1 and s2. Each of
+// the 256 steps doubles, picks one of infinity, A, B, A + B with masks and
+// adds it.
+fn mul2(mut w: u64[], s1: u64, s2: u64, pa: u64, pb: u64) {
+    acc = pointAcc()
+    entry = pointEntry()
+    pinf(mut w, table(0))
+    pcopy(mut w, table(1), pa)
+    pcopy(mut w, table(2), pb)
+    padd(mut w, table(3), table(1), table(2))
+    pinf(mut w, acc)
+    for k in 0..256 {
+        i = 255 - k
+        pdbl(mut w, acc, acc)
+        b1 = (w[s1 + (i >> 5)] >> (i & 31)) & 1
+        b2 = (w[s2 + (i >> 5)] >> (i & 31)) & 1
+        pick = b1 + 2 * b2
+        pcopy(mut w, entry, table(0))
+        pselect(mut w, entry, table(1), eqMask(pick, 1))
+        pselect(mut w, entry, table(2), eqMask(pick, 2))
+        pselect(mut w, entry, table(3), eqMask(pick, 3))
+        padd(mut w, acc, acc, entry)
+    }
+}
+
+// Normal affine x and y of the point at a into slots ox and oy. False for
+// infinity, which only public verification inputs can produce.
+fn affine(mut w: u64[], a: u64, ox: u64, oy: u64) -> bool {
+    if zeroMask(w, a + 16) != 0 { return false }
+    p = modP()
+    zi = tmp(13)
+    z2 = tmp(14)
+    mpow(mut w, zi, a + 16, expP(), p, oneP())       // Z^-1
+    mmul(mut w, z2, zi, zi, p)
+    mmul(mut w, ox, a, z2, p)
+    mmul(mut w, ox, ox, oneInt(), p)                // leave Montgomery form
+    mmul(mut w, z2, z2, zi, p)
+    mmul(mut w, oy, a + 8, z2, p)
+    mmul(mut w, oy, oy, oneInt(), p)
+    return true
+}

@@ -1,0 +1,132 @@
+// RFC 9001 §6. Packet numbers and the two header protection keys survive
+// every update. Each connection owns both directional secrets and a
+// precomputed next read key. The previous read key remains available for
+// reordered packets for three one-second probe intervals.
+import qpacket
+import hkdf
+import linuxsys
+import sock
+
+// 3456 installed, 3457/3458 write/read generations, 3459 first write PN,
+// 3460 current write acknowledged, 3461 previous receive key deadline,
+// 3462 lowest current read PN, 3463 prior read maximum plus one,
+// 3464 update time, 3465 current read acknowledged, 3466 last RX generation.
+// 3472 write secret, 3476 next read secret, 3480/3486 write/read keys,
+// 3492 next read keys, 3498 previous read keys, 3504 dummy material.
+fn save(mut io: u64[], at: u64, data: u8[], n: u64) {
+    for i in 0..n {
+        word = at + i / 8
+        if i % 8 == 0 { io[word] = 0 }
+        io[word] = io[word] | (data[i] << (8 * (i % 8)))
+    }
+}
+
+fn load(io: u64[], at: u64, mut out: u8[], start: u64, n: u64) {
+    for i in 0..n { out[start + i] = (io[at + i / 8] >> (8 * (i % 8))) & 255 }
+}
+
+fn derive(mut io: u64[], secret: u64, material: u64) -> bool {
+    previous = bytes(32)
+    next = bytes(32)
+    empty = bytes(1)
+    keys = bytes(44)
+    load(io, secret, mut previous, 0, 32)
+    if !hkdf.label(previous, "quic ku", empty, 0, mut next, 32) || !qpacket.keys(next, mut keys) { return false }
+    // The header protection key is unchanged, including across wraparound.
+    save(mut io, secret, next, 32)
+    save(mut io, material, keys, 28)
+    return true
+}
+
+fn install(mut io: u64[], tx: u8[], rx: u8[]) -> bool {
+    if io.len < 3584 || io[3456] != 0 || tx.len != 32 || rx.len != 32 { return false }
+    material = bytes(44)
+    if !qpacket.keys(tx, mut material) { return false }
+    save(mut io, 3480, material, 44)
+    if !qpacket.keys(rx, mut material) { return false }
+    save(mut io, 3486, material, 44)
+    if linuxsys.osRandom(mut material, 0) != material.len { return false }
+    save(mut io, 3504, material, 44)
+    save(mut io, 3498, material, 44)
+    save(mut io, 3472, tx, 32)
+    save(mut io, 3476, rx, 32)
+    io[3459] = io[8]
+    io[3456] = 1
+    return derive(mut io, 3476, 3492)
+}
+
+fn advance(mut io: u64[]) -> bool {
+    // Preserve the tail of the key block containing the HP key.
+    last = io[3483] & 18446744069414584320
+    if !derive(mut io, 3472, 3480) { return false }
+    io[3483] = io[3483] | last
+    io[3457] = io[3457] + 1
+    io[3459] = io[8]
+    io[3460] = 0
+    io[3464] = sock.now()
+    return true
+}
+
+fn start(mut io: u64[]) -> bool {
+    if io[3456] == 0 || io[3436] == 0 || io[3457] != io[3458] || io[3460] == 0 ||
+        (io[3457] != 0 && sock.now() < io[3464] + 3000) { return false }
+    return advance(mut io)
+}
+
+fn seal(mut io: u64[], pn: u64, mut head: u8[], hn: u64, data: u8[], n: u64, mut out: u8[]) -> u64 {
+    if io[3456] == 0 || head.len == 0 || n == 0 || n > data.len { return 0 }
+    if pn >= io[3459] + 1024 && io[3460] != 0 { start(mut io) }
+    head[0] = (head[0] & 251) | ((io[3457] & 1) << 2)
+    key = bytes(44)
+    load(io, 3480, mut key, 0, key.len)
+    size = qpacket.seal(key, pn, head, hn, data, n, mut out)
+    if size != 0 && data[0] == 2 && io[3466] == io[3458] { io[3465] = 1 }
+    return size
+}
+
+fn promote(mut io: u64[], pn: u64) -> bool {
+    if pn < io[5] || (io[3457] == io[3458] && io[3458] != 0 && io[3465] == 0) { return false }
+    if io[3458] == io[3457] && !advance(mut io) { return false }
+    io[3458] = io[3458] + 1
+    io[3465] = 0
+    io[3461] = sock.now() + 3000
+    io[3462] = pn
+    io[3463] = io[5]
+    for i in 0..6 { io[3498 + i] = io[3486 + i] }
+    for i in 0..3 { io[3486 + i] = io[3492 + i] }
+    io[3489] = (io[3489] & 18446744069414584320) | (io[3495] & 4294967295)
+    return derive(mut io, 3476, 3492)
+}
+
+// Select a key after header unmasking but modify state only after AEAD
+// authentication. Invalid packets cannot induce a key derivation.
+fn open(mut io: u64[], packet: u8[], n: u64, offset: u64, mut out: u8[], mut info: u64[]) -> u64 {
+    if io[3456] == 0 || info.len < 3 { return 0 }
+    if io[3461] != 0 && sock.now() >= io[3461] {
+        for j in 0..6 { io[3498 + j] = io[3504 + j] }
+        io[3461] = 0
+    }
+    ring = bytes(132)
+    load(io, 3486, mut ring, 0, 44)
+    load(io, 3498, mut ring, 44, 44)
+    load(io, 3492, mut ring, 88, 44)
+    phase = io[3458] & 1
+    size = qpacket.unprotect(ring, io[5], packet, n, offset, mut out, mut info, phase, io[3462])
+    if size == 0 { return 0 }
+    pn = info[0]
+    if ((info[2] >> 2) & 1) != phase {
+        if pn < io[3462] {
+            if io[3461] == 0 { return 0 }
+            if pn >= io[3463] { io[3463] = pn + 1 }
+            io[3466] = io[3458] - 1
+            return size
+        }
+        if !promote(mut io, pn) { return ~0 }
+    } else if pn < io[3463] {
+        return ~0
+    } else if pn < io[3462] || io[5] == 0 {
+        io[3462] = pn
+    }
+    io[3466] = io[3458]
+    return size
+}

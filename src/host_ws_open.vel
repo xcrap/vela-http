@@ -1,0 +1,349 @@
+// Hosted WebSocket opening handshakes: wsOpenNative (client) and
+// wsAcceptNative (server). Both return the handle "W" + text(id) of a kind 5
+// slot. A failed open or accept leaves no slot, descriptor or TLS relay.
+//
+// Transport fields shared with the send and receive halves:
+//   field 0  descriptor carrying the application bytes. Plain ws:// clients
+//            and every accepted server socket: the connected TCP descriptor.
+//            wss:// clients: tlsio.Channel.fd, the local socketpair end that
+//            the TLS relay process encrypts. Use sock.read and sock.send on
+//            field 0 in every case.
+//   field 4  tlsio.Channel.pid of that relay process, 0 without client TLS.
+//   Shutdown: if field 4 != 0 call tlsio.finish(tlsio.Channel(field 0,
+//            field 4)), which also closes field 0, else sock.close(field 0).
+//            Then OR bit 4 into field 6.
+//   The parent's copy of a wss:// TCP descriptor is closed here as soon as
+//   openTLS succeeds. The relay process is then its only owner.
+// Also written here: field 1 client (1) or server (0), field 2 timeout in ms,
+// field 3 permessage-deflate negotiated (1), field 6 starts at 0,
+// field 5 is 2 until the first message is received, then 0 or 1.
+// text 0 the selected subprotocol and blob 1 any bytes received after the
+// handshake head that are not yet parsed as frames.
+
+fn hOpenLeft(deadline: u64) -> u64 {
+    now = sock.now()
+    if now >= deadline { return 0 }
+    return deadline - now
+}
+
+// Reserve a slot before any descriptor exists. Field 0 holds sock.error()
+// until a connection is owned, so hOpenRelease is safe on every path.
+fn hOpenSlot(client: u64, timeout: u64) -> u64 {
+    id = slotNew(5)
+    if id == 0 { return 0 }
+    slotSet(id, 0, sock.error())
+    slotSet(id, 1, client)
+    slotSet(id, 2, timeout)
+    slotSet(id, 3, 0)
+    slotSet(id, 4, 0)
+    slotSet(id, 5, 2)
+    slotSet(id, 6, 0)
+    return id
+}
+
+// Undo a partial open: finish the TLS relay or close the socket, then free.
+fn hOpenRelease(id: u64) {
+    fd = slotGet(id, 0)
+    pid = slotGet(id, 4)
+    if fd != sock.error() {
+        if pid != 0 {
+            tlsio.finish(tlsio.Channel(fd, pid))
+        } else {
+            sock.close(fd)
+        }
+    }
+    slotFree(id)
+}
+
+// wsOpen has already translated ws:// and wss://. Accept either spelling
+// and give the URL parser a lowercase http:// or https:// scheme.
+fn hOpenScheme(url: string) -> Result {
+    if clientNamed(url, 0, 6, "wss://") { return success("https://" + slice(url, 6, url.len)?) }
+    if clientNamed(url, 0, 5, "ws://") { return success("http://" + slice(url, 5, url.len)?) }
+    if clientNamed(url, 0, 8, "https://") { return success("https://" + slice(url, 8, url.len)?) }
+    if clientNamed(url, 0, 7, "http://") { return success("http://" + slice(url, 7, url.len)?) }
+    return failure("expected a ws:// or wss:// URL")
+}
+
+// The octet policy of wsTransportURL, and no userinfo in the authority.
+fn hOpenAuthority(url: string, start: u64) -> bool {
+    if start >= url.len || url[start] == '/' || url[start] == '?' { return false }
+    for c in url {
+        if c <= 32 || c >= 127 || c == '#' || c == 92 { return false }
+    }
+    i = start
+    while i < url.len && url[i] != '/' && url[i] != '?' {
+        if url[i] == '@' { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// Render brackets only in the Host field. The TLS identity and socket
+// address use the unbracketed IPv6 reference.
+fn hOpenHost(host: string) -> bool {
+    if host.len == 0 || host.len > 253 { return false }
+    if contains(host, ":") {
+        addr = bytes(28)
+        return hsIPv6(host, mut addr)
+    }
+    for c in host {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '.') { return false }
+    }
+    return true
+}
+
+fn hOpenPath(path: string) -> bool {
+    if path.len == 0 || path.len > 8192 || path[0] != '/' { return false }
+    for c in path {
+        if c <= 32 || c >= 127 || c == '#' || c == 92 { return false }
+    }
+    return true
+}
+
+// A fresh 16-byte nonce, its Base64 key and the Sec-WebSocket-Accept value
+// the server must return for exactly that key.
+fn hOpenSecret(mut key: u8[], mut expected: u8[]) -> bool {
+    nonce = heap(16)
+    if key.len != 24 || expected.len != 28 || linuxsys.osRandom(mut nonce, 0) != 16 { return false }
+    if wsauth.base64(nonce, 16, mut key) != 24 { return false }
+    return wsauth.accept(key, mut expected) == 28
+}
+
+// Validate the caller's fields and protocol list and lay out the complete
+// request head before any I/O. The whole head is limited to 16 KiB.
+fn hOpenRequest(prefix: string, extra: string, protocols: string, key: u8[], deflate: bool) -> Result<Blob> {
+    fields = textBytes(extra)?
+    offered = textBytes(protocols)?
+    tail = heap(16386)
+    tail[0] = 0
+    tail[1] = 0
+    if deflate { tail[1] = 1 }
+    n = wsWireHandshake(fields, offered, key, mut tail)
+    if n == 1 { return failure("invalid WebSocket protocols") }
+    if n == 0 { return failure("invalid or reserved WebSocket request header") }
+    start = textBytes(prefix)?
+    if n <= 4 || n > 16384 || start.len >= 16384 || n > 16384 - start.len {
+        return failure("WebSocket request headers exceed 16 KiB")
+    }
+    head = heap(start.len + n)
+    if !copyBytes(mut head, 0, start, 0, start.len) || !copyBytes(mut head, start.len, tail, 2, n) {
+        return failure("cannot create WebSocket handshake")
+    }
+    return success(freeze(head))
+}
+
+// Read until the blank line ending the response head, at most 16 KiB.
+// Later bytes stay in input. Return 0 with info[0] = head length and
+// info[1] = bytes read, 1 for I/O failure, EOF or timeout, 2 for an
+// oversized head and 3 for a NUL octet inside the head.
+fn hOpenHead(fd: u64, deadline: u64, mut input: u8[], mut info: u64[]) -> u64 {
+    if info.len < 2 || input.len < 20480 { return 1 }
+    used = 0
+    i = 0
+    while true {
+        while i + 4 <= used {
+            if input[i] == 0 { return 3 }
+            if input[i] == 13 && input[i + 1] == 10 && input[i + 2] == 13 && input[i + 3] == 10 {
+                if i + 4 > 16384 { return 2 }
+                info[0] = i + 4
+                info[1] = used
+                return 0
+            }
+            i = i + 1
+        }
+        if used >= 16384 { return 2 }
+        left = hOpenLeft(deadline)
+        if left == 0 { return 1 }
+        n = sock.read(fd, mut input, used, 4096, left)
+        if n == 0 || n > 4096 { return 1 }
+        used = used + n
+    }
+    return 1
+}
+
+// Handshake metadata: out[0] is the protocol length, out[2..] its bytes.
+fn hOpenChosen(out: u8[], invalid: string) -> Result {
+    if out.len < 2 { return failure(invalid) }
+    n = out[0]
+    if n == 0 { return success("") }
+    if n >= 128 || n > out.len - 2 { return failure(invalid) }
+    name = heap(n)
+    if !copyBytes(mut name, 0, out, 2, n) { return failure(invalid) }
+    return bytesText(name)
+}
+
+// One deadline covers resolution, connect, TLS, the request and the reply.
+// Store each owned descriptor in the slot at once so the caller can undo.
+fn hOpenClient(id: u64, host: string, port: u64, secure: bool, timeout: u64, head: u8[],
+               offered: u8[], expected: u8[], deflate: bool) -> Result {
+    deadline = sock.now() + timeout
+    connection = hcConnect(HostURL(host, port, "/", secure), timeout)
+    if !connection.ok { return failure("cannot connect to WebSocket server or connection timed out") }
+    tcp = connection.value
+    fd = tcp
+    if secure {
+        channel = openTLSUntil(tcp, host, "http/1.1", "", deadline)
+        if channel.fd == sock.error() || channel.pid == 0 {
+            if channel.fd != sock.error() && channel.fd != tcp { sock.close(channel.fd) }
+            sock.close(tcp)
+            return failure("WebSocket TLS handshake or certificate verification failed")
+        }
+        // The relay process holds its own copy of the TCP descriptor.
+        if channel.fd != tcp { sock.close(tcp) }
+        fd = channel.fd
+        slotSet(id, 4, channel.pid)
+    }
+    slotSet(id, 0, fd)
+    left = hOpenLeft(deadline)
+    if left == 0 || sock.send(fd, head, 0, head.len, left) != head.len {
+        return failure("WebSocket handshake failed or timed out")
+    }
+    input = heap(20480)
+    info = array(2)
+    status = hOpenHead(fd, deadline, mut input, mut info)
+    if status == 2 { return failure("WebSocket response headers exceed 16 KiB") }
+    if status == 3 { return failure("invalid WebSocket handshake") }
+    if status != 0 { return failure("WebSocket handshake failed or timed out") }
+    end = info[0]
+    used = info[1]
+    if end == 0 || end > used || used > input.len { return failure("invalid WebSocket handshake") }
+    reply = heap(end)
+    if !copyBytes(mut reply, 0, input, 0, end) { return failure("invalid WebSocket handshake") }
+    out = heap(130)
+    out[0] = 2
+    out[1] = 0
+    if deflate { out[1] = 1 }
+    if wsWireHandshake(reply, offered, expected, mut out) != 4 || out[0] >= 128 {
+        return failure("invalid WebSocket handshake")
+    }
+    chosen = hOpenChosen(out, "invalid WebSocket handshake")?
+    rest = heap(used - end)
+    if used > end && !copyBytes(mut rest, 0, input, end, used - end) {
+        return failure("invalid WebSocket handshake")
+    }
+    if out[1] != 0 { slotSet(id, 3, 1) }
+    slotPut(id, 0, chosen)
+    slotSave(id, 1, rest)
+    return success("")
+}
+
+fn wsOpenNative(url: string, extra: string, timeout: u64, protocols: string, deflate: bool) -> Result {
+    if timeout == 0 || timeout > 300_000 { return failure("WebSocket timeout must be 1..300000 ms") }
+    if extra.len >= 16384 { return failure("invalid or reserved WebSocket request header") }
+    location = hOpenScheme(url)?
+    secure = clientNamed(location, 0, 8, "https://")
+    start = 7
+    if secure { start = 8 }
+    if !hOpenAuthority(location, start) { return failure("invalid WebSocket URL") }
+    parsed = hostURL(location)
+    if !parsed.ok { return failure("invalid WebSocket URL") }
+    place = parsed.value
+    if place.secure != secure || place.port == 0 || place.port > 65535 ||
+        !hOpenHost(place.host) || !hOpenPath(place.target) { return failure("invalid WebSocket URL") }
+    authority = hcAuthority(place, false)
+    key = heap(24)
+    expected = heap(28)
+    if !hOpenSecret(mut key, mut expected) { return failure("cannot create WebSocket handshake") }
+    head = hOpenRequest("GET " + place.target + " HTTP/1.1\r\nHost: " + authority + "\r\n",
+                        extra, protocols, key, deflate)?
+    offered = textBytes(protocols)?
+    id = hOpenSlot(1, timeout)
+    if id == 0 { return failure("WebSocket limit reached") }
+    done = hOpenClient(id, place.host, place.port, secure, timeout, head, offered, expected, deflate)
+    if !done.ok {
+        hOpenRelease(id)
+        return failure(done.error)
+    }
+    return success("W" + text(id))
+}
+
+// wsWireHandshake has already required exactly one canonical key. Also
+// refuse a request body, whose bytes would otherwise be read as frames.
+fn hOpenKey(raw: u8[], mut key: u8[]) -> bool {
+    if key.len != 24 { return false }
+    found = false
+    i = 0
+    while i < raw.len {
+        line = wireLine(raw, i)
+        if line > i {
+            field = wireField(raw, i, line)
+            if field.colon == 0 || wireNamed(raw, field, "transfer-encoding") { return false }
+            if wireNamed(raw, field, "content-length") {
+                if field.stop <= field.value { return false }
+                for k in field.value..field.stop {
+                    if raw[k] != '0' { return false }
+                }
+            }
+            if wireNamed(raw, field, "sec-websocket-key") {
+                if found || field.stop - field.value != 24 ||
+                    !copyBytes(mut key, 0, raw, field.value, 24) { return false }
+                found = true
+            }
+        }
+        i = line + 2
+    }
+    return found
+}
+
+// Collect the pipelined bytes before the connection leaves the request.
+fn hOpenServer(id: u64, request: string, reply: u8[], n: u64, timeout: u64) -> Result {
+    owner = slotGet(hsRequest(request), 1)
+    if slotGet(owner, 27) != 0 { slotSet(id, 28, owner) }
+    early = hostRemainder(request)?
+    fd = hostDetach(request)?
+    slotSet(id, 0, fd)
+    deadline = sock.now() + timeout
+    if reply.len < 2 || n > reply.len - 2 || sock.send(fd, reply, 2, n, timeout) != n {
+        if sock.now() >= deadline { return failure("WebSocket timeout") }
+        return failure("WebSocket connection interrupted")
+    }
+    slotSave(id, 1, early)
+    return success("")
+}
+
+// Every check runs before the connection is detached, so a rejected
+// upgrade leaves the request available for an ordinary HTTP response.
+fn wsAcceptNative(request: string, timeout: u64, protocols: string, deflate: bool) -> Result {
+    if timeout == 0 || timeout > 300_000 { return failure("WebSocket timeout must be 1..300000 ms") }
+    invalid = "invalid WebSocket upgrade request"
+    req = hsRequest(request)
+    if req == 0 { return failure(hsExpired()) }
+    fields = slotBlob(req, 3)
+    supported = textBytes(protocols)?
+    empty = heap(0)
+    out = heap(130)
+    out[0] = 3
+    out[1] = 0
+    if deflate { out[1] = 1 }
+    rc = wsWireHandshake(fields, supported, empty, mut out)
+    if rc == 1 { return failure("invalid WebSocket protocols") }
+    if rc == 2 { return failure("no matching WebSocket protocol") }
+    if rc != 4 || out[0] >= 128 { return failure(invalid) }
+    if method(request)? != "GET" || protocol(request)? != "HTTP/1.1" { return failure(invalid) }
+    path = target(request)?
+    if path.len == 0 || path == "*" { return failure(invalid) }
+    key = heap(24)
+    if !hOpenKey(fields, mut key) { return failure(invalid) }
+    digest = heap(28)
+    if wsauth.accept(key, mut digest) != 28 { return failure("cannot create WebSocket handshake") }
+    chosen = hOpenChosen(out, invalid)?
+    selected = textBytes(chosen)?
+    reply = heap(640)
+    reply[0] = 1
+    reply[1] = 0
+    if out[1] != 0 { reply[1] = 1 }
+    n = wsWireHandshake(empty, selected, digest, mut reply)
+    if n <= 4 || n > 638 { return failure("cannot create WebSocket handshake") }
+    id = hOpenSlot(0, timeout)
+    if id == 0 { return failure("WebSocket limit reached") }
+    if out[1] != 0 { slotSet(id, 3, 1) }
+    slotPut(id, 0, chosen)
+    done = hOpenServer(id, request, reply, n, timeout)
+    if !done.ok {
+        hOpenRelease(id)
+        return failure(done.error)
+    }
+    return success("W" + text(id))
+}

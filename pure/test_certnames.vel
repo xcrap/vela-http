@@ -1,0 +1,123 @@
+// With a UNIX timestamp argument, read a binary identity from stdin.
+// The default path uses only a public, independently issued DER fixture.
+import cert
+import certnames
+import sock
+
+fn checkLeaf(der: u8[], n: u64, now: u64) {
+    if !certnames.valid(der, n, "localhost", now) || !certnames.valid(der, n, "LoCaLhOsT", now) ||
+        !certnames.valid(der, n, "127.0.0.1", now) { fail("missing localhost identity") }
+    if certnames.valid(der, n, "127.0.0.2", now) || certnames.valid(der, n, "127.000.0.1", now) ||
+        certnames.valid(der, n, "localhost.", now) || certnames.valid(der, n, "*.localhost", now) ||
+        certnames.valid(der, n, "sub.localhost", now) || certnames.valid(der, n, "", now) ||
+        certnames.valid(der, n, "localhost:443", now) { fail("accepted wrong peer name") }
+}
+
+fn addressNames() {
+    // A single iPAddress SAN for 2001:db8::1, then ::ffff:127.0.0.1.
+    v6 = [48,18,135,16,32,1,13,184,0,0,0,0,0,0,0,0,0,0,0,1]
+    if !certnames.names(v6, 0, v6.len, "2001:db8::1") ||
+        !certnames.names(v6, 0, v6.len, "2001:0DB8:0:0:0:0:0:0001") ||
+        certnames.names(v6, 0, v6.len, "2001:db8::2") ||
+        certnames.names(v6, 0, v6.len, "2001:db8:::1") ||
+        certnames.names(v6, 0, v6.len, "[2001:db8::1]") ||
+        certnames.names(v6, 0, v6.len, "2001:db8::1%lo") ||
+        certnames.names(v6, 0, v6.len, "2001:db8::0::1") ||
+        certnames.names(v6, 0, v6.len, "2001:db8:0:0:0:0:0::1") { fail("IPv6 SAN") }
+    mapped = [48,18,135,16,0,0,0,0,0,0,0,0,0,0,255,255,127,0,0,1]
+    v4 = [48,6,135,4,127,0,0,1]
+    if !certnames.names(mapped, 0, mapped.len, "::ffff:127.0.0.1") ||
+        !certnames.names(mapped, 0, mapped.len, "::FFFF:7f00:1") ||
+        certnames.names(mapped, 0, mapped.len, "::ffff:127.00.0.1") ||
+        certnames.names(mapped, 0, mapped.len, "127.0.0.1") ||
+        certnames.names(v4, 0, v4.len, "::ffff:127.0.0.1") { fail("IP address family mismatch") }
+    // A 16-byte address with the same first four bytes as the v4 SAN
+    // must not be accepted by comparing only a prefix.
+    if certnames.names(v4, 0, v4.len, "7f00:1::") { fail("IP SAN prefix") }
+}
+
+fn dates() {
+    times = bytes(34)
+    text = "20520229000000Z"
+    for i in 0..2 {
+        at = i * 17
+        times[at] = 24
+        times[at + 1] = 15
+        for j in 0..15 { times[at + 2 + j] = text[j] }
+    }
+    if !certnames.period(times, 0, times.len, 2592777600) { fail("GeneralizedTime leap day") }
+    times[4] = '0'
+    times[5] = '1'
+    if certnames.period(times, 0, times.len, 2592777600) { fail("invalid leap day") }
+    times[3] = '1'
+    times[5] = '0'
+    if certnames.stamp(times, 2, 17) != ~0 { fail("2100 is not a leap year") }
+}
+
+fn fixture() {
+    // OpenSSL Ed25519 leaf, SAN DNS:localhost and IP:127.0.0.1. No private key.
+    der = [
+        48, 130, 1, 58, 48, 129, 237, 160, 3, 2, 1, 2, 2, 20, 127, 171,
+        248, 87, 24, 77, 119, 68, 244, 64, 255, 150, 67, 123, 114, 69, 172, 62,
+        40, 22, 48, 5, 6, 3, 43, 101, 112, 48, 20, 49, 18, 48, 16, 6,
+        3, 85, 4, 3, 12, 9, 108, 111, 99, 97, 108, 104, 111, 115, 116, 48,
+        30, 23, 13, 50, 54, 49, 50, 50, 56, 49, 54, 51, 52, 49, 48, 90,
+        23, 13, 50, 54, 49, 50, 50, 57, 49, 54, 51, 52, 49, 48, 90, 48,
+        20, 49, 18, 48, 16, 6, 3, 85, 4, 3, 12, 9, 108, 111, 99, 97,
+        108, 104, 111, 115, 116, 48, 42, 48, 5, 6, 3, 43, 101, 112, 3, 33,
+        0, 123, 107, 56, 202, 46, 186, 213, 155, 3, 155, 43, 134, 197, 91, 21,
+        193, 38, 31, 116, 130, 242, 70, 229, 1, 120, 11, 89, 239, 188, 120, 19,
+        248, 163, 81, 48, 79, 48, 26, 6, 3, 85, 29, 17, 4, 19, 48, 17,
+        130, 9, 108, 111, 99, 97, 108, 104, 111, 115, 116, 135, 4, 127, 0, 0,
+        1, 48, 12, 6, 3, 85, 29, 19, 1, 1, 255, 4, 2, 48, 0, 48,
+        14, 6, 3, 85, 29, 15, 1, 1, 255, 4, 4, 3, 2, 7, 128, 48,
+        19, 6, 3, 85, 29, 37, 4, 12, 48, 10, 6, 8, 43, 6, 1, 5,
+        5, 7, 3, 1, 48, 5, 6, 3, 43, 101, 112, 3, 65, 0, 24, 57,
+        53, 45, 206, 251, 161, 248, 123, 39, 102, 86, 216, 141, 34, 103, 0, 149,
+        143, 228, 135, 167, 210, 7, 149, 6, 150, 113, 199, 127, 154, 99, 6, 80,
+        166, 109, 22, 140, 76, 184, 118, 11, 184, 222, 93, 32, 105, 206, 65, 203,
+        182, 90, 93, 255, 211, 67, 217, 244, 221, 42, 67, 65, 31, 3]
+    now = 1798475650
+    checkLeaf(der, der.len, now)
+    if !certnames.valid(der, der.len, "localhost", now + 86400) ||
+        certnames.valid(der, der.len, "localhost", now - 1) ||
+        certnames.valid(der, der.len, "localhost", now + 86401) ||
+        certnames.valid(der, der.len, "localhost", ~0) { fail("validity boundaries") }
+    for i in 0..der.len {
+        if certnames.valid(der, i, "localhost", now) { fail("truncated DER") }
+    }
+    der[178] = 'x'
+    if certnames.valid(der, der.len, "localhost", now) { fail("trusted common name") }
+    der[178] = '*'
+    if certnames.valid(der, der.len, "127.0.0.1", now) { fail("malformed SAN") }
+    der[178] = 'l'
+    der[199] = 125
+    if certnames.valid(der, der.len, "localhost", now) { fail("unknown critical extension") }
+    der[199] = 17
+    if certnames.valid(der, der.len, "localhost", now) { fail("duplicate SAN") }
+    der[199] = 19
+    der[202] = 1
+    if certnames.valid(der, der.len, "localhost", now) { fail("non-DER BOOLEAN") }
+    der[202] = 255
+    der[222] = 64
+    if certnames.valid(der, der.len, "localhost", now) { fail("wrong signing usage") }
+    der[222] = 128
+    der[243] = 2
+    if certnames.valid(der, der.len, "localhost", now) { fail("client-only EKU") }
+    der[243] = 1
+    der[79] = '+'
+    if certnames.valid(der, der.len, "localhost", now) { fail("missing Z") }
+}
+
+fn main() {
+    fixture()
+    addressNames()
+    dates()
+    now = sock.argNumber(1, ~0)
+    if now != ~0 {
+        seed = bytes(32)
+        der = heap(16384)
+        n = cert.readIdentity(mut seed, mut der)
+        checkLeaf(der, n, now)
+    }
+}

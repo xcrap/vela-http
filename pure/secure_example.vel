@@ -1,0 +1,94 @@
+// PORT MODE [IP]. Credentials are binary stdin. Even modes are clients,
+// odd modes serve one connection on loopback. 0/1 HTTPS, 2/3 WSS, 4/5 h2.
+import cert
+import secure
+import sock
+import serve
+import h2
+import wsclient
+import tlsio
+
+fn handler(req: serve.Request, raw: u8[], body: u8[], mut out: u8[]) -> serve.Reply {
+    if serve.path(req, raw, "/echo") {
+        return serve.Reply(200, 0, serve.copy(mut out, 0, body, 0, req.bodyLen))
+    }
+    return serve.plain(mut out, 200, "Hello over TLS!\n")
+}
+fn stream(req: h2.Request, fields: u8[], body: u8[], mut out: u8[]) -> h2.Reply {
+    return h2.Reply(200, serve.put(mut out, 0, "Hello over h2!\n"))
+}
+fn echo(opcode: u64, message: u8[], size: u64, mut reply: u8[]) -> u64 {
+    return serve.copy(mut reply, 0, message, 0, size)
+}
+fn listen(port: u64, mode: u64) -> bool {
+    seed = bytes(32)
+    der = heap(16384)
+    dn = cert.readIdentity(mut seed, mut der)
+    if dn == 0 { return false }
+    listener = sock.listen(port)
+    if listener == ~0 { return false }
+    fd = sock.accept(listener, 15000)
+    sock.close(listener)
+    if fd == ~0 { return false }
+    ok = false
+    if mode == 1 { ok = secure.https(fd, seed, der, dn, 100, handler) }
+    if mode == 3 { ok = secure.wss(fd, seed, der, dn, echo) }
+    if mode == 5 { ok = secure.http2(fd, seed, der, dn, stream) }
+    sock.close(fd)
+    return ok
+}
+fn chat(ip: u64, port: u64, pin: u8[], mut out: u8[]) -> u64 {
+    fd = sock.connect(ip, port, 5000)
+    if fd == ~0 { return ~0 }
+    input = heap(16384)
+    pending = array(1)
+    ch = secure.openWebSocket(fd, "localhost", port, pin, "/ws", mut input, mut pending)
+    if ch.fd == ~0 {
+        sock.close(fd)
+        return ~0
+    }
+    message = [0,255,65,13,10]
+    bye = [3,232]
+    status = bytes(125)
+    count = ~0
+    if wsclient.send(ch.fd, 2, message, message.len) {
+        reply = wsclient.receive(ch.fd, mut input, pending[0], mut out)
+        if reply.opcode == 2 && wsclient.send(ch.fd, 8, bye, 2) {
+            ended = wsclient.receive(ch.fd, mut input, reply.pending, mut status)
+            if ended.opcode == 8 { count = reply.size }
+        }
+    }
+    ok = tlsio.finish(ch)
+    sock.close(fd)
+    if !ok { return ~0 }
+    return count
+}
+fn fetch(ip: u64, port: u64, mode: u64, mut out: u8[]) -> u64 {
+    pin = bytes(32)
+    head = bytes(8192)
+    if !cert.readPin(mut pin) { return ~0 }
+    if mode == 2 { return chat(ip, port, pin, mut out) }
+    if mode == 4 {
+        empty = bytes(1)
+        result = secure.request2(ip, port, "localhost", pin, "/", false, empty, 0, mut head, mut out)
+        if result.status != 200 { return ~0 }
+        return result.bodyBytes
+    }
+    reply = secure.get(ip, port, "localhost", pin, "/", mut head, mut out)
+    if reply.error != 0 { sock.quit(10 + reply.error) }
+    if reply.status != 200 { return ~0 }
+    return reply.bodyBytes
+}
+fn main() {
+    port = sock.argNumber(1, 0)
+    mode = sock.argNumber(2, 0)
+    if mode > 5 || port == 0 || port > 65535 { sock.quit(1) }
+    if mode % 2 == 1 {
+        if !listen(port, mode) { sock.quit(2) }
+        return
+    }
+    data = bytes(16384)
+    n = fetch(sock.argNumber(3, 2130706433), port, mode, mut data)
+    if n > data.len { sock.quit(3) }
+    sock.output(data, 0, n)
+}

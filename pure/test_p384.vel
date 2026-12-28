@@ -1,0 +1,86 @@
+import p384
+import sha256
+
+fn decode(hex: string, mut out: u8[]) {
+    if hex.len != out.len * 2 { fail("P-384 fixture length") }
+    for i in 0..out.len {
+        out[i] = sha256.hexDigit(hex[i * 2]) * 16 + sha256.hexDigit(hex[i * 2 + 1])
+    }
+}
+
+// As in test_cert, provide a minimal envelope to exercise extraction of
+// the SPKI at a nonzero offset. The chain validator checks issuer and trust.
+fn certificate(der: u8[], mut key: u8[]) {
+    prefix = [48,129,140,48,129,131,2,1,1,48,0,48,0,48,0,48,0]
+    suffix = [48,0,3,2,0,0]
+    cert = bytes(143)
+    for i in 0..prefix.len { cert[i] = prefix[i] }
+    for i in 0..der.len { cert[prefix.len + i] = der[i] }
+    for i in 0..suffix.len { cert[cert.len - suffix.len + i] = suffix[i] }
+    if p384.publicKey(cert, cert.len - 1, mut key) { fail("truncated certificate") }
+    if !p384.publicKey(cert, cert.len, mut key) { fail("P-384 certificate") }
+}
+
+fn signing() {
+    zero = bytes(48)
+    key = bytes(97)
+    msg = [97,98,99]
+    sig = bytes(104)
+    if p384.derive(zero, mut key) || p384.sign(zero, msg, 3, mut sig) != 0 { fail("zero scalar") }
+    seed = bytes(48)
+    seed[47] = 1
+    expected = bytes(97)
+    decode("04aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab73617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f", mut expected)
+    if !p384.derive(seed, mut key) { fail("first private scalar") }
+    for i in 0..97 { if key[i] != expected[i] { fail("unexpected generator") } }
+    decode("ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973", mut seed)
+    if p384.derive(seed, mut key) || p384.sign(seed, msg, 3, mut sig) != 0 { fail("scalar at order") }
+    seed[47] = seed[47] - 1
+    if !p384.derive(seed, mut key) { fail("last private scalar") }
+    for i in 0..49 { if key[i] != expected[i] { fail("negative generator X") } }
+    for i in 0..3 {
+        count = p384.sign(seed, msg, 3, mut sig)
+        if count == 0 || !p384.verify(key, msg, 3, sig, count, 1283) { fail("P-384 signature") }
+    }
+}
+
+fn main() {
+    signing()
+    // OpenSSL uncompressed secp384r1 SubjectPublicKeyInfo and independent
+    // signatures of the three bytes "abc". No private material is stored.
+    der = bytes(120)
+    decode("3076301006072a8648ce3d020106052b8104002203620004b7d512d201b7785e362f0b56780e46b53c4b87a35104c2df30cc98deee104a06a4dbac28464340aa365b4378d6f04dd1443352415350769f6da21f935eee888aad61d453ec46043a17605fefef6dcea5b6aa5c70d1ea2f0f17c61d3f5cb6a8e7", mut der)
+    a = bytes(103)
+    b = bytes(104)
+    c = bytes(102)
+    decode("3065023050a03d186df561de04a954abd040987b97d591b7d5885028abd7a51591e5518f999fa3e18946984b307170d0da1562870231008c7d72124696846372934c5e6b29294fa55e3c6c8967b829d55570fc625dc4bfab464d6ecd6b5c76886f7e69ca0fd09a", mut a)
+    decode("3066023100e8fa36e5bb0bfbf4096bda864ca6129c0593189b61f1ab77c621e10e7f1e856969244ce56cc4121f5bed68c91b25a56d023100d4dbb4f1b3de7abcd8456396d3e970a68609c37f7803b297f2d11b7d2a1f310499dc51cd795d55b72bb845ca544e3c2c", mut b)
+    decode("306402302241878441f55416bc0fead5c0a65226a550160275317ce2527955393ec4f2e271591f13277f28ad15d2a4374a5d6bdc023050bf3873bb67a9286a752cd76de296b78256e4360e52e4d6209d71cce9b5598e6f3375366d5766f192602f465c1f9bb3", mut c)
+    msg = [97,98,99]
+    key = bytes(97)
+    if !p384.spki(der, 0, der.len, mut key) { fail("P-384 SPKI") }
+    certificate(der, mut key)
+    if !p384.verify(key, msg, 3, a, a.len, 1027) { fail("P-384 SHA-256") }
+    if !p384.verify(key, msg, 3, b, b.len, 1283) { fail("P-384 SHA-384") }
+    if !p384.verify(key, msg, 3, c, c.len, 1539) { fail("P-384 SHA-512") }
+    if p384.verify(key, msg, 3, b, b.len, 1027) ||
+        p384.verify(key, msg, 3, b, b.len, 2053) ||
+        p384.verify(key, msg, 3, b, b.len - 1, 1283) ||
+        p384.verify(key, msg, 2, b, b.len, 1283) ||
+        p384.verify(key, msg, 4, b, b.len, 1283) { fail("invalid P-384 input") }
+    b[103] = b[103] ^ 1
+    if p384.verify(key, msg, 3, b, b.len, 1283) { fail("signature mismatch") }
+    b[103] = b[103] ^ 1
+    b[4] = 128
+    if p384.verify(key, msg, 3, b, b.len, 1283) { fail("negative scalar") }
+    b[4] = 0
+    b[5] = 0
+    if p384.verify(key, msg, 3, b, b.len, 1283) { fail("non-canonical scalar") }
+    der[19] = 35
+    if p384.spki(der, 0, der.len, mut key) { fail("wrong curve OID") }
+    der[19] = 34
+    der[119] = der[119] ^ 1
+    if p384.spki(der, 0, der.len, mut key) { fail("off-curve point") }
+    for i in 1..49 { key[i] = 255 }
+    if p384.verify(key, msg, 3, a, a.len, 1027) { fail("coordinate out of range") }
+}

@@ -52,36 +52,34 @@ fn previewHead(status: u64, length: u64) -> string {
         "X-Content-Type-Options: nosniff\r\n" + allow + "\r\n"
 }
 
-fn previewWrite(mut peer: Socket, data: u8[], deadline: u64) -> bool {
+fn previewWrite(peer: u64, data: u8[], deadline: u64) -> bool {
     offset = 0
     while offset < data.len {
-        if net.now() >= deadline { return false }
-        ready = net.wait(mut peer, true, deadline)
-        if !ready.ok { return false }
-        sent = net.write(mut peer, data, offset, data.len - offset)
-        if sent.ok {
-            if sent.value == 0 { return false }
-            offset = offset + sent.value
-        } else if sent.error != "would block" { return false }
+        if !sock.waitUntil(peer, 1, deadline) { return false }
+        sent = sock.kWrite(peer, data, offset, data.len - offset)
+        if sent != sock.error() - 1 {
+            if sent == 0 || sent > data.len - offset { return false }
+            offset = offset + sent
+        }
     }
     return true
 }
 
-fn previewReply(mut peer: Socket, port: u64, page: u8[]) {
-    deadline = net.now() + 5000
+// One deadline covers the request head and the complete response, including
+// partial reads and writes. The caller closes the peer on every return.
+fn previewReply(peer: u64, port: u64, page: u8[]) {
+    deadline = sock.now() + 5000
     input = bytes(8192)
     used = 0
     matched = 0
     status = 431
     while used < input.len && status == 431 {
-        if net.now() >= deadline { return }
-        ready = net.wait(mut peer, false, deadline)
-        if !ready.ok { return }
-        n = net.read(mut peer, mut input, used, input.len - used)
-        if n.ok {
-            if n.value == 0 { return }
-            boundary = wireBoundary(input, used, used + n.value, matched, 0)
-            used = used + n.value
+        if !sock.waitUntil(peer, 0, deadline) { return }
+        n = sock.kRead(peer, mut input, used, input.len - used)
+        if n != sock.error() - 1 {
+            if n == 0 || n > input.len - used { return }
+            boundary = wireBoundary(input, used, used + n, matched, 0)
+            used = used + n
             matched = boundary.matched
             if boundary.end != used { status = 400 }
             else if boundary.complete {
@@ -89,33 +87,39 @@ fn previewReply(mut peer: Socket, port: u64, page: u8[]) {
                 if !block.ok { return }
                 status = previewStatus(block.value, port)
             }
-        } else if n.error != "would block" { return }
+        }
     }
     length = 0
     if status == 200 { length = page.len }
     header = previewHead(status, length)
     out = textBytes(header)
-    if !out.ok || !previewWrite(mut peer, out.value, deadline) { return }
+    if !out.ok || !previewWrite(peer, out.value, deadline) { return }
     if length > 0 && !wireMatches(input, 0, 4, "HEAD", false) {
-        previewWrite(mut peer, page, deadline)
+        previewWrite(peer, page, deadline)
     }
 }
 
 fn serve(port: u64, html: string, maxRequests: u64) -> Result {
     if port == 0 || port > 65535 { return failure("HTTP port must be in 1..65535") }
     if html.len > 16_777_216 { return failure("HTTP page exceeds 16 MiB") }
-    listener = net.socket()
-    net.listenReusable(mut listener, "127.0.0.1", port)?
     page = textBytes(html)?
+    listener = sock.listen(port)
+    if listener == sock.error() { return failure("cannot bind HTTP preview listener") }
     count = 0
     while maxRequests == 0 || count < maxRequests {
-        net.wait(mut listener, false, 18_446_744_073_709_551_615)?
-        peer = net.socket()
-        accepted = net.accept(mut listener, mut peer)
-        if accepted.ok {
-            previewReply(mut peer, port, page)
+        // The socket layer uses bounded waits. An idle preview has no
+        // lifetime limit, so renew the wait only when its timer elapsed.
+        until = sock.now() + 60_000
+        peer = sock.accept(listener, 60_000)
+        if peer != sock.error() {
+            previewReply(peer, port, page)
+            sock.close(peer)
             count = count + 1
-        } else if accepted.error != "would block" { return failure(accepted.error) }
+        } else if sock.now() < until {
+            sock.close(listener)
+            return failure("HTTP preview accept failed")
+        }
     }
+    sock.close(listener)
     return success("")
 }

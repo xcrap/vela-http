@@ -1,0 +1,19 @@
+// Use a public, repeatable GET with no credentials or query. Pass the
+// HTTPS URL and the path to the CA bundle for the local secure example.
+import http
+
+fn main() {
+    http.defaultTrust(arg(2))?
+    jar = http.session()?
+    http.quicEarlyData(jar, true)?
+    q = http.request("GET", arg(1))
+    q.options = http.version("", "HTTP/3")?
+    q.session = jar
+    for i in 0..2 {
+        response = http.response(http.send(q)?)
+        if http.quicEarlyAccepted(jar) { print("0-RTT") }
+        else { print("1-RTT") }
+        print(text(response.status))
+    }
+    http.closeSession(jar)?
+}

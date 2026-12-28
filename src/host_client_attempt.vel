@@ -1,0 +1,424 @@
+// Reuse an idle, unencrypted, direct connection only when the previous
+// response ended at an exact body boundary. No cookie data is stored here.
+fn hcIdle(origin: HostURL, take: bool) -> u64 {
+    for i in 0..4096 {
+        id = slotAt(i, 4)
+        if id != 0 {
+            saved = slotGet(id, 1)
+            if !take && saved == 0 { return id }
+            if take && saved != 0 && slotText(id, 1) == hcOrigin(origin) {
+                slotSet(id, 1, 0)
+                if sock.kWait(saved - 1, 0, 0) == 0 { return saved }
+                sock.close(saved - 1)
+            }
+        }
+    }
+    return 0
+}
+
+fn hcFields(id: u64, origin: HostURL) -> string {
+    fields = hcLines(slotText(id, 2))
+    jar = slotGet(id, 9)
+    if jar != 0 {
+        cookies = hostCookies(jar, origin.host, origin.target, origin.secure)
+        explicit = findHeader(fields, "cookie")
+        if cookies != "" && !explicit.ok { fields = fields + "Cookie: " + cookies + "\r\n" }
+    }
+    tag = slotText(id, 8)
+    if tag != "" {
+        prefix = slotBlob(id, 13)
+        return fields + "Range: bytes=" + text(prefix.len) + "-\r\nIf-Range: " +
+            tag + "\r\nAccept-Encoding: identity\r\n"
+    }
+    coding = findHeader(fields, "accept-encoding")
+    ranged = findHeader(fields, "range")
+    if slotGet(id, 0) != 2 && slotGet(id, 1) < 20 && !coding.ok && !ranged.ok {
+        return fields + "Accept-Encoding: gzip\r\n"
+    }
+    return fields
+}
+
+fn hcBegin(id: u64) -> Result {
+    origin = hostURL(slotText(id, 1))?
+    fields = hcFields(id, origin)
+    method = slotText(id, 0)
+    body = slotBlob(id, 3)
+    proxy = slotText(id, 4)
+    tunnel = slotGet(id, 2) == 2 || origin.secure || slotGet(id, 1) == 20
+    deadline = slotGet(id, 4)
+    version = slotGet(id, 1)
+    if version == 30 { return hcQuic(id, origin, method, fields, body) }
+    alpn = "http/1.1"
+    if version == 20 { alpn = "h2" }
+    direct = !origin.secure && proxy == "" && version < 20 && slotGet(id, 0) != 2
+    idle = 0
+    if direct { idle = hcIdle(origin, true) }
+    ch = tlsio.Channel(idle - 1, 0)
+    if idle == 0 {
+        ch = hcDial(origin, proxy, tunnel, id, alpn, slotGet(id, 3), deadline)?
+    }
+    slotSet(id, 10, 1)
+    slotSet(id, 11, ch.fd)
+    slotSet(id, 12, ch.pid)
+    if version == 20 { return hcH2(id, origin, method, fields, body) }
+    keep = direct && hcIdle(origin, false) != 0
+    return hcRequest(ch, deadline, origin, proxy != "" && !tunnel, keep, method, fields, body)
+}
+
+fn hcSchedule(id: u64, fields: u8[]) -> bool {
+    retries = slotGet(id, 6)
+    if retries == 0 { return false }
+    attempt = slotGet(id, 8)
+    delay = clientRetryDelay(fields, slotGet(id, 7), attempt, client.remaining(slotGet(id, 4)))
+    if delay == 0 { return false }
+    slotSet(id, 6, retries - 1)
+    slotSet(id, 8, attempt + 1)
+    slotSet(id, 23, sock.now() + delay - 1)
+    return true
+}
+
+fn hcReject(id: u64, reason: string) {
+    hcDetach(id)
+    if reason == "HTTP connection failed" || reason == "HTTP request write failed" ||
+        reason == "HTTP response read failed" {
+        method = slotText(id, 0)
+        empty = heap(0)
+        if transferDecision(method, 0, 1, slotGet(id, 6), 0) == 1 && hcSchedule(id, empty) {
+            slotSet(id, 10, 0)
+            return
+        }
+    }
+    slotSet(id, 10, 4)
+    slotPut(id, 10, reason)
+}
+
+// Submission is side effect free on the network. The first wait or poll
+// dispatches all pending jobs before blocking for a particular response.
+fn hcDispatch(waiting: u64) {
+    for i in 0..4096 {
+        id = slotAt(i, 3)
+        if id != 0 && (id != waiting || slotGet(id, 1) < 20) &&
+            slotGet(id, 10) == 0 && slotGet(id, 23) <= sock.now() {
+            if slotGet(id, 1) >= 20 {
+                started = hcLaunch(id)
+                if !started.ok { hcReject(id, started.error) }
+            } else {
+                result = hcBegin(id)
+                if !result.ok { hcReject(id, result.error) }
+            }
+        }
+    }
+    // A direct wait on the selected job needs no extra process.
+    if waiting != 0 && slotGet(waiting, 1) >= 20 && slotGet(waiting, 10) == 0 &&
+        slotGet(waiting, 23) <= sock.now() {
+        result = hcBegin(waiting)
+        if !result.ok { hcReject(waiting, result.error) }
+    }
+}
+
+fn hcRedirectFields(fields: string) -> Result {
+    out = ""
+    start = 0
+    while start < fields.len {
+        end = start
+        while end < fields.len && fields[end] != 13 { end = end + 1 }
+        field = slice(fields, start, end)?
+        bytes = textBytes(field)?
+        if keepRedirectField(bytes) { out = out + field + "\r\n" }
+        start = end + 2
+    }
+    return success(out)
+}
+
+fn hcRedirect(origin: HostURL, location: string) -> Result {
+    url = location
+    if location.len == 0 { return failure("invalid HTTP redirect") }
+    if location[0] == '/' {
+        if location.len > 1 && location[1] == '/' {
+            scheme = "http:"
+            if origin.secure { scheme = "https:" }
+            url = scheme + location
+        } else { url = hcOrigin(origin) + location }
+    } else if !contains(location, "://") {
+        target = origin.target
+        end = 0
+        while end < target.len && target[end] != '?' { end = end + 1 }
+        if location[0] != '?' {
+            while end > 0 && target[end - 1] != '/' { end = end - 1 }
+        }
+        url = hcOrigin(origin) + slice(target, 0, end)? + location
+    }
+    next = hostURL(url)?
+    if origin.secure != next.secure || origin.port != next.port || !fieldEquals(origin.host, next.host) {
+        return failure("refusing cross-origin HTTP redirect")
+    }
+    return success(url)
+}
+
+fn hcDelay(ms: u64) {
+    if ms == 0 { return }
+    descriptor = bytes(8)
+    timeout = bytes(16)
+    sock.pack(mut timeout, 0, ms / 1000, 8)
+    sock.pack(mut timeout, 8, ms % 1000 * 1000000, 8)
+    linuxsys.osPollMany(mut descriptor, 0, mut timeout)
+}
+
+fn hcNext(id: u64, head: HcHead, origin: HostURL) -> Result<u64> {
+    method = slotText(id, 0)
+    retries = slotGet(id, 6)
+    redirects = slotGet(id, 5)
+    action = transferDecision(method, head.status, 0, retries, redirects)
+    if action == 1 {
+        fields = textBytes(head.fields)?
+        if !hcSchedule(id, fields) { return success(0) }
+    }
+    if action == 2 || action == 3 {
+        location = findHeader(head.fields, "location")
+        if !location.ok { return success(0) }
+        next = hcRedirect(origin, location.value)?
+        slotPut(id, 1, next)
+        slotSet(id, 5, redirects - 1)
+        if action == 3 {
+            slotPut(id, 0, "GET")
+            slotPut(id, 2, hcRedirectFields(slotText(id, 2))?)
+            empty = heap(0)
+            slotSave(id, 3, empty)
+        }
+    }
+    return success(action)
+}
+
+fn hcValidate(id: u64, head: HcHead, origin: HostURL) -> Result {
+    jar = slotGet(id, 9)
+    if jar != 0 { hostRemember(jar, origin.host, origin.target, origin.secure, head.fields) }
+    tag = slotText(id, 8)
+    ranged = findHeader(slotText(id, 2), "range")
+    decision = clientResponseHead(head.status, slotGet(id, 1), head.version,
+        slotText(id, 9) != "", ranged.ok, tag != "")?
+    if decision == 2 {
+        original = slotBlob(id, 13)
+        total = resumeDecision(head.fields, head.status, tag, original.len)?
+        slotSet(id, 14, total)
+    }
+    slotPut(id, 11, text(head.status) + " " + text(head.version) + "\r\n" + head.fields + "\r\n")
+    return success("")
+}
+
+fn hcStore(id: u64, head: HcHead, body: u8[]) -> Result {
+    coding = listField(head.fields, "content-encoding")?
+    ranged = findHeader(slotText(id, 2), "range")
+    if coding != "" && !fieldEquals(coding, "identity") && slotGet(id, 0) != 2 &&
+        slotText(id, 8) == "" && !ranged.ok && body.len != 0 {
+        if !fieldEquals(coding, "gzip") { return failure("unsupported HTTP content coding") }
+        decoded = heap(16_777_216)
+        n = inflate.decode(body, body.len, mut decoded)
+        if n > decoded.len { return failure("invalid or oversized gzip response") }
+        result = snapshot(decoded, 0, n)?
+        slotSave(id, 12, result)
+    } else { slotSave(id, 12, body) }
+    slotSet(id, 10, 3)
+    return success("")
+}
+
+fn hcEnd(id: u64, head: HcHead, origin: HostURL) -> bool {
+    if head.version == 11 && !origin.secure && slotText(id, 4) == "" && head.framing == 2 &&
+        head.status != 204 && head.status != 304 && slotText(id, 0) != "HEAD" &&
+        head.last - head.first <= head.length {
+        connection = findHeader(head.fields, "connection")
+        jar = hcIdle(origin, false)
+        if jar != 0 && !connection.ok {
+            slotSet(jar, 1, slotGet(id, 11) + 1)
+            slotPut(jar, 1, hcOrigin(origin))
+            slotSet(id, 10, 0)
+            return true
+        }
+    }
+    return hcDetachResponse(id, head.framing != 0 || head.status == 204 || head.status == 304 ||
+        slotText(id, 0) == "HEAD")
+}
+
+fn hcReceive(id: u64) -> Result {
+    if slotGet(id, 24) != 0 { return hcReadReport(id) }
+    if slotGet(id, 1) == 20 { return hcH2Read(id) }
+    deadline = slotGet(id, 4)
+    origin = hostURL(slotText(id, 1))?
+    fd = slotGet(id, 11)
+    staged = slotBlob(id, 14)
+    capacity = staged.len
+    if capacity < 16384 { capacity = 16384 }
+    input = heap(capacity)
+    copyBytes(mut input, 0, staged, 0, staged.len)
+    empty = heap(0)
+    slotSave(id, 14, empty)
+    slotSet(id, 20, 0)
+    head = hcHeadFrom(fd, deadline, slotGet(id, 1), staged.len, mut input)?
+    hcValidate(id, head, origin)?
+    if slotGet(id, 0) == 2 { return hcStreamStart(id, head, input) }
+    limit = 16_777_216
+    if slotText(id, 9) != "" && head.framing == 2 { limit = 1_073_741_824 }
+    body = hcBody(fd, deadline, head, slotText(id, 0), limit, mut input)?
+    if !hcEnd(id, head, origin) { return failure("HTTP TLS transfer failed") }
+    action = hcNext(id, head, origin)?
+    if action == 0 { return hcStore(id, head, body) }
+    return success("")
+}
+
+fn hcPump(id: u64) {
+    if slotGet(id, 10) == 1 {
+        result = hcReceive(id)
+        if !result.ok { hcReject(id, result.error) }
+    }
+}
+
+fn hcReady(id: u64) -> Result {
+    while slotGet(id, 10) <= 1 {
+        if slotGet(id, 10) == 0 {
+            hcDelay(client.remaining(slotGet(id, 23)))
+            hcDispatch(id)
+        }
+        hcPump(id)
+    }
+    if slotGet(id, 10) == 4 {
+        reason = slotText(id, 10)
+        hcDispose(id)
+        return failure(reason)
+    }
+    return success("")
+}
+
+fn hcFinish(id: u64) -> Result {
+    hcReady(id)?
+    if slotGet(id, 10) == 2 { hcDrain(id)? }
+    return success("")
+}
+
+// A readable socket can contain just one byte of a head or body. Stage
+// those bytes across polls and run the same parser with a zero deadline,
+// so it cannot block on the next fragment. A later wait can resume directly
+// from this prefix. Scalar fields 20..22 cache the parsed framing.
+fn hcStash(id: u64, wire: byteVector) {
+    saved = heap(wire.len)
+    for i in 0..wire.len { saved[i] = wire[i] }
+    slotSave(id, 14, saved)
+}
+
+fn hcProbeHead(id: u64, wire: byteVector) -> bool {
+    if wire.len > 9 * 131076 { return true }
+    data = heap(wire.len)
+    for i in 0..wire.len { data[i] = wire[i] }
+    parsed = hcHeadFrom(slotGet(id, 11), 0, slotGet(id, 1), data.len, mut data)
+    if !parsed.ok { return parsed.error != "HTTP response read failed" }
+    head = parsed.value
+    if head.status == 204 || head.status == 304 || slotText(id, 0) == "HEAD" { return true }
+    if head.framing == 2 {
+        if head.length == 0 { return true }
+        if slotGet(id, 0) != 2 && (head.length > 1_073_741_824 ||
+            (head.length > 16_777_216 && slotText(id, 9) == "")) { return true }
+    }
+    slotSet(id, 20, head.first)
+    slotSet(id, 21, head.framing)
+    slotSet(id, 22, head.length)
+    return false
+}
+
+fn hcProbe(id: u64, wire: byteVector, start: u64) -> bool {
+    if slotGet(id, 20) == 0 {
+        if wire.len > 9 * 131076 { return true }
+        i = start
+        while i < wire.len {
+            if i >= 3 && wire[i - 3] == 13 && wire[i - 2] == 10 && wire[i - 1] == 13 && wire[i] == 10 {
+                if hcProbeHead(id, wire) { return true }
+                i = wire.len
+            }
+            i = i + 1
+        }
+        if slotGet(id, 20) == 0 { return false }
+    }
+    first = slotGet(id, 20)
+    n = wire.len - first
+    if slotGet(id, 0) == 2 { return n != 0 }
+    framing = slotGet(id, 21)
+    if framing == 2 { return n >= slotGet(id, 22) }
+    if n > 16_777_216 + 65536 { return true }
+    if framing == 0 || n < 5 { return false }
+    end = wire.len
+    if wire[end - 4] != 13 || wire[end - 3] != 10 || wire[end - 2] != 13 || wire[end - 1] != 10 {
+        return false
+    }
+    data = heap(n)
+    for i in 0..n { data[i] = wire[first + i] }
+    decoded = heap(n)
+    cursor = client.Cursor(slotGet(id, 11), 0, 0, n, 0, 0)
+    result = client.chunked(cursor, mut data, mut decoded)
+    return result.error != 4
+}
+
+fn hcPollBody(id: u64, until: u64) -> bool {
+    fd = slotGet(id, 11)
+    pending = slotBlob(id, 14)
+    wire = byteVector(pending.len + 16384)
+    for i in 0..pending.len { push(mut wire, pending[i]) }
+    block = heap(16384)
+    while true {
+        ready = sock.kWait(fd, 0, client.remaining(until))
+        if ready == 0 {
+            if wire.len != pending.len { hcStash(id, wire) }
+            return client.remaining(slotGet(id, 4)) == 0
+        }
+        if ready == 1 {
+            n = sock.kRead(fd, mut block, 0, block.len)
+            if n == 0 || n == ~0 {
+                hcStash(id, wire)
+                return true
+            }
+            if n <= block.len {
+                start = wire.len
+                for i in 0..n { push(mut wire, block[i]) }
+                if hcProbe(id, wire, start) {
+                    hcStash(id, wire)
+                    return true
+                }
+            }
+        }
+        if client.remaining(until) == 0 {
+            hcStash(id, wire)
+            return client.remaining(slotGet(id, 4)) == 0
+        }
+    }
+    return false
+}
+
+fn poll(handle: string, timeout: u64) -> Result {
+    id = slotID(handle, "", 3)
+    if id == 0 { return failure("invalid HTTP transfer") }
+    if timeout > 2147483647 { return failure("invalid HTTP poll timeout") }
+    until = sock.now() + timeout
+    deadline = slotGet(id, 4)
+    if until > deadline { until = deadline }
+    while true {
+        hcDispatch(0)
+        phase = slotGet(id, 10)
+        if phase >= 3 { return success("1") }
+        if phase == 2 && slotGet(id, 15) > 0 { return success("1") }
+        if phase == 0 {
+            wake = slotGet(id, 23)
+            if wake > until { wake = until }
+            hcDelay(client.remaining(wake))
+        } else {
+            if phase == 1 && slotGet(id, 1) < 20 {
+                if !hcPollBody(id, until) { return success("0") }
+            } else {
+                ready = sock.kWait(slotGet(id, 11), 0, client.remaining(until))
+                while ready == 2 && client.remaining(until) != 0 {
+                    ready = sock.kWait(slotGet(id, 11), 0, client.remaining(until))
+                }
+                if ready != 1 && client.remaining(deadline) != 0 { return success("0") }
+            }
+            hcPump(id)
+            if slotGet(id, 10) >= 2 { return success("1") }
+        }
+        if client.remaining(until) == 0 { return success("0") }
+    }
+    return success("0")
+}

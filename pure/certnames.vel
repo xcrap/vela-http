@@ -1,0 +1,359 @@
+// An additional name and date check for an explicitly pinned leaf.
+// This never replaces the pin, CertificateVerify or chain validation.
+import cert
+import p384
+import rsa
+import dns
+
+// Count Gregorian seconds from year 1, so a pre-1970 notBefore keeps
+// its correct ordering even though the public UNIX timestamp is unsigned.
+fn stamp(data: u8[], at: u64, end: u64) -> u64 {
+    if end > data.len || at >= end || data[end - 1] != 'Z' { return ~0 }
+    width = end - at
+    if width != 13 && width != 15 { return ~0 }
+    digits = bytes(7)
+    for i in 0..width / 2 {
+        a = data[at + i * 2]
+        b = data[at + i * 2 + 1]
+        if a < '0' || a > '9' || b < '0' || b > '9' { return ~0 }
+        digits[7 - width / 2 + i] = (a - '0') * 10 + b - '0'
+    }
+    year = digits[0] * 100 + digits[1]
+    if width == 13 {
+        if year >= 50 { year = year + 1900 } else { year = year + 2000 }
+    }
+    month = digits[2]
+    day = digits[3]
+    if year == 0 || month == 0 || month > 12 || day == 0 ||
+        digits[4] > 23 || digits[5] > 59 || digits[6] > 59 { return ~0 }
+    lengths = [31,28,31,30,31,30,31,31,30,31,30,31]
+    if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { lengths[1] = 29 }
+    if day > lengths[month - 1] { return ~0 }
+    y = year - 1
+    days = y * 365 + y / 4 - y / 100 + y / 400 + day - 1
+    for i in 0..month - 1 { days = days + lengths[i] }
+    return days * 86400 + digits[4] * 3600 + digits[5] * 60 + digits[6]
+}
+
+fn period(der: u8[], start: u64, end: u64, now: u64) -> bool {
+    if now > 253402300799 || end > der.len { return false }
+    at = start
+    for i in 0..2 {
+        if at >= end { return false }
+        tag = der[at]
+        part = cert.field(der, at, end, tag)
+        size = part.end - part.data
+        if !((tag == 23 && size == 13) || (tag == 24 && size == 15)) { return false }
+        seconds = stamp(der, part.data, part.end)
+        if seconds == ~0 { return false }
+        if i == 0 && seconds > now + 62135596800 { return false }
+        if i == 1 && seconds < now + 62135596800 { return false }
+        at = part.end
+    }
+    return at == end
+}
+
+fn dnsName(data: u8[], start: u64, end: u64) -> bool {
+    if end <= start || end - start > 253 { return false }
+    label = start
+    for i in start..end {
+        if data[i] == '.' {
+            if i == label || data[i - 1] == '-' { return false }
+            label = i + 1
+        } else if !dns.labelByte(data[i]) || i - label >= 63 || (i == label && data[i] == '-') {
+            return false
+        }
+    }
+    return end != label && data[end - 1] != '-'
+}
+
+fn ipv4(host: string, start: u64, mut out: u8[], offset: u64) -> bool {
+    if start >= host.len || host.len - start > 15 { return false }
+    raw = bytes(15)
+    for i in start..host.len { raw[i - start] = host[i] }
+    return ipv4Range(raw, 0, host.len - start, mut out, offset)
+}
+
+fn ipv4Range(host: u8[], start: u64, until: u64, mut out: u8[], offset: u64) -> bool {
+    if until > host.len || start >= until || offset > out.len || out.len - offset < 4 { return false }
+    at = start
+    for i in 0..4 {
+        if i != 0 {
+            if at >= until || host[at] != '.' { return false }
+            at = at + 1
+        }
+        first = at
+        n = 0
+        while at < until && host[at] >= '0' && host[at] <= '9' {
+            n = n * 10 + host[at] - '0'
+            if n > 255 || (at != first && host[first] == '0') { return false }
+            at = at + 1
+        }
+        if first == at { return false }
+        out[offset + i] = n
+    }
+    return at == until
+}
+
+fn ipHex(c: u64) -> u64 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    lower = dns.foldByte(c)
+    if lower >= 'a' && lower <= 'f' { return lower - 'a' + 10 }
+    return 16
+}
+
+// Parse an unbracketed IPv6 reference into network-order bytes. An
+// embedded dotted-decimal tail consumes the last two groups. Zone IDs
+// are interface metadata, never a part of the certificate identity.
+fn ipv6(host: string, mut out: u8[], offset: u64) -> bool {
+    if host.len < 2 || host.len > 45 { return false }
+    raw = bytes(45)
+    for i in 0..host.len { raw[i] = host[i] }
+    return ipv6Range(raw, 0, host.len, mut out, offset)
+}
+
+fn ipv6Range(host: u8[], start: u64, until: u64, mut out: u8[], offset: u64) -> bool {
+    if start >= until || until > host.len || until - start < 2 || until - start > 45 ||
+        offset > out.len || out.len - offset < 16 { return false }
+    at = start
+    pos = offset
+    stop = offset + 16
+    gap = ~0
+    if host[start] == ':' {
+        if host[start + 1] != ':' { return false }
+        gap = pos
+        at = start + 2
+    }
+    while at < until {
+        if pos >= stop { return false }
+        first = at
+        n = 0
+        while at < until && ipHex(host[at]) < 16 {
+            if at - first == 4 { return false }
+            n = n * 16 + ipHex(host[at])
+            at = at + 1
+        }
+        if first == at { return false }
+        if at < until && host[at] == '.' {
+            if pos > stop - 4 || !ipv4Range(host, first, until, mut out, pos) { return false }
+            pos = pos + 4
+            at = until
+        } else {
+            out[pos] = n / 256
+            out[pos + 1] = n % 256
+            pos = pos + 2
+            if at < until {
+                if host[at] != ':' || at + 1 == until { return false }
+                at = at + 1
+                if host[at] == ':' {
+                    if gap != ~0 { return false }
+                    gap = pos
+                    at = at + 1
+                }
+            }
+        }
+    }
+    if gap == ~0 { return pos == stop }
+    if pos == stop { return false }
+    missing = stop - pos
+    while pos > gap {
+        pos = pos - 1
+        out[pos + missing] = out[pos]
+    }
+    for i in 0..missing { out[gap + i] = 0 }
+    return true
+}
+
+// Numeric references are IP addresses exclusively, never dNSName values.
+fn reference(host: string, mut out: u8[]) -> u64 {
+    if host.len == 0 || host.len > 253 || out.len < 253 { return 0 }
+    numeric = true
+    for i in 0..host.len {
+        c = host[i]
+        if c == ':' {
+            if !ipv6(host, mut out, 0) { return 0 }
+            return 135
+        }
+        if c != '.' && (c < '0' || c > '9') { numeric = false }
+        out[i] = c
+    }
+    if numeric {
+        if !ipv4(host, 0, mut out, 0) { return 0 }
+        return 135
+    }
+    if !dnsName(out, 0, host.len) { return 0 }
+    return 130
+}
+
+// Both address families use the iPAddress tag. The SAN length must
+// match exactly, including for IPv4-mapped IPv6 addresses.
+fn referenceSize(host: string, kind: u64) -> u64 {
+    if kind != 135 { return host.len }
+    for i in 0..host.len { if host[i] == ':' { return 16 } }
+    return 4
+}
+
+fn equal(data: u8[], at: u64, other: u8[], pos: u64, n: u64, fold: bool) -> bool {
+    for k in 0..n {
+        a = data[at + k]
+        b = other[pos + k]
+        if fold {
+            a = dns.foldByte(a)
+            b = dns.foldByte(b)
+        }
+        if a != b { return false }
+    }
+    return true
+}
+
+// Offsets point to previously checked DER fields of the same list.
+fn unique(der: u8[], at: u64, value: cert.Field, mut offsets: u64[], count: u64) -> bool {
+    if count >= offsets.len || value.data >= value.end { return false }
+    tag = der[at]
+    size = value.end - value.data
+    for i in 0..count {
+        if der[offsets[i]] == tag {
+            prev = cert.field(der, offsets[i], at, tag)
+            if prev.end - prev.data == size && equal(der, prev.data, der, value.data, size, tag == 130) {
+                return false
+            }
+        }
+    }
+    offsets[count] = at
+    return true
+}
+
+fn names(der: u8[], start: u64, end: u64, host: string) -> bool {
+    referenceBytes = bytes(253)
+    kind = reference(host, mut referenceBytes)
+    if kind == 0 { return false }
+    n = referenceSize(host, kind)
+    names = cert.field(der, start, end, 48)
+    if names.end != end { return false }
+    seen = array(128)
+    count = 0
+    at = names.data
+    matched = false
+    while at < end {
+        tag = der[at]
+        value = cert.field(der, at, end, tag)
+        if !unique(der, at, value, mut seen, count) { return false }
+        size = value.end - value.data
+        if tag == 130 {
+            if !dnsName(der, value.data, value.end) { return false }
+        } else if tag != 135 || (size != 4 && size != 16) { return false }
+        if tag == kind && n == size && equal(der, value.data, referenceBytes, 0, n, tag == 130) {
+            matched = true
+        }
+        count = count + 1
+        at = value.end
+    }
+    return matched
+}
+
+fn oid(der: u8[], item: cert.Field) -> bool {
+    if item.data >= item.end || item.end - item.data > 64 { return false }
+    first = true
+    for i in item.data..item.end {
+        if first && der[i] == 128 { return false }
+        first = der[i] < 128
+    }
+    return first
+}
+
+fn serverAuth(der: u8[], start: u64, end: u64) -> bool {
+    return usage(der, start, end, false)
+}
+
+fn usage(der: u8[], start: u64, end: u64, client: bool) -> bool {
+    list = cert.field(der, start, end, 48)
+    if list.end != end { return false }
+    purpose = [43,6,1,5,5,7,3,1]
+    if client { purpose[7] = 2 }
+    at = list.data
+    seen = array(64)
+    count = 0
+    allowed = false
+    while at < end {
+        item = cert.field(der, at, end, 6)
+        if !oid(der, item) || !unique(der, at, item, mut seen, count) { return false }
+        if item.end - item.data == 8 && equal(der, item.data, purpose, 0, 8, false) { allowed = true }
+        count = count + 1
+        at = item.end
+    }
+    return allowed
+}
+
+fn extensions(der: u8[], start: u64, end: u64, host: string, emptySubject: bool) -> bool {
+    explicit = cert.field(der, start, end, 163)
+    if explicit.end != end { return false }
+    seq = cert.field(der, explicit.data, end, 48)
+    if seq.end != end { return false }
+    at = seq.data
+    seen = array(64)
+    count = 0
+    matched = false
+    while at < end {
+        ext = cert.field(der, at, end, 48)
+        id = cert.field(der, ext.data, ext.end, 6)
+        if !oid(der, id) || !unique(der, ext.data, id, mut seen, count) { return false }
+        count = count + 1
+        pos = id.end
+        critical = pos < ext.end && der[pos] == 1
+        if critical {
+            flag = cert.field(der, pos, ext.end, 1)
+            if flag.end - flag.data != 1 || der[flag.data] != 255 { return false }
+            pos = flag.end
+        }
+        field = cert.field(der, pos, ext.end, 4)
+        if field.end != ext.end || field.data >= field.end { return false }
+        code = 0
+        if id.end - id.data == 3 && der[id.data] == 85 && der[id.data + 1] == 29 {
+            code = der[id.data + 2]
+        }
+        first = field.data
+        size = field.end - first
+        if code == 17 {
+            if emptySubject && !critical { return false }
+            matched = names(der, first, field.end, host)
+        } else if code == 19 {
+            if size != 2 || der[first] != 48 || der[first + 1] != 0 { return false }
+        } else if code == 15 {
+            if size != 4 || der[first] != 3 || der[first + 1] != 2 { return false }
+            bits = der[first + 3]
+            if !((bits == 128 && der[first + 2] == 7) || (bits == 192 && der[first + 2] == 6)) { return false }
+        } else if code == 37 {
+            if !serverAuth(der, first, field.end) { return false }
+        } else if critical { return false }
+        at = ext.end
+    }
+    return matched
+}
+
+fn valid(der: u8[], n: u64, host: string, now: u64) -> bool {
+    key = bytes(520)
+    if n > 16384 || (!cert.publicKey(der, n, mut key) && !cert.p256Key(der, n, mut key) &&
+        !p384.publicKey(der, n, mut key) && !rsa.publicKey(der, n, mut key)) { return false }
+    outer = cert.field(der, 0, n, 48)
+    tbs = cert.field(der, outer.data, n, 48)
+    version = cert.field(der, tbs.data, tbs.end, 160)
+    if version.end - version.data != 3 || der[version.data] != 2 || der[version.data + 1] != 1 ||
+        der[version.data + 2] != 2 { return false }
+    serial = cert.field(der, version.end, tbs.end, 2)
+    if serial.end <= serial.data || serial.end - serial.data > 20 || der[serial.data] > 127 ||
+        (der[serial.data] == 0 && (serial.end == serial.data + 1 || der[serial.data + 1] < 128)) { return false }
+    alg = cert.field(der, serial.end, tbs.end, 48)
+    issuer = cert.field(der, alg.end, tbs.end, 48)
+    validity = cert.field(der, issuer.end, tbs.end, 48)
+    subject = cert.field(der, validity.end, tbs.end, 48)
+    spki = cert.field(der, subject.end, tbs.end, 48)
+    signedBy = cert.field(der, tbs.end, n, 48)
+    signature = cert.field(der, signedBy.end, n, 3)
+    algorithm = cert.field(der, alg.data, alg.end, 6)
+    size = alg.end - alg.data
+    if !oid(der, algorithm) || size != signedBy.end - signedBy.data ||
+        !equal(der, alg.data, der, signedBy.data, size, false) ||
+        der[signature.data] != 0 || issuer.data == issuer.end { return false }
+    if !period(der, validity.data, validity.end, now) { return false }
+    return extensions(der, spki.end, tbs.end, host, subject.data == subject.end)
+}

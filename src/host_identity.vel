@@ -1,0 +1,450 @@
+// Hosted TLS identities accept PEM and DER. The single-entry reader
+// selects the first matching block. hostBundle processes every certificate
+// in a chain. A private key must match the leaf before the listener can use it.
+// Each PEM block must have complete boundaries and canonical base64.
+
+// Kind strings name a certificate (1) or a private key (2).
+fn hPEMKind(kind: string) -> u64 {
+    if kind == "certificate" || kind == "cert" || kind == "CERTIFICATE" { return 1 }
+    if kind == "key" || kind == "private key" || kind == "privateKey" || kind == "PRIVATE KEY" { return 2 }
+    return 0
+}
+
+fn hPEMNone() -> u64 { return ~0 }
+
+fn hPEMWipe(mut data: u8[]) {
+    for i in 0..data.len { data[i] = 0 }
+}
+
+// ---------------------------------------------------------------------------
+// File input: one regular file of at most 1 MiB, read with pread.
+
+// Fill the whole buffer from offset 0. A short file, a file that shrank
+// after fstat or any kernel error fails the read.
+fn hPEMFill(fd: u64, mut data: u8[]) -> bool {
+    size = data.len
+    step = size
+    if step > 65536 { step = 65536 }
+    window = heap(step)
+    pos = 0
+    ok = true
+    while ok && pos < size {
+        want = size - pos
+        if want > step { want = step }
+        got = linuxsys.osFileRead(fd, pos, mut window, want)
+        // Negative errno values wrap above any requested count.
+        if got == 0 || got > want {
+            ok = false
+        } else if copyBytes(mut data, pos, window, 0, got) {
+            pos = pos + got
+        } else {
+            ok = false
+        }
+    }
+    hPEMWipe(mut window)
+    return ok
+}
+
+// The file buffer may hold private key text. Clear it once parsed; the
+// result is an independent copy.
+fn hPEMLoad(fd: u64, kind: u64) -> Result<Blob> {
+    info = bytes(64)
+    if linuxsys.osFileInfo(fd, mut info) != 0 { return failure("cannot inspect TLS identity file") }
+    // S_IFMT and S_IFREG
+    if (sock.unpack(info, 16) & 61440) != 32768 { return failure("TLS identity is not a regular file") }
+    size = sock.unpack(info, 0)
+    if size == 0 { return failure("empty TLS identity file") }
+    if size > 1_048_576 { return failure("TLS identity file exceeds 1 MiB") }
+    data = heap(size)
+    if !hPEMFill(fd, mut data) {
+        hPEMWipe(mut data)
+        return failure("cannot read TLS identity file")
+    }
+    found = hPEMParse(data, kind)
+    hPEMWipe(mut data)
+    return found
+}
+
+fn hPEMParse(data: u8[], kind: u64) -> Result<Blob> {
+    if data.len == 0 { return failure("empty TLS identity file") }
+    if data[0] == 48 { return hPEMRaw(data, kind) }
+    return hPEMArmored(data, kind)
+}
+
+// ---------------------------------------------------------------------------
+// DER
+
+// Definite, minimally encoded lengths only. span receives the content start
+// and the element end. The tag is checked before any length is decoded.
+fn hPEMField(der: u8[], start: u64, limit: u64, tag: u64, mut span: u64[]) -> bool {
+    if span.len < 2 || limit > der.len || start >= limit || limit - start < 2 || der[start] != tag { return false }
+    pos = start + 2
+    count = der[start + 1]
+    if count > 127 {
+        width = count - 128
+        if width == 0 || width > 3 || width > limit - pos || der[pos] == 0 { return false }
+        count = 0
+        for i in 0..width { count = count * 256 + der[pos + i] }
+        if count < 128 { return false }
+        pos = pos + width
+    }
+    if count > limit - pos { return false }
+    span[0] = pos
+    span[1] = pos + count
+    return true
+}
+
+// Certificate ::= SEQUENCE { tbsCertificate SEQUENCE, signatureAlgorithm
+// SEQUENCE, signatureValue BIT STRING }, ending exactly at n.
+fn hPEMCertificate(der: u8[], n: u64) -> bool {
+    span = array(2)
+    if !hPEMField(der, 0, n, 48, mut span) || span[1] != n { return false }
+    at = span[0]
+    if !hPEMField(der, at, n, 48, mut span) || span[1] == span[0] { return false }
+    at = span[1]
+    if !hPEMField(der, at, n, 48, mut span) { return false }
+    at = span[1]
+    if !hPEMField(der, at, n, 3, mut span) { return false }
+    return span[1] == n && span[1] > span[0]
+}
+
+// A decoded PEM block is exactly one SEQUENCE with nothing after it.
+fn hPEMShape(der: u8[], kind: u64) -> bool {
+    if kind == 1 { return hPEMCertificate(der, der.len) }
+    span = array(2)
+    return hPEMField(der, 0, der.len, 48, mut span) && span[1] == der.len
+}
+
+// Raw DER may hold several concatenated elements. Return only the first.
+fn hPEMRaw(data: u8[], kind: u64) -> Result<Blob> {
+    span = array(2)
+    if !hPEMField(data, 0, data.len, 48, mut span) { return failure("expected a PEM or DER TLS identity") }
+    n = span[1]
+    if kind == 1 && !hPEMCertificate(data, n) { return failure("invalid DER certificate") }
+    return snapshot(data, 0, n)
+}
+
+// ---------------------------------------------------------------------------
+// PEM (RFC 7468). Text outside blocks is ignored. Boundaries begin a line and
+// may be followed only by blanks. Lines end with LF, CRLF or CR.
+
+fn hPEMAt(data: u8[], at: u64, word: string) -> bool {
+    if at > data.len || data.len - at < word.len { return false }
+    for i in 0..word.len {
+        if data[at + i] != word[i] { return false }
+    }
+    return true
+}
+
+fn hPEMEquals(data: u8[], first: u64, last: u64, word: string) -> bool {
+    return last >= first && last - first == word.len && hPEMAt(data, first, word)
+}
+
+fn hPEMNextLine(data: u8[], at: u64) -> u64 {
+    i = at
+    while i < data.len && data[i] != 10 && data[i] != 13 { i = i + 1 }
+    if i >= data.len { return data.len }
+    if data[i] == 13 && i + 1 < data.len && data[i + 1] == 10 { return i + 2 }
+    return i + 1
+}
+
+// Skip trailing blanks and one line ending. Return the next line start,
+// data.len at the end of the file, or none for any other text.
+fn hPEMTrail(data: u8[], at: u64) -> u64 {
+    if at > data.len { return hPEMNone() }
+    i = at
+    while i < data.len && (data[i] == ' ' || data[i] == 9) { i = i + 1 }
+    if i == data.len { return i }
+    if data[i] == 13 && i + 1 < data.len && data[i + 1] == 10 { return i + 2 }
+    if data[i] == 10 || data[i] == 13 { return i + 1 }
+    return hPEMNone()
+}
+
+// The label is printable ASCII without hyphens and ends at five hyphens.
+fn hPEMDashes(data: u8[], first: u64) -> u64 {
+    i = first
+    while i < data.len && data[i] >= 32 && data[i] <= 126 && data[i] != '-' { i = i + 1 }
+    if i == first || !hPEMAt(data, i, "-----") { return hPEMNone() }
+    return i
+}
+
+// An END boundary at a line start must repeat the BEGIN label exactly.
+fn hPEMEnd(data: u8[], at: u64, name: u64, stop: u64) -> u64 {
+    n = stop - name
+    if !hPEMAt(data, at, "-----END ") || data.len - (at + 9) < n + 5 { return hPEMNone() }
+    for i in 0..n {
+        if data[at + 9 + i] != data[name + i] { return hPEMNone() }
+    }
+    if !hPEMAt(data, at + 9 + n, "-----") { return hPEMNone() }
+    return hPEMTrail(data, at + 14 + n)
+}
+
+// Pass over a block of another kind. Blocks never nest.
+fn hPEMSkip(data: u8[], name: u64, stop: u64, inner: u64) -> u64 {
+    pos = inner
+    while pos < data.len {
+        if hPEMAt(data, pos, "-----BEGIN ") { return hPEMNone() }
+        if hPEMAt(data, pos, "-----END ") { return hPEMEnd(data, pos, name, stop) }
+        pos = hPEMNextLine(data, pos)
+    }
+    return hPEMNone()
+}
+
+// Decode keys by their DER structure after checking the PEM boundaries.
+fn hPEMWanted(data: u8[], name: u64, stop: u64, kind: u64) -> bool {
+    if kind == 1 {
+        if hPEMEquals(data, name, stop, "CERTIFICATE") { return true }
+        if hPEMEquals(data, name, stop, "X509 CERTIFICATE") { return true }
+        return hPEMEquals(data, name, stop, "X.509 CERTIFICATE")
+    }
+    if kind != 2 { return false }
+    if hPEMEquals(data, name, stop, "PRIVATE KEY") { return true }
+    if hPEMEquals(data, name, stop, "EC PRIVATE KEY") { return true }
+    return hPEMEquals(data, name, stop, "RSA PRIVATE KEY")
+}
+
+fn hPEMDigit(c: u64) -> bool {
+    return base64Digit(c) < 64 || c == '='
+}
+
+fn hPEMArmorByte(c: u64) -> bool {
+    return hPEMDigit(c) || c == ' ' || c == 9 || c == 10 || c == 13
+}
+
+// Blanks and line breaks may separate digits. decodeBlob then requires
+// complete quads, padding only at the end and zero unused bits.
+fn hPEMBase64(data: u8[], first: u64, last: u64) -> Result<Blob> {
+    n = 0
+    for i in first..last {
+        if hPEMDigit(data[i]) { n = n + 1 }
+    }
+    if n == 0 { return failure("empty PEM block") }
+    digits = heap(n)
+    j = 0
+    for i in first..last {
+        if hPEMDigit(data[i]) {
+            digits[j] = data[i]
+            j = j + 1
+        }
+    }
+    armor = bytesText(digits)
+    hPEMWipe(mut digits)
+    if !armor.ok { return failure("invalid base64 in PEM block") }
+    der = decodeBlob(armor.value)
+    if !der.ok { return failure("invalid base64 in PEM block") }
+    return der
+}
+
+// The body holds only base64 digits, padding and white space up to an END
+// boundary at a line start. Encapsulated headers, as in legacy encrypted
+// keys, and any other text fail.
+fn hPEMBlock(data: u8[], name: u64, stop: u64, inner: u64, kind: u64) -> Result<Blob> {
+    end = inner
+    while end < data.len && hPEMArmorByte(data[end]) { end = end + 1 }
+    if end == data.len || (data[end - 1] != 10 && data[end - 1] != 13) ||
+        hPEMEnd(data, end, name, stop) == hPEMNone() {
+        return failure("malformed PEM block")
+    }
+    der = hPEMBase64(data, inner, end)?
+    if !hPEMShape(der, kind) { return failure("PEM block does not hold one DER element of its kind") }
+    return success(der)
+}
+
+fn hPEMArmored(data: u8[], kind: u64) -> Result<Blob> {
+    pos = 0
+    blocks = 0
+    encrypted = false
+    while pos < data.len {
+        if hPEMAt(data, pos, "-----BEGIN ") {
+            blocks = blocks + 1
+            name = pos + 11
+            stop = hPEMDashes(data, name)
+            if stop == hPEMNone() { return failure("malformed PEM boundary") }
+            inner = hPEMTrail(data, stop + 5)
+            if inner == hPEMNone() || inner >= data.len { return failure("malformed PEM boundary") }
+            if hPEMWanted(data, name, stop, kind) { return hPEMBlock(data, name, stop, inner, kind) }
+            if hPEMEquals(data, name, stop, "ENCRYPTED PRIVATE KEY") { encrypted = true }
+            pos = hPEMSkip(data, name, stop, inner)
+            if pos == hPEMNone() { return failure("unterminated PEM block") }
+        } else {
+            pos = hPEMNextLine(data, pos)
+        }
+    }
+    if kind == 2 && encrypted { return failure("encrypted TLS private keys are not supported") }
+    if blocks == 0 { return failure("expected a PEM or DER TLS identity") }
+    if kind == 1 { return failure("no CERTIFICATE block in TLS identity file") }
+    return failure("no PRIVATE KEY block in TLS identity file")
+}
+
+// ---------------------------------------------------------------------------
+// Ed25519 PKCS#8 (RFC 5958, RFC 8410)
+
+fn hPEMPrefix(der: u8[], at: u64, limit: u64, expect: u8[]) -> bool {
+    if limit > der.len || at > limit || limit - at < expect.len { return false }
+    for i in 0..expect.len {
+        if der[at + i] != expect[i] { return false }
+    }
+    return true
+}
+
+fn hPEMMatches(seed: u8[], der: u8[], at: u64) -> bool {
+    derived = bytes(32)
+    if at > der.len || der.len - at < 32 || !ed25519.publicKey(seed, mut derived) { return false }
+    diff = 0
+    for i in 0..32 { diff = diff | (derived[i] ^ der[at + i]) }
+    return diff == 0
+}
+
+// OneAsymmetricKey ::= SEQUENCE {
+//     version INTEGER (0 or 1),
+//     privateKeyAlgorithm SEQUENCE { id-Ed25519 1.3.101.112 },
+//     privateKey OCTET STRING { OCTET STRING (32 bytes) },
+//     attributes [0] OPTIONAL,
+//     publicKey [1] BIT STRING OPTIONAL (version 1 only) }
+// with exact lengths and nothing after it. A stated public key must match.
+fn hPEMSeed(der: u8[]) -> Result<Blob> {
+    span = array(2)
+    if !hPEMField(der, 0, der.len, 48, mut span) || span[1] != der.len {
+        return failure("expected an Ed25519 PKCS#8 private key")
+    }
+    limit = der.len
+    pos = span[0]
+    if limit - pos < 3 || der[pos] != 2 || der[pos + 1] != 1 || der[pos + 2] > 1 {
+        return failure("expected an Ed25519 PKCS#8 private key")
+    }
+    release = der[pos + 2]
+    pos = pos + 3
+    algorithm = [48, 5, 6, 3, 43, 101, 112]
+    if !hPEMPrefix(der, pos, limit, algorithm) { return failure("expected an Ed25519 private key") }
+    pos = pos + 7
+    wrapped = [4, 34, 4, 32]
+    if !hPEMPrefix(der, pos, limit, wrapped) || limit - pos < 36 {
+        return failure("expected a 32-byte Ed25519 private key")
+    }
+    at = pos + 4
+    pos = pos + 36
+    if pos < limit && der[pos] == 160 {
+        if !hPEMField(der, pos, limit, 160, mut span) { return failure("invalid PKCS#8 attributes") }
+        pos = span[1]
+    }
+    key = 0
+    if pos < limit && der[pos] == 129 {
+        if release != 1 || !hPEMField(der, pos, limit, 129, mut span) {
+            return failure("invalid PKCS#8 public key")
+        }
+        bits = span[0]
+        if span[1] - bits != 33 || der[bits] != 0 { return failure("invalid PKCS#8 public key") }
+        key = bits + 1
+        pos = span[1]
+    }
+    if pos != limit { return failure("unexpected data in Ed25519 PKCS#8 private key") }
+    seed = snapshot(der, at, 32)?
+    if key != 0 && !hPEMMatches(seed, der, key) {
+        return failure("Ed25519 private key does not match its public key")
+    }
+    return success(seed)
+}
+
+fn hPEMDigest(der: u8[]) -> Result<Blob> {
+    digest = heap(32)
+    if !sha256.hash(der, der.len, mut digest) { return failure("cannot hash TLS certificate") }
+    return success(freeze(digest))
+}
+
+// ---------------------------------------------------------------------------
+// Public interface
+
+// The DER of the first certificate or private key in a PEM or DER file.
+fn hostPEM(path: string, kind: string) -> Result<Blob> {
+    wanted = hPEMKind(kind)
+    if wanted == 0 { return failure("expected a certificate or key TLS identity kind") }
+    if path == "" || path.len > 4095 { return failure("expected a TLS identity path") }
+    for i in 0..path.len {
+        if path[i] == 0 { return failure("expected a TLS identity path") }
+    }
+    fd = linuxsys.osOpen(path, 0)
+    if fd > 2147483647 { return failure("cannot open TLS identity file") }
+    found = hPEMLoad(fd, wanted)
+    linuxsys.osClose(fd)
+    return found
+}
+
+// Curve keys become 32- or 48-byte seeds. RSA keys retain their complete DER.
+fn hostSeed(path: string) -> Result<Blob> {
+    der = hostPEM(path, "key")?
+    if der.len > 512 {
+        key = bytes(520)
+        if rsa.privateKey(der, mut key) { return success(der) }
+    }
+    return hostSecret(der)
+}
+
+// A configured certificate can be an exact leaf or a CA trust anchor.
+// Both forms require certificate name and time checks in the handshake.
+fn hostPin(path: string) -> Result<Blob> {
+    if path == "" {
+        store = hostTrust()?
+        return policyTrust(store, false)
+    }
+    anchors = hostAnchors(path)?
+    return policyTrust(anchors, false)
+}
+
+fn hostNamedCurve(der: u8[], first: u64, stop: u64) -> u64 {
+    small = [6,8,42,134,72,206,61,3,1,7]
+    wide = [6,5,43,129,4,0,34]
+    if stop == first + small.len && tls.equal(der, first, small, small.len) { return 32 }
+    if stop == first + wide.len && tls.equal(der, first, wide, wide.len) { return 48 }
+    return 0
+}
+
+// SEC 1 ECPrivateKey (RFC 5915). A bare key must carry its named curve.
+// PKCS #8 supplies the curve in the outer AlgorithmIdentifier. Any inner
+// parameters and optional public point must match the private scalar.
+fn hostECSecret(der: u8[], first: u64, stop: u64, curve: u64) -> Result<Blob> {
+    bad = "invalid EC private key"
+    seq = cert.field(der, first, stop, 48)
+    if seq.end == 0 || seq.end != stop { return failure(bad) }
+    one = cert.field(der, seq.data, seq.end, 2)
+    value = cert.field(der, one.end, seq.end, 4)
+    if one.end != one.data + 1 || der[one.data] != 1 || value.end == 0 { return failure(bad) }
+    width = curve
+    next = value.end
+    if next < stop && der[next] == 160 {
+        named = cert.field(der, next, stop, 160)
+        width = hostNamedCurve(der, named.data, named.end)
+        if width == 0 || (curve != 0 && width != curve) { return failure(bad) }
+        next = named.end
+    }
+    if (width != 32 && width != 48) || value.end != value.data + width { return failure(bad) }
+    seed = snapshot(der, value.data, width)?
+    point = bytes(97)
+    if width == 48 {
+        if !p384.derive(seed, mut point) { return failure(bad) }
+    } else if !p256.publicKey(seed, mut point) { return failure(bad) }
+    if next != stop {
+        public = cert.field(der, next, stop, 161)
+        bits = cert.field(der, public.data, public.end, 3)
+        size = width * 2 + 1
+        if public.end != stop || bits.end != public.end || bits.end - bits.data != size + 1 ||
+            der[bits.data] != 0 || !tls.equal(der, bits.data + 1, point, size) { return failure(bad) }
+    }
+    return success(seed)
+}
+
+fn hostSecret(der: u8[]) -> Result<Blob> {
+    outer = cert.field(der, 0, der.len, 48)
+    version = cert.field(der, outer.data, outer.end, 2)
+    if outer.end != der.len || version.end != version.data + 1 ||
+        version.end >= outer.end { return failure("invalid private key") }
+    if der[version.end] == 4 { return hostECSecret(der, 0, der.len, 0) }
+    alg = cert.field(der, version.end, outer.end, 48)
+    ec = [6,7,42,134,72,206,61,2,1]
+    if !hPEMPrefix(der, alg.data, alg.end, ec) { return hPEMSeed(der) }
+    curve = hostNamedCurve(der, alg.data + ec.len, alg.end)
+    wrapped = cert.field(der, alg.end, outer.end, 4)
+    if curve == 0 || der[version.data] != 0 || wrapped.end != outer.end {
+        return failure("unsupported EC private key")
+    }
+    return hostECSecret(der, wrapped.data, wrapped.end, curve)
+}

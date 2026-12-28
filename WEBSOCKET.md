@@ -7,12 +7,14 @@ except for `wsReadBlob`, which returns `Result<Blob>`.
 
 ## Connect and send
 
-Run against a trusted echo endpoint. Supply its URL as the first argument.
+Run against a trusted echo endpoint. Supply its URL as the first argument
+and an optional private trust file as the second argument for WSS.
 
 ```vela
 import http
 
 fn main() {
+    if arg(2) != "" { http.defaultTrust(arg(2))? }
     socket = http.wsConnect(arg(1), "", 5000)?
     http.wsSend(socket, "São Miguel 🌊")?
     print(http.wsRead(socket)?)
@@ -22,10 +24,17 @@ fn main() {
 
 Use a `ws://` or `wss://` URL with a percent-encoded path and query.
 The client rejects URL credentials and fragments. It connects directly
-without proxy discovery or redirects. For `wss://`, system libcurl handles TLS
-with certificate and hostname verification. Prefer `wss://` outside local tests.
+without proxy discovery or redirects.
 
-The second argument accepts extra HTTP headers. Use `http.addHeader`,
+WSS uses TLS 1.3 and verifies the server name, certificate dates and chain.
+Vela reads a system CA bundle by default. To trust a private CA or exact
+leaf, call `http.defaultTrust(path)?` before connecting. A bundle can hold
+up to 512 certificates in 1 MiB. Vela verifies Ed25519, P-256, P-384 and RSA keys.
+WSS shares the HTTP [certificate download and revocation policy](README.md#certificate-downloads-and-revocation).
+Use `http.defaultTrust("")?` to disable default trust or
+`http.systemTrust()?` to reload the system bundle.
+
+The second argument of `http.wsConnect` accepts extra HTTP headers. Use `http.addHeader`,
 `http.basic` or `http.bearer` to prepare them. The client owns the handshake,
 Host, framing and connection headers. The URL limit is 8192 bytes and each
 client handshake header block must fit in 16 KiB.
@@ -62,11 +71,11 @@ The example is for a non-browser client that sends no Origin header. It
 provides no authentication. Supply `ws://127.0.0.1:8080/echo` to the client above.
 
 An upgrade requires an HTTP/1.1 GET with the correct handshake fields and
-no body. The direct HTTP/1 listener also rejects buffered follow-up data.
+no body. The upgrade retains any bytes already read after the HTTP headers.
 If handshake validation fails, the request remains available for an HTTP
 error response. Closing a direct listener leaves upgraded sockets open.
 
-For native WSS use [`http.listenTls`](CONCURRENT.md) and upgrade in the
+For WSS use [`http.listenTls`](CONCURRENT.md) and upgrade in the
 handler. Complete the exchange before returning or use [handoff](#hand-off-a-long-lived-connection)
 to keep the socket open independently of the HTTP worker. HTTP/2 and HTTP/3
 extended CONNECT are unsupported.
@@ -81,6 +90,7 @@ that supports at least one of the requested subprotocols.
 import http
 
 fn main() {
+    if arg(2) != "" { http.defaultTrust(arg(2))? }
     options = http.wsOptions()
     options.timeoutMs = 10000
     options.protocols = "chat.v2, chat.v1"
@@ -107,9 +117,8 @@ The equivalent positional calls are
   `"1"` when negotiated and `"0"` otherwise. The client requires the server
   to reset compression history between messages. The server requests the
   same of its clients. Only the full-window, stateless profile is supported.
-- Compression needs zlib headers at build time and the system zlib library
-  at runtime. Enabling it when unavailable returns an error. Leave it off
-  for messages combining secrets with untrusted input.
+- Vela implements DEFLATE and inflation directly. Compression is
+  optional. Leave it off for messages combining secrets with untrusted input.
 
 ## Messages and closing
 
@@ -135,7 +144,7 @@ The equivalent positional calls are
 
 ## Poll several sockets
 
-Use these operations to share a thread across established sockets. A waiting
+Use these operations to drive several sockets from one process. A waiting
 period of zero makes one bounded pass through immediately available I/O.
 Positive waits allow up to 300000 ms. Partial frames survive between calls.
 
@@ -173,8 +182,8 @@ fn echoOne() -> Result {
 ## Hand off a long-lived connection
 
 After an upgrade inside [`http.run`](CONCURRENT.md), `http.wsHandoff(id, message)`
-transfers the socket to the listener's shared WebSocket thread. The HTTP
-worker can then handle another request. A successful handoff invalidates
+starts a separate callback process for that socket. Return from the HTTP
+handler to free its worker slot. A successful handoff invalidates
 the original ID. A failed handoff leaves the socket with the worker.
 Hand off before reading and with no pending writes. Direct listeners and
 outgoing clients use the polling API above.
@@ -209,26 +218,27 @@ fn main() {
 ```
 
 - The callback must be a named `fn message(socket: string) -> Result`.
-  It receives the new ID for one complete message. Read once with
+  It receives the socket ID once per complete message. Read once with
   `wsRead` or `wsReadBlob`. Returning an error or leaving the message
   unread drops that socket. Peer disconnects require no callback.
 - Send a reply with `wsQueue` or `wsQueueBytes`. The next callback for that
   socket waits for its output to drain. `wsClose` schedules an orderly
   close after any queued reply, bounded by the socket's timeout.
   `wsAbort` closes immediately.
-- Callbacks run serially. Avoid blocking work. Blocking WebSocket sends,
-  pings, waits and connections are rejected. `wsPoll(id, 0)` checks the
-  current message and `wsFlush(id, 0)` can advance a pending write.
-  Other sockets' IDs are inaccessible.
-- Up to 1024 handed-off sockets, including pending transfers, share one
-  thread per running listener. The listener's connection limit still applies.
-  Shutting down the listener releases these sockets.
+- Callbacks run serially on one socket. Different sockets run independently.
+  Keep callbacks brief. Blocking sends, pings and positive waits in
+  `wsPoll` and `wsFlush` are rejected on the callback socket.
+  `wsPoll(id, 0)` checks the current message and `wsFlush(id, 0)`
+  can advance a pending write.
+- Each handed-off socket still occupies one connection slot. Secure
+  connections also use a TLS relay process. Listener shutdown closes
+  the control channel and the callback loop exits when it next polls.
 
 ## Limits and checks
 
-Opening a connection, upgrading and using the synchronous operations can
-block for up to the configured timeout of 1–300000 ms.
-Partial reads, fragments and control frames share that deadline. Transport
+The upgrade and synchronous operations use a timeout of 1–300000 ms.
+Partial reads, fragments and control frames share the operation deadline.
+A WSS connection also has a separate 15-second TLS handshake deadline. Transport
 errors, blocking timeouts and malformed frames invalidate the ID. A poll
 or flush returning `"0"` leaves it open. An invalid local send argument
 leaves a live socket available to retry.
@@ -237,16 +247,17 @@ leaves a live socket available to retry.
 0–300000 ms. Vela checks this range before looking up a socket ID,
 so an invalid wait takes precedence over a stale ID.
 
-Each caller has up to 1024 WebSockets and 64 MiB of shared payload buffer
-capacity, subject to OS limits. Messages may use up to 4096 fragments
+WebSockets share a table of 4096 handles per process with other HTTP
+resources. File descriptor, process and memory limits can reduce capacity.
+Messages may use up to 4096 fragments
 and 16 MiB of payload, enforced on both wire and decompressed data before
 base64 encoding. Compression runs synchronously. Inbound text containing NUL
 is unsupported. Send arbitrary bytes as binary. There is no automatic
 reconnect. Outside handoff, the caller drives all socket progress.
 
 Run both loopback suites from the repository root. TLS checks generate
-temporary certificates with OpenSSL. The handoff test needs the optional
-native transport.
+temporary certificates with OpenSSL. The WebSocket client, server,
+compression and TLS code are part of the Vela HTTP package.
 
 ```sh
 python3 packages/vela-http/tests/websocket.py

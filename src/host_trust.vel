@@ -1,0 +1,110 @@
+// The default trust store belongs to this worker. Validate the entire file
+// before replacing the current store. Jobs retain their submission snapshot.
+fn defaultTrust(path: string) -> Result {
+    id = linuxsys.osCellGet(62)
+    if path == "" {
+        if slotKind(id) == 7 { slotFree(id) }
+        linuxsys.osCellSet(62, ~0)
+        return success("")
+    }
+    trusted = hostAnchors(path)?
+    return installTrust(trusted)
+}
+
+fn installTrust(trusted: Blob) -> Result {
+    id = linuxsys.osCellGet(62)
+    store = id
+    if slotKind(store) != 7 {
+        store = slotNew(7)
+        if store == 0 { return failure("no available HTTP trust store") }
+    }
+    slotSave(store, 0, trusted)
+    linuxsys.osCellSet(62, store)
+    return success("")
+}
+
+// The worker starts with automatic system trust. An explicit clear via
+// defaultTrust("") instead disables ambient trust until the caller opts in
+// again. Never silently widen a private CA set when a certificate fails.
+fn hostTrust() -> Result<Blob> {
+    id = linuxsys.osCellGet(62)
+    if id == 0 {
+        systemTrust()?
+        id = linuxsys.osCellGet(62)
+    }
+    if slotKind(id) != 7 { return failure("TLS requires http.defaultTrust or a request-specific trust path") }
+    return success(slotBlob(id, 0))
+}
+
+// Use the first installed, regular system bundle. If it is invalid, report
+// that error rather than falling through to a different source of trust.
+fn systemTrust() -> Result {
+    for i in 0..5 {
+        path = "/etc/ssl/certs/ca-certificates.crt"
+        if i == 1 { path = "/etc/ssl/cert.pem" }
+        if i == 2 { path = "/etc/pki/tls/certs/ca-bundle.crt" }
+        if i == 3 { path = "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem" }
+        if i == 4 { path = "/etc/ssl/ca-bundle.pem" }
+        fd = linuxsys.osOpen(path, 0)
+        if fd <= 2147483647 {
+            linuxsys.osClose(fd)
+            return defaultTrust(path)
+        }
+    }
+    return failure("no system CA bundle, configure http.defaultTrust or a request-specific trust path")
+}
+
+// Concatenated DER is unambiguous. A trust bundle can include unsupported
+// key types. Never discard certificates from an outbound identity chain.
+fn hcAnchor(der: u8[], mut anchors: byteVector, identity: bool) -> bool {
+    if der.len <= 32 || der.len > 16384 || !hPEMCertificate(der, der.len) { return false }
+    key = bytes(520)
+    if identity || cert.publicKey(der, der.len, mut key) || cert.p256Key(der, der.len, mut key) ||
+        p384.publicKey(der, der.len, mut key) || rsa.publicKey(der, der.len, mut key) {
+        for i in 0..der.len { push(mut anchors, der[i]) }
+    }
+    return true
+}
+
+fn hostAnchors(path: string) -> Result<Blob> {
+    return hostBundle(path, false)
+}
+
+fn hostBundle(path: string, identity: bool) -> Result<Blob> {
+    if path.len == 0 || path.len > 4095 { return failure("expected a TLS certificate path") }
+    for i in 0..path.len { if path[i] == 0 { return failure("invalid TLS certificate path") } }
+    data = readPath(path, 1_048_576)?
+    if data.len == 0 { return failure("empty TLS trust file") }
+    anchors = byteVector()
+    pos = 0
+    count = 0
+    while pos < data.len {
+        if data[0] == 48 {
+            block = cert.field(data, pos, data.len, 48)
+            if block.end <= pos { return failure("invalid DER certificate boundary") }
+            der = snapshot(data, pos, block.end - pos)?
+            if !hcAnchor(der, mut anchors, identity) { return failure("invalid DER trust certificate") }
+            pos = block.end
+            count = count + 1
+        } else if hPEMAt(data, pos, "-----BEGIN ") {
+            name = pos + 11
+            stop = hPEMDashes(data, name)
+            if stop == hPEMNone() { return failure("malformed PEM boundary") }
+            inner = hPEMTrail(data, stop + 5)
+            if inner == hPEMNone() || inner >= data.len { return failure("malformed PEM boundary") }
+            if hPEMWanted(data, name, stop, 1) {
+                entry = hPEMBlock(data, name, stop, inner, 1)?
+                if !hcAnchor(entry, mut anchors, identity) { return failure("invalid PEM trust certificate") }
+                count = count + 1
+            }
+            pos = hPEMSkip(data, name, stop, inner)
+            if pos == hPEMNone() { return failure("unterminated PEM block") }
+        } else { pos = hPEMNextLine(data, pos) }
+        if identity && (count > 10 || anchors.len > 16384) { return failure("TLS certificate chain too large") }
+        if count > 512 { return failure("too many TLS trust certificates") }
+    }
+    if anchors.len == 0 { return failure("no supported TLS trust certificate") }
+    out = heap(anchors.len)
+    for i in 0..anchors.len { out[i] = anchors[i] }
+    return success(freeze(out))
+}

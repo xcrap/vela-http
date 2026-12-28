@@ -1,0 +1,147 @@
+import hello
+import helloread
+import h3
+import tickets
+import qearly
+import qpath
+import quic
+import sock
+import tls
+
+fn base(host: string, mut ch: u8[]) -> u64 {
+    random = bytes(32)
+    key = bytes(32)
+    params = [4, 1, 63]
+    return hello.offer(random, key, host, "h3", params, 3, true, mut ch)
+}
+
+fn ticketRoundTrip() {
+    ch = bytes(1024)
+    empty = bytes(1)
+    n = base("localhost", mut ch)
+    n = hello.pskOffer(mut ch, n, empty, 0, 0)
+    server = bytes(512)
+    client = bytes(512)
+    master = bytes(32)
+    ticket = bytes(65)
+    size = tickets.issue(master, ch, n, mut server, mut ticket)
+    if size != 65 || tickets.receive(master, ticket, size, mut client) != 1 {
+        fail("NewSessionTicket")
+    }
+    when = sock.unpack(server, 302)
+    if !tickets.valid(server, when) || tickets.valid(server, when + 60000) ||
+        tickets.valid(server, when - 1) { fail("ticket lifetime") }
+    fresh = bytes(512)
+    if !tickets.inherit(server, mut fresh) || tickets.remaining(fresh, when + 35000) != 25000 ||
+        tickets.remaining(fresh, when + 60000) != 0 { fail("aggregate PSK lifetime") }
+    hello.put16(mut fresh, 0, 32)
+    tickets.setAge(mut fresh, when + 35000, 60000)
+    if !tickets.valid(fresh, when + 59999) || tickets.valid(fresh, when + 60000) {
+        fail("resumption reset the full authentication deadline")
+    }
+
+    psk = bytes(32)
+    other = bytes(32)
+    n = base("localhost", mut ch)
+    n = tickets.offer(client, mut ch, n, mut psk)
+    if n == 0 || tickets.check(server, ch, n, mut other) != 1 ||
+        !tls.equal(psk, 0, other, 32) { fail("authenticated ticket") }
+    ch[6] = 9
+    if tickets.check(server, ch, n, mut other) != 2 { fail("binder covers ClientHello") }
+    ch[6] = 0
+    ch[n - 1] = ch[n - 1] ^ 1
+    if tickets.check(server, ch, n, mut other) != 2 { fail("changed binder") }
+    ch[n - 33] = 31
+    offer = helloread.offered(ch, n)
+    if offer.psk != 0 { fail("short binder") }
+    n = base("another.example", mut ch)
+    n = tickets.offer(client, mut ch, n, mut psk)
+    if n == 0 || tickets.check(server, ch, n, mut other) != 0 { fail("SNI mismatch") }
+
+    io = array(4608)
+    io[3840] = 1
+    if !qearly.crypto(mut io, 5, ticket, 5, 60) || io[3846] != 0 ||
+        !qearly.crypto(mut io, 0, ticket, 0, 5) || io[3846] != 65 ||
+        !qearly.crypto(mut io, 0, ticket, 0, 65) { fail("ticket reassembly") }
+    ticket[64] = 0
+    if qearly.crypto(mut io, 64, ticket, 64, 1) ||
+        qearly.crypto(mut io, 65, ticket, 0, 65) ||
+        tickets.receive(master, ticket, size, mut client) != 0 { fail("invalid early_data") }
+    ticket[64] = 255
+    ticket[7] = 0
+    if tickets.receive(master, ticket, size, mut client) != 2 { fail("zero lifetime") }
+    ticket[7] = 60
+    ticket[22] = 255
+    if tickets.receive(master, ticket, size, mut client) != 0 { fail("truncated ticket") }
+    state = heap(131072)
+    params = [4, 1, 63]
+    sock.pack(mut client, 294, 0, 8)
+    n = tls.clientTicket(mut state, "localhost", params, 3, client, true, mut ch)
+    fallback = helloread.offered(ch, n)
+    if n == 0 || !fallback.modes || fallback.early || fallback.psk != 0 ||
+        tls.offeredPsk(state) { fail("expired while generating ClientHello") }
+}
+
+fn requests() {
+    packet = bytes(1200)
+    request = bytes(1024)
+    body = bytes(1)
+    n = quic.encode("localhost", 443, "/", false, body, 0, mut request)
+    size = qearly.stream(request, n, mut packet)
+    if size == 0 || qearly.classify(packet, size) != 1 { fail("early GET") }
+    packet[0] = 10
+    if qearly.classify(packet, size) != 2 { fail("defer incomplete early request") }
+    control = [10, 2, 3, 0, 4, 0, 10, 6, 1, 2, 10, 10, 1, 3]
+    if qearly.classify(control, control.len) != 2 { fail("defer control streams") }
+    credit = bytes(512)
+    hello.put16(mut credit, 0, 32)
+    tickets.setAge(mut credit, sock.now(), 60000)
+    credit[510] = 1
+    settings = bytes(32)
+    limit = n + h3.settings_write(8192, mut settings) + 3
+    sock.pack(mut credit, 374, limit - 1, 8)
+    sock.pack(mut credit, 390, n, 8)
+    sock.pack(mut credit, 398, 32, 8)
+    sock.pack(mut credit, 406, 1, 8)
+    sock.pack(mut credit, 414, 3, 8)
+    sock.pack(mut credit, 470, 8192, 8)
+    if qearly.eligible(credit, request, n) { fail("control streams exceed early credit") }
+    sock.pack(mut credit, 374, limit, 8)
+    if !qearly.eligible(credit, request, n) { fail("exact early credit") }
+    n = quic.encode("localhost", 443, "/?k=v", false, body, 0, mut request)
+    if n == 0 || qearly.publicRequest(request, n) != 0 { fail("early query") }
+    n = quic.encode("localhost", 443, "/", true, body, 1, mut request)
+    if n == 0 || qearly.publicRequest(request, n) != 0 { fail("early POST") }
+    first = bytes(512)
+    next = bytes(512)
+    before = [4, 1, 63, 8, 1, 2]
+    after = [4, 1, 63, 8, 1, 1]
+    if !qearly.limits(before, 6, mut first) || !qearly.limits(after, 6, mut next) ||
+        qearly.compatible(first, next) || !qearly.compatible(next, first) {
+        fail("resumed transport limits")
+    }
+}
+
+fn settings() {
+    io = array(4608)
+    io[3840] = 1
+    io[3842] = 1
+    old = bytes(512)
+    sock.pack(mut old, 470, 8192, 8)
+    qpath.pack(mut io, 4240, old, 0, 512)
+    table = heap(quic.tableSize())
+    omitted = [4, 0]
+    lower = [4, 3, 6, 80, 0]
+    same = [4, 3, 6, 96, 0]
+    if quic.controlStream(omitted, 0, 2, false, mut table, mut io) != 265 ||
+        quic.controlStream(lower, 0, 5, false, mut table, mut io) != 265 ||
+        quic.controlStream(same, 0, 5, false, mut table, mut io) != 1 {
+        fail("remembered MAX_FIELD_SECTION_SIZE")
+    }
+}
+
+fn main() {
+    ticketRoundTrip()
+    requests()
+    settings()
+}

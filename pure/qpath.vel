@@ -1,0 +1,456 @@
+// QUIC v1 path validation and connection ID rotation (RFC 9000 §§5, 8, 9).
+// All mutable state belongs to this connection. The listener only knows
+// the randomly generated local IDs. It cannot change the active path.
+import linuxsys
+import sock
+import qupdate
+import h3
+
+// Words 3216..3455 of the QUIC connection:
+// 3216 sockaddr length (0 connected client), 3217/3221/3225 active,
+// received and candidate addresses (four words each, including scope).
+// 3229/3230 active/received local CID indices, 3231 local limit, 3233
+// retired ID mask, 3234/3235 active/candidate remote CID slots,
+// 3236 candidate local ID index, 3237 highest non-probing PN plus one.
+// 3238 candidate phase (1 probe, 2 apparent move), 3239/3240 RX/TX
+// byte budgets, 3241..3250 probe count, timer, deadline, validation
+// state and three independent nonces with their padded flags.
+// 3251..3254 responses, challenge and non-probing flag for this packet.
+// 3255/3256 Retire Prior To and pending retirements. 3257..3272 local
+// IDs. 3273..3432 up to twenty remote CID records, at most eight active.
+// 3433 peer record count, 3434 next local sequence, 3435 peer disabled
+// migration, 3436 handshake confirmed, 3437 peer address update pending,
+// 3438 timeout wakeup for buffered requests on the last validated path.
+// 3440..3444 hosted client's resolved server address, 3445 last receive
+// time, 3446 replacement descriptor plus one (zero keeps the original).
+fn pack(mut io: u64[], base: u64, addr: u8[], start: u64, length: u64) {
+    for k in 0..length {
+        slot = base + k / 8
+        if k % 8 == 0 { io[slot] = 0 }
+        io[slot] = io[slot] | (addr[start + k] << (8 * (k % 8)))
+    }
+}
+
+fn unpack(io: u64[], base: u64, mut addr: u8[], start: u64, length: u64) {
+    for k in 0..length { addr[start + k] = (io[base + k / 8] >> (8 * (k % 8))) & 255 }
+}
+
+fn equal(io: u64[], a: u64, b: u64) -> bool {
+    for j in 0..4 { if io[a + j] != io[b + j] { return false } }
+    return true
+}
+
+fn setup(mut io: u64[], mut ids: u8[], pool: u8[]) -> bool {
+    if io.len < 3456 || pool.len != 128 || !linuxsys.copy(mut ids, 20, pool, 0, 8) { return false }
+    io[3231] = 2
+    io[3434] = 1
+    for i in 0..16 {
+        io[3257 + i] = sock.unpack(pool, 8 * i)
+        for j in 0..i { if io[3257 + j] == io[3257 + i] { return false } }
+    }
+    return true
+}
+
+fn bind(mut io: u64[], peer: u8[]) -> bool {
+    if io.len < 3456 || (peer.len != 16 && peer.len != 28) { return false }
+    io[3216] = peer.len
+    pack(mut io, 3217, peer, 0, peer.len)
+    pack(mut io, 3221, peer, 0, peer.len)
+    return true
+}
+
+fn descriptor(fd: u64, io: u64[]) -> u64 {
+    if io[3446] == 0 { return fd }
+    return io[3446] - 1
+}
+
+fn release(mut io: u64[]) {
+    if io[3446] != 0 { sock.close(io[3446] - 1) }
+    io[3446] = 0
+}
+
+// Allow a single local socket change on a stalled, confirmed connection.
+// Connect to the same resolved address, without another DNS lookup. Keep
+// the original descriptor available throughout validation.
+fn recover(mut io: u64[], key: u8[]) -> bool {
+    if io[3440] == 0 || io[3446] != 0 || io[3436] == 0 || io[3435] != 0 ||
+        unused(io) == ~0 || io[3238] != 0 { return false }
+    addr = heap(io[3440])
+    unpack(io, 3441, mut addr, 0, addr.len)
+    io[3440] = 0
+    next = sock.socketDescriptor(linuxsys.osSocket(addr[0], 2 + 2048 + 524288, 0))
+    if next == ~0 { return false }
+    if linuxsys.osConnect(next, addr) != 0 || !begin(next, mut io, key) {
+        abandon(mut io)
+        sock.close(next)
+        return false
+    }
+    io[3446] = next + 1
+    if io[3243] + 700 > io[2] { io[3243] = io[2] - 700 }
+    return true
+}
+
+// Only the local datagram pair carries an address suffix. Standalone
+// servers receive directly from the kernel. Clients retain a connected
+// socket and discard datagrams from unknown server addresses.
+fn read(fd: u64, mut io: u64[], mut datagram: u8[]) -> u64 {
+    length = io[3216]
+    if length == 0 { return sock.kRead(descriptor(fd, io), mut datagram, 0, 1351) }
+    if io[31] != 0 {
+        packet = bytes(1379)
+        count = sock.kRead(fd, mut packet, 0, packet.len)
+        if count > packet.len { return count }
+        if count <= length || count - length > 1350 { return 0 }
+        n = count - length
+        pack(mut io, 3221, packet, n, length)
+        if !linuxsys.copy(mut datagram, 0, packet, 0, n) { return 0 }
+        return n
+    }
+    peer = bytes(16)
+    packet = bytes(1351)
+    n = sock.normalize(linuxsys.osRecvFrom(fd, mut packet, mut peer))
+    if n == 0 || n == 1351 { return 0 }
+    if n > 1350 { return n }
+    pack(mut io, 3221, peer, 0, peer.len)
+    if !linuxsys.copy(mut datagram, 0, packet, 0, n) { return 0 }
+    return n
+}
+
+fn send(fd: u64, io: u64[], packet: u8[], n: u64, path: u64) -> bool {
+    now = sock.now()
+    if now >= io[2] || n > 1350 || n > packet.len { return false }
+    length = io[3216]
+    if length == 0 { return sock.send(descriptor(fd, io), packet, 0, n, io[2] - now) == n }
+    if io[31] != 0 {
+        envelope = bytes(1378)
+        if !linuxsys.copy(mut envelope, 0, packet, 0, n) { return false }
+        unpack(io, path, mut envelope, n, length)
+        return sock.send(fd, envelope, 0, n + length, io[2] - now) == n + length
+    }
+    peer = bytes(16)
+    unpack(io, path, mut peer, 0, length)
+    return linuxsys.osSendTo(fd, packet, n, peer) == n
+}
+
+fn local(io: u64[], packet: u8[]) -> u64 {
+    if packet.len < 9 { return ~0 }
+    cid = sock.unpack(packet, 1)
+    for i in 0..io[3434] {
+        if io[3257 + i] == cid && (io[3233] & (1 << i)) == 0 { return i }
+    }
+    return ~0
+}
+
+// An ID's sequence number and reset token are immutable. Repeated frames
+// must match, even after retirement. The bounded history prevents a late
+// duplicate from becoming eligible for use on another path.
+fn first(mut io: u64[], ids: u8[]) {
+    io[3274] = io[9]
+    pack(mut io, 3275, ids, 40, io[9])
+    io[3433] = 1
+}
+
+fn retire(mut io: u64[], index: u64) {
+    word = 3273 + 8 * index
+    if io[word + 7] == 0 {
+        io[word + 7] = 1
+        io[3256] = io[3256] | (1 << index)
+    }
+}
+
+fn unused(io: u64[]) -> u64 {
+    for i in 0..io[3433] {
+        if i != io[3234] && (io[3238] == 0 || i != io[3235]) && io[3280 + i * 8] == 0 { return i }
+    }
+    return ~0
+}
+
+fn accept(mut io: u64[], data: u8[], n: u64, start: u64) -> u64 {
+    seq = h3.varint_field(data, n, start)
+    i = start + seq.size
+    prior = h3.varint_field(data, n, i)
+    i = i + prior.size
+    if seq.size == 0 || prior.size == 0 || seq.value < prior.value || i >= n ||
+        data[i] == 0 || data[i] > 20 || data[i] + 17 > n - i || io[3274] == 0 { return 0 }
+    length = data[i]
+    i = i + 1
+    record = array(7)
+    record[0] = seq.value
+    record[1] = length
+    pack(mut record, 2, data, i, length)
+    pack(mut record, 5, data, i + length, 16)
+    duplicate = false
+    for j in 0..io[3433] {
+        at = 3273 + 8 * j
+        matching = true
+        for k in 1..5 { if io[at + k] != record[k] { matching = false } }
+        if io[at] == seq.value {
+            if !matching || j == 0 || io[at + 5] != record[5] || io[at + 6] != record[6] { return 0 }
+            duplicate = true
+        } else if matching { return 0 }
+    }
+    if !duplicate {
+        if io[3433] >= 20 { return 0 }
+        at = 3273 + 8 * io[3433]
+        for j in 0..7 { io[at + j] = record[j] }
+        io[3433] = io[3433] + 1
+    }
+    if prior.value > io[3255] { io[3255] = prior.value }
+    active = 0
+    for j in 0..io[3433] {
+        at = 3273 + 8 * j
+        if io[at] < io[3255] { retire(mut io, j) }
+        if io[at + 7] == 0 { active = active + 1 }
+    }
+    if active > 8 { return 0 }
+    return i + length + 16
+}
+
+fn frame(mut io: u64[], data: u8[], n: u64, i: u64, kind: u64) -> u64 {
+    if n > data.len || i >= n { return 0 }
+    if kind == 24 { return accept(mut io, data, n, i) }
+    if kind == 25 {
+        seq = h3.varint_field(data, n, i)
+        if seq.size == 0 || seq.value >= io[3434] || seq.value == io[3230] { return 0 }
+        io[3233] = io[3233] | (1 << seq.value)
+        return i + seq.size
+    }
+    if n - i < 8 { return 0 }
+    value = sock.unpack(data, i)
+    if kind == 26 {
+        io[3252] = 1
+        io[3253] = value
+    } else {
+        for j in 0..io[3241] {
+            if value == io[3245 + j] {
+                io[3251] = 1
+                if io[3248 + j] != 0 { io[3251] = 2 }
+            }
+        }
+    }
+    return i + 8
+}
+
+// Fill the recipient's active CID limit up to our local cap. These frames
+// ride the ordinary retransmission queue, preserving their reset tokens.
+fn advertise(mut io: u64[], mut out: u8[], start: u64) -> u64 {
+    n = start
+    active = 0
+    for i in 0..io[3434] { if (io[3233] & (1 << i)) == 0 { active = active + 1 } }
+    while active < io[3231] && io[3434] < 16 {
+        i = io[3434]
+        if n + 28 > out.len { return ~0 }
+        token = bytes(16)
+        if linuxsys.osRandom(mut token, 0) != token.len { return ~0 }
+        out[n] = 24
+        out[n + 1] = i
+        out[n + 2] = 0
+        out[n + 3] = 8
+        sock.pack(mut out, n + 4, io[3257 + i], 8)
+        if !linuxsys.copy(mut out, n + 12, token, 0, 16) { return ~0 }
+        n = n + 28
+        io[3434] = i + 1
+        active = active + 1
+    }
+    for i in 0..io[3433] {
+        if (io[3256] & (1 << i)) != 0 {
+            if n + 9 > out.len { return ~0 }
+            out[n] = 25
+            n = n + 1
+            n = n + h3.varint_write(io[3273 + 8 * i], mut out, n)
+        }
+    }
+    io[3256] = 0
+    return n
+}
+
+fn destination(io: u64[], index: u64, mut out: u8[], at: u64) -> u64 {
+    base = 3273 + index * 8
+    length = io[base + 1]
+    unpack(io, base + 2, mut out, at, length)
+    return length
+}
+
+// Probes stay on their own path and never enter the application retry
+// queue. Each timer expiry generates a different unpredictable challenge.
+// If anti-amplification limits preclude padding, validate the address
+// first, then repeat validation with a full-size datagram (RFC 9000 §8.2).
+fn probe(fd: u64, mut io: u64[], key: u8[], candidate: bool, respond: bool, challenge: bool) -> bool {
+    if !respond && !challenge { return true }
+    path = 3217
+    slot = io[3234]
+    limit = 1200
+    if candidate {
+        path = 3225
+        slot = io[3235]
+        // Wait for NEW_CONNECTION_ID instead of reusing an ID on a
+        // different network path. Unchanged IDs permit NAT rebinding.
+        if slot == ~0 { return true }
+        if io[3244] == 0 && io[3239] * 3 - io[3240] < limit { limit = io[3239] * 3 - io[3240] }
+    }
+    head = bytes(24)
+    head[0] = 65
+    hn = 3 + destination(io, slot, mut head, 1)
+    if limit < hn + 16 + 9 { return true }
+    pn = io[8]
+    if pn > 65535 { return false }
+    head[hn - 2] = pn / 256
+    head[hn - 1] = pn % 256
+    frames = bytes(1200)
+    pos = 0
+    if respond {
+        frames[0] = 27
+        sock.pack(mut frames, 1, io[3253], 8)
+        pos = 9
+        if !candidate && !challenge { frames[9] = 1 }
+    }
+    if challenge && limit >= hn + 16 + pos + 9 {
+        token = bytes(8)
+        if linuxsys.osRandom(mut token, 0) != token.len { return false }
+        frames[pos] = 26
+        if !linuxsys.copy(mut frames, pos + 1, token, 0, token.len) { return false }
+        if candidate {
+            index = io[3241]
+            if index >= 3 { return false }
+            io[3245 + index] = sock.unpack(token, 0)
+            io[3248 + index] = 0
+            if limit == 1200 { io[3248 + index] = 1 }
+            io[3241] = index + 1
+            io[3242] = sock.now() + (1000 << index)
+        }
+    }
+    packet = bytes(1200)
+    n = qupdate.seal(mut io, pn, mut head, hn, frames, limit - hn - 16, mut packet)
+    if n != limit { return false }
+    io[8] = pn + 1
+    io[18] = io[18] + n
+    if candidate { io[3240] = io[3240] + n }
+    // A UDP send error during probing must not tear down the old path.
+    send(fd, io, packet, n, path)
+    return true
+}
+
+fn abandon(mut io: u64[]) {
+    if io[3238] != 0 && io[3235] != ~0 && io[3235] != io[3234] { retire(mut io, io[3235]) }
+    io[3238] = 0
+    io[3241] = 0
+    io[3242] = 0
+    io[3243] = 0
+    io[3244] = 0
+}
+
+fn blocked(io: u64[]) -> bool { return io[3238] == 2 || (io[10] == 0 && io[3238] == 1) }
+
+fn timer(io: u64[]) -> u64 {
+    if io[3238] == 0 { return io[2] }
+    if io[3242] != 0 && io[3241] < 3 && io[3242] < io[3243] { return io[3242] }
+    return io[3243]
+}
+
+fn retry(fd: u64, mut io: u64[], key: u8[]) -> bool {
+    if io[3238] == 0 { return true }
+    if sock.now() >= io[3243] {
+        if io[3238] == 2 { io[3438] = 1 }
+        abandon(mut io)
+        if io[3446] != 0 {
+            release(mut io)
+            return true
+        }
+        return io[10] != 0
+    }
+    if io[3241] < 3 && sock.now() >= io[3242] {
+        io[3242] = 0
+        return probe(fd, mut io, key, true, false, true)
+    }
+    return true
+}
+
+// A connected client switches local sockets only after HANDSHAKE_DONE
+// and receipt of a spare peer ID. The server address is unchanged, so
+// the first challenge may be padded to the full 1200 bytes.
+fn begin(fd: u64, mut io: u64[], key: u8[]) -> bool {
+    if io[10] != 0 || io[3436] == 0 || io[3435] != 0 || io[3238] != 0 { return false }
+    fresh = unused(io)
+    if fresh == ~0 { return false }
+    io[3235] = fresh
+    io[3238] = 1
+    io[3243] = sock.now() + 4000
+    io[3244] = 1
+    return probe(fd, mut io, key, true, false, true)
+}
+
+fn commit(mut io: u64[]) {
+    if io[3234] != io[3235] { retire(mut io, io[3234]) }
+    io[3234] = io[3235]
+    io[3229] = io[3236]
+    for j in 0..4 { io[3217 + j] = io[3225 + j] }
+    io[3437] = 1
+    abandon(mut io)
+}
+
+// Called only for a successfully authenticated, non-replayed 1-RTT packet.
+// Keep the previous path until a challenge succeeds. A newer non-probing
+// packet on the old path cancels a spurious move. A response authenticates
+// the path where its challenge was *sent*, irrespective of the return path.
+fn observe(fd: u64, mut io: u64[], key: u8[]) -> bool {
+    if io[3440] != 0 { io[3445] = sock.now() }
+    if io[3280 + 8 * io[3234]] != 0 {
+        fresh = unused(io)
+        if fresh == ~0 { return false }
+        io[3234] = fresh
+    }
+    if io[3238] != 0 && io[3235] != ~0 && io[3280 + 8 * io[3235]] != 0 {
+        if io[10] == 0 { return false }
+        io[3235] = ~0
+    }
+    if io[10] == 0 && io[3238] != 0 {
+        if io[3251] != 2 { return probe(fd, mut io, key, true, io[3252] != 0, false) }
+        io[3236] = io[3230]
+        commit(mut io)
+        return probe(fd, mut io, key, false, io[3252] != 0, false)
+    }
+    newest = io[3254] != 0 && io[19] + 1 > io[3237]
+    if newest { io[3237] = io[19] + 1 }
+    active = equal(io, 3217, 3221)
+    if !active && (io[3238] == 0 || !equal(io, 3225, 3221)) {
+        if io[3238] != 0 && !newest { return true }
+        abandon(mut io)
+        io[3251] = 0
+        slot = io[3234]
+        if io[3230] != io[3229] { slot = unused(io) }
+        io[3235] = slot
+        io[3236] = io[3230]
+        for j in 0..4 { io[3225 + j] = io[3221 + j] }
+        io[3238] = 1
+        io[3239] = 0
+        io[3240] = 0
+        io[3243] = sock.now() + 4000
+    }
+    if io[3238] != 0 && io[3235] == ~0 { io[3235] = unused(io) }
+    if newest {
+        if active {
+            io[3229] = io[3230]
+            if io[3238] == 2 { abandon(mut io) }
+        } else if io[3238] != 2 {
+            io[3238] = 2
+            // Probe the last validated path as well (§9.3.3).
+            if !probe(fd, mut io, key, false, false, true) { return false }
+        }
+    }
+    if !active { io[3239] = io[3239] + io[1] }
+    if io[3238] != 0 && io[3251] > io[3244] {
+        io[3244] = io[3251]
+        if io[3244] == 1 {
+            io[3241] = 0
+            io[3242] = 0
+        }
+    }
+    ask = io[3238] != 0 && io[3244] < 2 && io[3241] < 3 && io[3242] == 0
+    if !probe(fd, mut io, key, !active, io[3252] != 0, !active && ask) { return false }
+    if active && ask && !probe(fd, mut io, key, true, false, true) { return false }
+    if io[3244] == 2 {
+        io[3242] = 0
+        if io[3238] == 2 && io[3235] != ~0 { commit(mut io) }
+    }
+    return true
+}

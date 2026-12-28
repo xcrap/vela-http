@@ -1,0 +1,263 @@
+// Blob fields 0..4 hold unread input, a partial wire section, payload,
+// normalized fields and trailers. Only convert selected values to text.
+// A binary field value must not prevent looking up another field.
+fn hsStoreField(id: u64, index: u64, data: u8[], words: u64[], at: u64, separator: bool) -> bool {
+    first = words[at]
+    colon = words[at + 1]
+    value = words[at + 2]
+    stop = words[at + 3]
+    marks = bytes(4)
+    wireLiteral(mut marks, 0, "\r\n: ")
+    return (!separator || slotAppend(id, index, marks, 0, 2)) &&
+        slotAppend(id, index, data, first, colon - first) &&
+        slotAppend(id, index, marks, 2, 2) &&
+        slotAppend(id, index, data, value, stop - value)
+}
+
+fn hsString(data: u8[], first: u64, stop: u64) -> Result {
+    span = snapshot(data, first, stop - first)?
+    return bytesText(span)
+}
+
+fn hsHead(id: u64, data: u8[], mut flow: u64[]) -> u64 {
+    words = array(413)
+    words[0] = flow[8]
+    words[1] = slotGet(id, 5)
+    words[411] = flow[9]
+    status = wireHead(data, mut words)
+    if status != 0 { return status }
+    if words[8] != 0 {
+        literal = hsString(data, words[8], words[9])
+        address = bytes(28)
+        if !literal.ok || !hsIPv6(literal.value, mut address) { return 400 }
+    }
+    verb = hsString(data, 0, words[0])
+    path = hsString(data, words[0] + 1, words[1])
+    if !verb.ok || !path.ok { return 400 }
+    slotPut(id, 5, verb.value)
+    slotPut(id, 6, path.value)
+    if words[3] != 0 { slotPut(id, 9, "HTTP/1.1") }
+    else { slotPut(id, 9, "HTTP/1.0") }
+    for i in 0..words[2] {
+        if !hsStoreField(id, 3, data, words, 11 + i * 4, i != 0) { return 503 }
+    }
+    hsCount(id, 5)
+    slotSet(id, 6, words[3])
+    slotSet(id, 7, words[10])
+    slotSet(id, 8, words[4])
+    flow[0] = words[411]
+    flow[1] = words[5]
+    flow[10] = words[412]
+    flow[15] = words[2]
+    if words[7] != 0 && !hsControl(id, 100) { return sock.error() }
+    return 0
+}
+
+fn hsStage(id: u64, data: u8[], action: u64, mut flow: u64[]) -> u64 {
+    if !slotAppend(id, 1, data, 0, flow[11]) { return 503 }
+    if action == 3 || action == 6 { return 0 }
+    full = slotBlob(id, 1)
+    slotPut(id, 1, "")
+    if action == 4 { return hsHead(id, full, mut flow) }
+    if full.len < 2 { return 400 }
+    line = snapshot(full, 0, full.len - 2)
+    if !line.ok { return 400 }
+    if action == 7 { return wireSize(line.value, mut flow) }
+    more = flow[13] != 0
+    status = wireTrailer(line.value, mut flow)
+    if status == 0 && flow[0] != 6 && !hsStoreField(id, 4, line.value, flow, 16, more) { return 503 }
+    return status
+}
+
+// Accumulate short reads in two bounded batches. Rebuilding the entire
+// immutable body on each read would copy gigabytes for a 16 MiB upload.
+fn hsBatch(id: u64, from: u64, to: u64, limit: u64, done: bool) -> bool {
+    staged = slotBlob(id, from)
+    if staged.len == 0 || (!done && staged.len < limit) { return true }
+    if !slotAppend(id, to, staged, 0, staged.len) { return false }
+    slotPut(id, from, "")
+    return true
+}
+
+fn hsBuffer(id: u64, data: u8[], first: u64, n: u64, done: bool) -> bool {
+    s = slotGet(id, 1)
+    buffered = slotGet(s, 21)
+    if buffered + n > 67108864 { return false }
+    if n > 0 && !slotAppend(id, 12, data, first, n) { return false }
+    slotSet(s, 21, buffered + n)
+    return hsBatch(id, 12, 15, 131072, done) && hsBatch(id, 15, 2, 1048576, done)
+}
+
+// Limit snapshots to the current section. A packet containing many short
+// chunks must not copy the entire suffix for every chunk size and CRLF.
+fn hsConsume(id: u64, data: u8[], size: u64, mut flow: u64[]) -> u64 {
+    payload = bytes(16384)
+    length = 0
+    at = 0
+    while at < size && flow[0] != 6 {
+        n = size - at
+        if flow[0] == 1 || flow[0] == 3 {
+            if n > flow[1] { n = flow[1] }
+        } else if flow[0] == 4 {
+            if n > 2 { n = 2 }
+        } else if flow[0] != 0 && n > 128 { n = 128 }
+        input = snapshot(data, at, n)
+        if !input.ok { return 503 }
+        action = wireInput(input.value, mut flow)
+        if action > 8 { return action }
+        used = flow[11]
+        if used == 0 || used > n { return 400 }
+        at = at + used
+        if action == 1 {
+            if !copyBytes(mut payload, length, input.value, 0, used) { return 503 }
+            length = length + used
+        } else if action == 2 {
+            piece = snapshot(input.value, 0, used)
+            if !piece.ok { return 503 }
+            slotSave(id, 2, piece.value)
+        } else if action != 5 {
+            status = hsStage(id, input.value, action, mut flow)
+            if status != 0 { return status }
+        }
+        if action == 2 || flow[0] == 6 || (slotGet(id, 2) == 0 && flow[10] != 0) {
+            if flow[9] == 0 && !hsBuffer(id, payload, 0, length, true) { return 503 }
+            rest = snapshot(data, at, size - at)
+            if !rest.ok { return 503 }
+            slotSave(id, 0, rest.value)
+            return 1
+        }
+    }
+    if length > 0 && !hsBuffer(id, payload, 0, length, false) { return 503 }
+    slotPut(id, 0, "")
+    if flow[0] == 6 { return 1 }
+    return 0
+}
+
+fn hsProgress(id: u64) -> u64 {
+    pending = slotBlob(id, 0)
+    input = bytes(16384)
+    n = 0
+    if pending.len == 0 {
+        n = hsRead(id, mut input)
+        if n == sock.error() - 1 { return 0 }
+        if n == 0 || n > input.len { return sock.error() }
+        if slotGet(slotGet(id, 1), 23) != 0 && slotGet(id, 5) == 0 && slotGet(id, 12) == 0 {
+            version = slotText(id, 9)
+            if version == "" || version == "h2" {
+                status = hhProbe(id, input, n)
+                if status != 2 { return status }
+                pending = slotBlob(id, 0)
+            }
+        }
+    }
+    first = slotGet(id, 4)
+    if first != 0 {
+        slotSet(id, 3, sock.now() + first)
+        slotSet(id, 4, 0)
+    }
+    flow = array(20)
+    for i in 0..20 { flow[i] = slotGet(id, 12 + i) }
+    status = 0
+    if pending.len != 0 { status = hsConsume(id, pending, pending.len, mut flow) }
+    else { status = hsConsume(id, input, n, mut flow) }
+    for i in 0..20 { slotSet(id, 12 + i, flow[i]) }
+    return status
+}
+
+fn bodyChunk(key: string) -> Result<Blob> {
+    id = hsRequest(key)
+    if id == 0 { return failure(hsExpired()) }
+    if slotGet(id, 21) == 0 { return failure("enable http.streaming before accepting requests") }
+    if hhStream(id) { return hhBody(id) }
+    if slotText(id, 9) == "HTTP/3" { return hqBody(id) }
+    slotPut(id, 2, "")
+    deadline = slotGet(id, 3)
+    while slotGet(id, 12) != 6 {
+        if sock.now() >= deadline {
+            hsReject(id, 408)
+            return failure("request body timed out")
+        }
+        status = hsProgress(id)
+        if status == 1 { return success(slotBlob(id, 2)) }
+        if status != 0 {
+            hsReject(id, status)
+            if status == sock.error() { return failure("incomplete HTTP body") }
+            if status == 413 { return failure("HTTP body limit exceeded") }
+            return failure("invalid chunk framing or trailers")
+        }
+        if !sock.waitUntil(slotGet(id, 0), 0, deadline) {
+            hsReject(id, 408)
+            return failure("request body timed out")
+        }
+    }
+    return success(slotBlob(id, 2))
+}
+
+fn hsText(key: string, index: u64) -> Result {
+    id = hsRequest(key)
+    if id == 0 { return failure(hsExpired()) }
+    return success(slotText(id, index))
+}
+
+fn method(key: string) -> Result { return hsText(key, 5) }
+fn target(key: string) -> Result { return hsText(key, 6) }
+fn peer(key: string) -> Result { return hsText(key, 7) }
+fn protocol(key: string) -> Result { return hsText(key, 9) }
+
+fn trace(key: string) -> Result {
+    id = hsRequest(key)
+    if id == 0 { return failure(hsExpired()) }
+    return success(text(id))
+}
+
+fn clientCertificate(key: string) -> Result<Blob> {
+    id = hsRequest(key)
+    if id == 0 { return failure(hsExpired()) }
+    return success(slotBlob(id, 8))
+}
+
+fn bodyBytes(key: string) -> Result<Blob> {
+    id = hsRequest(key)
+    if id == 0 { return failure(hsExpired()) }
+    if slotGet(id, 21) != 0 { return failure("use http.bodyChunk on a streaming listener") }
+    return success(slotBlob(id, 2))
+}
+
+fn body(key: string) -> Result {
+    data = bodyBytes(key)?
+    return bytesText(data)
+}
+
+fn headers(key: string) -> Result {
+    id = hsRequest(key)
+    if id == 0 { return failure(hsExpired()) }
+    raw = slotBlob(id, 3)
+    return bytesText(raw)
+}
+
+fn trailers(key: string) -> Result {
+    id = hsRequest(key)
+    if id == 0 { return failure(hsExpired()) }
+    if slotGet(id, 12) != 6 { return failure("finish reading the request body before trailers") }
+    raw = slotBlob(id, 4)
+    return bytesText(raw)
+}
+
+fn header(key: string, name: string) -> Result {
+    id = hsRequest(key)
+    if id == 0 { return failure(hsExpired()) }
+    if !validName(name) { return failure("invalid HTTP header name") }
+    data = slotBlob(id, 3)
+    at = 0
+    while at < data.len {
+        end = wireLine(data, at)
+        field = wireField(data, at, end)
+        if field.colon == at + name.len {
+            i = 0
+            while i < name.len && lowerByte(data[at + i]) == lowerByte(name[i]) { i = i + 1 }
+            if i == name.len { return hsString(data, field.value, field.stop) }
+        }
+        at = end + 2
+    }
+    return success("")
+}

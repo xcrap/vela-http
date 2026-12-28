@@ -1,6 +1,91 @@
 # Vela HTTP
 
-[Website](https://xcrap.github.io/vela/http/) · [Documentation](https://xcrap.github.io/vela/http/docs/) · [Runnable examples](examples/)
+[Website](https://xcrap.github.io/vela/http/) · [Documentation](https://xcrap.github.io/vela/docs/http/) · [Runnable examples](examples/)
+
+The client, servers, TLS, QUIC, WebSockets and compression codecs are
+written in Vela. The same `import http` works on Apple Silicon, GNU/Linux
+ARM64 and freestanding Linux ARM64. There is no HTTP archive to install,
+no native manifest and no external HTTP or crypto library.
+
+For a **static Linux ARM64 executable with no linked C or Rust code**,
+build an ordinary application with the freestanding target.
+
+```sh
+mkdir -p .build/http
+./vela build packages/vela-http/examples/secure.vel --target aarch64-linux-freestanding -o .build/http/secure
+```
+
+The executable uses Vela and the compiler's ARM64 startup, memory and
+system call adapters. Ordinary macOS and GNU/Linux executables still use
+the platform runtime. Other imports can add dependencies. Building the
+compiler itself requires the Vela toolchain, including Rust. For the
+lower-level buffer APIs see [freestanding HTTP](FREESTANDING.md).
+
+**TLS and QUIC are experimental and have no independent security audit.**
+HTTPS and WSS look for a system CA bundle on the first connection. Vela
+builds a path from the leaf through the peer's intermediate certificates
+to a local trust anchor. It checks signatures, validity dates, CA constraints,
+key usage and the DNS or IP subject alternative name.
+
+For a private service, use `http.defaultTrust(path)?` or set
+`q.options = http.trust(q.options, path)?`. A private file replaces system
+trust for that worker or request. It can contain an exact leaf or trusted
+CAs. Use `http.defaultTrust("")?` to disable implicit trust and
+`http.systemTrust()?` to reload the system bundle.
+
+The loader reads regular PEM or DER files, including
+`/etc/ssl/certs/ca-certificates.crt` and `/etc/ssl/cert.pem`. It accepts
+up to 512 certificates in 1 MiB. Vela reads files on macOS and leaves the Keychain untouched. A missing trust
+source fails the connection. Vela verifies Ed25519, P-256, P-384 and
+2048–4096-bit RSA with the rsaEncryption identifier. RSA signatures
+use SHA-256, SHA-384 or SHA-512. TLS 1.3 uses RSA-PSS for CertificateVerify.
+Local signing identities support Ed25519, P-256, P-384 and RSA. Chain building
+uses exact DER issuer names, at most eight intermediate CAs and a budget of
+32 candidate issuers. DNS and IP name constraints are enforced throughout
+the path. Unsupported constraints and unknown critical extensions fail
+validation. See [certificate path tests](tests/certificate_paths.py) for examples.
+
+## Certificate downloads and revocation
+
+Certificate downloads and revocation checks start disabled. To fetch a
+missing intermediate automatically, call `http.certificateFetch("public")?`
+before opening the connection. Vela tries local paths first, then reads
+HTTP caIssuers locations from Authority Information Access (AIA). The
+response can hold a DER certificate or a certs-only CMS bundle, up to
+16 KiB. Downloaded certificates can only extend a path to a root you
+already trust.
+
+The public setting allows public IPv4 destinations on port 80. For a private
+CA, use an exact numeric origin such as
+`http.certificateFetch("http://127.0.0.1:8080")?` instead. This limits
+requests to that one IP and port. Use `http.certificateFetch("")?` to stop
+network lookups. Each lookup uses a fresh connection, without redirects,
+cookies, proxy settings or credentials. The CA service can observe the
+request. The shared five-second fetch budget also respects the client
+deadline. The path builder allows four issuer requests and twelve status
+requests in total.
+
+Call `http.revocation("required", "")?` to require current signed evidence
+for each certificate below the trust anchor. With downloads enabled, Vela
+tries a complete certificate revocation list (CRL) from the distribution
+points, then an OCSP responder. A revoked certificate or missing evidence
+fails the connection. Use a CA trust store with this setting so that the
+issuer is available to verify the evidence. The `"advertised"` mode
+requires evidence only where the certificate advertises CRL or OCSP
+locations. Use `http.revocation("off", "")?` to disable checking.
+
+For offline validation use `http.revocation("required", "lists.pem")?`.
+The file can hold up to 32 PEM or concatenated DER CRLs in 1 MiB.
+Vela checks local lists first. Only direct, complete CRLs are supported.
+OCSP requests use a SHA-256 CertID and HTTP POST. A response needs a
+current nextUpdate and a signature from the issuer or one authorized
+responder it certified directly. A delegated signer needs digitalSignature
+usage, the OCSP Signing purpose and the OCSP no-check extension. The
+client checks both signatures. HTTPS and LDAP fetches, delta CRLs and
+OCSP stapling are outside this profile. Set the policy before
+queueing work. Each job retains its original settings.
+
+## Hosted API
 
 `import http` provides a native HTTP client, HTTP/1, HTTP/2 and HTTP/3
 servers, TLS and WebSockets on Apple Silicon and [Linux ARM64](../../docs/linux.md).
@@ -13,19 +98,20 @@ The [client](src/client.vel) checks response framing and decides when to
 retry, redirect, resume or publish a download. [Multipart encoding](src/multipart.vel)
 and [Base64](src/base64.vel) are written in Vela.
 
-The native runtime manages sockets, open files, transfer lifetimes,
-compression and platform cryptography. Outgoing requests use libcurl.
-Concurrent servers link the [Rust transport](CONCURRENT.md#building-the-native-transport)
-for dispatch, TLS with Rustls, HTTP/1 with Hyper, HTTP/2 with h2 and
-HTTP/3 with h3 and Quinn. All three support
-[`Expect: 100-continue` for uploads](CONCURRENT.md#waiting-for-an-upload).
-Direct HTTP/1 and preview servers run without that archive.
+The [client transport](src/host_client.vel) and [concurrent server](src/host_run.vel)
+use Vela modules for [TLS](pure/tls.vel), [HTTP/2](pure/h2.vel),
+[QUIC](pure/quic.vel) and [HTTP/3](pure/h3.vel). All three HTTP versions
+support [`Expect: 100-continue` for uploads](CONCURRENT.md#waiting-for-an-upload).
+The QUIC listener supports IPv4 and IPv6, validates changed paths and
+negotiates dynamic QPACK. It accepts up to 16 request streams per connection.
+The [server guide](CONCURRENT.md) covers automatic QUIC key updates,
+optional Retry and single-use 0-RTT tickets.
 
 - [File transfers and forms](TRANSFERS.md) covers raw bytes, resumable
   downloads, multipart uploads, proxies, TLS identities and protocol selection.
 - [Concurrent servers](CONCURRENT.md) covers TLS, HTTP/2, HTTP/3, parallel
   handlers, streaming uploads, mutual TLS, rotation, metrics and shutdown.
-  See [secure.vel](examples/secure.vel).
+  See [secure.vel](examples/secure.vel) and [early.vel](examples/early.vel).
 - [Direct HTTP/1 server](SERVER.md) covers manual dispatch, connection limits,
   keep-alive, chunked requests, trailers and streaming responses.
 - [Content and logs](CONTENT.md) covers static files, ranges, caching,
@@ -67,7 +153,9 @@ fn main() {
 ```
 
 A request is an ordinary copyable record. Choose a trusted HTTP or HTTPS
-URL. Certificate and hostname verification are enabled. URL credentials
+URL. The resolver checks local host entries first. DNS queries use IPv4
+resolvers and try AAAA after an A response with no address. Certificate
+and hostname verification are enabled. URL credentials
 are rejected. The client can contact other local services. Do not pass an
 unchecked user-supplied URL to it.
 
@@ -92,7 +180,7 @@ individual accessors `http.statusCode(raw)`, `http.responseHeaders(raw)`
 and `http.responseBody(raw)` avoid extracting fields you do not need.
 Read the negotiated version with `http.responseVersion(raw)`. Use
 [`http.version`](TRANSFERS.md#select-a-protocol-proxy-and-tls-identity)
-to require a specific version supported by the linked libcurl.
+to require a specific HTTP version.
 
 Use `q.kind = "json"` with a complete JSON document in `q.body`. The
 client checks it before sending. `http.postJson(url, document)` is the POST
@@ -109,8 +197,7 @@ headers allow up to 128 fields and 64 KiB. Response headers allow 64 KiB
 and must be NUL-free UTF-8. Interim headers and response trailers are
 excluded from the final list.
 
-Ordinary responses are transparently decompressed when supported by
-libcurl. The original headers describe the encoded transfer. Buffered
+Ordinary buffered responses support automatic gzip decompression. The original headers describe the encoded transfer. Buffered
 request and response bodies each allow 16 MiB. Text must be NUL-free UTF-8.
 Use [`http.sendBytes(q)?`](TRANSFERS.md#send-and-receive-bytes) for
 a response with a raw `Blob` body, or queue `http.submitBytes(q, data)?`
@@ -167,7 +254,7 @@ fn main() {
 }
 ```
 
-The multi interface pools connections across structured requests.
+Structured requests can reuse idle direct HTTP/1 connections over plaintext.
 Each session has a separate cookie jar. A request without a session has
 no cookie persistence. Use `http.clearCookies(id)?` to empty a jar and
 `http.closeSession(id)?` to release it. Finish or cancel its pending jobs
@@ -176,7 +263,7 @@ handler has its own pool.
 
 `http.submit(q)?` queues a copy of the request. Calling `http.wait(id)`,
 `http.poll(id, ms)` or reading a stream advances the pool on the calling
-thread. There is no background worker. Poll returns `"1"` for completion,
+thread. Polled HTTP/2 and HTTP/3 attempts use separate worker processes. Poll returns `"1"` for completion,
 failure or an available stream chunk, and `"0"` when the interval expires.
 A zero interval is nonblocking. Each wait consumes its job even on error.
 Use `http.cancel(id)?` to abandon a job and discard pending file output.
@@ -211,7 +298,7 @@ An empty blob indicates EOF. You can switch between this and `readInto`
 without losing your position. `http.readChunk(id)?` returns independently encoded base64
 chunks. Decode each before combining bytes. A UTF-8 character may span chunks. A stream preserves content encoding,
 allows up to 1 GiB of data and stages up to 64 KiB in the Vela adapter.
-libcurl and the operating system may buffer more. Streams require no file
+The operating system and multiplexed protocols can buffer more. Streams require no file
 destination and zero redirects and retries. `streamHead` reads metadata
 without consuming body bytes. An empty chunk marks the end. Use `wait` to
 consume the job and return final metadata with an empty body, or `cancel`
@@ -229,9 +316,8 @@ fn main() {
 ```
 
 `http.get(url)` fetches text. `http.post(url, body)` sends
-`text/plain; charset=utf-8` to an endpoint that accepts POST. Both use the
-system libcurl and accept explicit HTTP and HTTPS URLs. HTTPS uses normal
-certificate and hostname verification. URL credentials are rejected. Only
+`text/plain; charset=utf-8` to an endpoint that accepts POST. Both accept explicit HTTP and HTTPS URLs. Use `http.defaultTrust(path)?`
+to override the system CA bundle. Vela checks the certificate and hostname. URL credentials are rejected. Only
 2xx responses succeed. A redirect is reported as a status error and never
 followed. The connection timeout is three seconds and the overall request
 timeout is ten seconds. Both request and response bodies are limited to
@@ -269,36 +355,22 @@ deadline for headers and response. Headers may occupy up to 8192 bytes.
 Paths other than root return 404. Unsupported methods return 405.
 Request bodies and transfer encoding are unsupported.
 
-## Native integration
-
-Use `import http` for the supported package interface. Rebuild any custom
-transport archive with this checkout because the HTTP and WebSocket
-callback signatures changed. The standalone C entry `vx_http_queue`
-accepts default settings and the text, JSON, form and upload body kinds.
-For custom options, multipart or Base64, submit the request from Vela.
-The [C example](../../apps/vela-httpbench/structured/main.c#L28-L53)
-uses `vx_ok` to create length-prefixed Vela strings for every argument,
-including empty strings. It releases both fields of each result with
-`vx_release`.
-
 ## Verification
 
-All 12 HTTP suites ran on Debian 13 ARM64 with the compiler built inside
-the guest and a matching cross-built transport archive. The loopback tests
-covered TLS, HTTP/1.1, HTTP/2, HTTP/3 and WebSockets with curl 8.14.1.
-For the Linux setup, see [Linux ARM64](../../docs/linux.md).
-
-Run `./vela test` from the repository root for the integrated suite. For
-just this package use the following loopback checks.
+Run `./vela test` from the repository root or use the package suites below.
+The TLS and interop tests use OpenSSL and an independent curl executable
+with HTTP/2 and HTTP/3 support as test peers. Use Python with TLS 1.3 support.
 
 ```sh
-for suite in http client client_ops transfer server direct_ops content websocket ws_ops modern concurrent_ops interop; do
+for suite in http client client_ops transfer server direct_ops content websocket ws_ops modern concurrent_ops interop host_client host_server https_proxy certificate_paths p384_sign cert_fetch ocsp early_data; do
     python3 "packages/vela-http/tests/$suite.py" || exit 1
 done
+python3 packages/vela-http/tests/static_api.py --build-only .build/http/examples
 ```
 
-The concurrent tests use Cargo, OpenSSL and curl with TLS and HTTP/2.
-They prefer a Homebrew curl with HTTP/3 and report skips if a required
-tool is unavailable. The [matched HTTP workloads](../../apps/vela-httpbench/README.md)
-check GET and PATCH across five languages and compare four line counters
-inside a concurrent server over all three HTTP versions.
+On Linux ARM64, run `python3 packages/vela-http/tests/static_api.py` to
+audit the seven static examples and exercise the client and server together.
+Add `--full` to run all 20 HTTP suites with both builds and runs targeting
+static Linux ARM64 executables in an isolated temporary directory.
+The [matched HTTP workloads](../../apps/vela-httpbench/README.md) use the
+same Vela transport for each native counter.

@@ -1,0 +1,149 @@
+// AES-128 encryption (FIPS-197). Only the forward cipher is provided,
+// which is all that GCM and QUIC header protection need.
+//
+// expand turns the first 16 bytes of key into the 176-byte schedule: the
+// words w[0..44] stored byte by byte in order, so round key r occupies
+// round[16 * r .. 16 * r + 16] exactly as in FIPS-197 Appendix A.1.
+// block encrypts the first 16 bytes of input with that schedule and
+// writes the ciphertext to out[0..16].
+//
+// Both return false without writing anything when a buffer is too short.
+//
+// The S-box is computed arithmetically: the multiplicative inverse in
+// GF(2^8) as x^254 followed by the affine transform. Multiplication uses
+// masks and fixed iteration counts, without secret-indexed tables.
+// The state bytes follow FIPS-197: byte r + 4 * c is
+// row r of column c.
+
+// Multiply by {02} modulo x^8 + x^4 + x^3 + x + 1 (0x11b). The high bit
+// selects the reduction constant 0x1b through a mask.
+fn xtime(x: u64) -> u64 {
+    v = x & 255
+    return ((v << 1) ^ (27 & (0 - (v >> 7)))) & 255
+}
+
+// GF(2^8) product. Each bit of b selects x through a mask.
+fn gmul(a: u64, b: u64) -> u64 {
+    x = a & 255
+    y = b & 255
+    p = 0
+    for i in 0..8 {
+        mask = (0 - (y & 1)) & 255
+        p = p ^ (x & mask)
+        x = xtime(x)
+        y = y >> 1
+    }
+    return p & 255
+}
+
+// x^254, the multiplicative inverse for nonzero x. It maps 0 to 0.
+// Chain: 2, 3, 6, 12, 15, 30, 60, 120, 240, then 12 + 2 = 14 and 240 + 14.
+fn inverse(x: u64) -> u64 {
+    a = x & 255
+    a2 = gmul(a, a)
+    a3 = gmul(a2, a)
+    a6 = gmul(a3, a3)
+    a12 = gmul(a6, a6)
+    a15 = gmul(a12, a3)
+    a30 = gmul(a15, a15)
+    a60 = gmul(a30, a30)
+    a120 = gmul(a60, a60)
+    a240 = gmul(a120, a120)
+    a14 = gmul(a12, a2)
+    return gmul(a240, a14)
+}
+
+// Rotate an 8-bit value left by n, 1 <= n <= 7.
+fn rotl8(x: u64, n: u64) -> u64 {
+    v = x & 255
+    return ((v << n) | (v >> (8 - n))) & 255
+}
+
+// SubBytes for one byte: inverse, then the affine transform with 0x63.
+fn sbox(x: u64) -> u64 {
+    b = inverse(x)
+    return (b ^ rotl8(b, 1) ^ rotl8(b, 2) ^ rotl8(b, 3) ^ rotl8(b, 4) ^ 99) & 255
+}
+
+// Key expansion for Nk = 4, Nr = 10. Words are handled byte by byte:
+// w[i] lives at round[4 * i .. 4 * i + 4]. Every fourth word applies
+// RotWord, SubWord and the round constant, which is public and doubles
+// in GF(2^8): 01 02 04 08 10 20 40 80 1b 36.
+fn expand(key: u8[], mut round: u8[]) -> bool {
+    if key.len < 16 || round.len < 176 { return false }
+    for i in 0..16 { round[i] = key[i] }
+    rcon = 1
+    for i in 4..44 {
+        p = i * 4
+        t0 = round[p - 4]
+        t1 = round[p - 3]
+        t2 = round[p - 2]
+        t3 = round[p - 1]
+        if i % 4 == 0 {
+            first = t0
+            t0 = sbox(t1) ^ rcon
+            t1 = sbox(t2)
+            t2 = sbox(t3)
+            t3 = sbox(first)
+            rcon = xtime(rcon)
+        }
+        round[p] = (round[p - 16] ^ t0) & 255
+        round[p + 1] = (round[p - 15] ^ t1) & 255
+        round[p + 2] = (round[p - 14] ^ t2) & 255
+        round[p + 3] = (round[p - 13] ^ t3) & 255
+    }
+    return true
+}
+
+// SubBytes and ShiftRows together. Row r moves left by r columns:
+// new[r + 4 * c] = S(old[r + 4 * ((c + r) % 4)]). Indices are public.
+fn subShift(mut s: u8[]) {
+    t = bytes(16)
+    for c in 0..4 {
+        for r in 0..4 {
+            t[r + 4 * c] = sbox(s[r + 4 * ((c + r) % 4)])
+        }
+    }
+    for i in 0..16 { s[i] = t[i] }
+}
+
+// MixColumns on each column a0..a3, using
+// b0 = a0 ^ t ^ 2(a0 ^ a1) with t = a0 ^ a1 ^ a2 ^ a3, which equals
+// 2a0 ^ 3a1 ^ a2 ^ a3, and the same rotated for b1, b2 and b3.
+fn mixColumns(mut s: u8[]) {
+    for c in 0..4 {
+        p = c * 4
+        a0 = s[p]
+        a1 = s[p + 1]
+        a2 = s[p + 2]
+        a3 = s[p + 3]
+        t = a0 ^ a1 ^ a2 ^ a3
+        s[p] = (a0 ^ t ^ xtime(a0 ^ a1)) & 255
+        s[p + 1] = (a1 ^ t ^ xtime(a1 ^ a2)) & 255
+        s[p + 2] = (a2 ^ t ^ xtime(a2 ^ a3)) & 255
+        s[p + 3] = (a3 ^ t ^ xtime(a3 ^ a0)) & 255
+    }
+}
+
+// XOR the 16-byte round key that starts at round[at].
+fn addRoundKey(mut s: u8[], round: u8[], at: u64) {
+    for i in 0..16 { s[i] = s[i] ^ round[at + i] }
+}
+
+// One AES-128 block. The state is a local copy, so out is written once
+// at the end.
+fn block(round: u8[], input: u8[], mut out: u8[]) -> bool {
+    if round.len < 176 || input.len < 16 || out.len < 16 { return false }
+    s = bytes(16)
+    for i in 0..16 { s[i] = input[i] ^ round[i] }
+    for r in 1..10 {
+        subShift(mut s)
+        mixColumns(mut s)
+        addRoundKey(mut s, round, r * 16)
+    }
+    subShift(mut s)
+    addRoundKey(mut s, round, 160)
+    for i in 0..16 { out[i] = s[i] }
+    for i in 0..16 { s[i] = 0 }
+    return true
+}

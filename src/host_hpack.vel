@@ -1,0 +1,108 @@
+// Each HTTP/2 connection owns its decoder table. Entries use the same
+// flattened representation as hpack.decode, newest first. Their HPACK
+// accounting size includes 32 octets in place of the 3 lengths' octets.
+fn hhEntryEnd(table: u8[], at: u64) -> u64 {
+    if at >= table.len { return 0 }
+    start = at + table[at] + 3
+    if start > table.len { return 0 }
+    stop = start + table[start - 2] * 256 + table[start - 1]
+    if stop > table.len { return 0 }
+    return stop
+}
+
+// Inserting an entry larger than the advertised table empties it. Evict
+// whole entries from the oldest end, including when a peer shrinks to zero.
+fn hhTable(conn: u64, data: u8[], first: u64, count: u64) -> bool {
+    budget = slotGet(conn, 17)
+    if count > 0 {
+        if count + 29 > budget {
+            slotPut(conn, 11, "")
+            return true
+        }
+        budget = budget - count - 29
+    }
+    old = slotBlob(conn, 11)
+    kept = 0
+    while kept < old.len && budget >= 32 {
+        stop = hhEntryEnd(old, kept)
+        if stop == 0 { return false }
+        cost = stop - kept + 29
+        if cost > budget { budget = 0 }
+        else {
+            budget = budget - cost
+            kept = stop
+        }
+    }
+    next = heap(count + kept)
+    if !copyBytes(mut next, 0, data, first, count) ||
+        !copyBytes(mut next, count, old, 0, kept) { return false }
+    slotSave(conn, 11, next)
+    return true
+}
+
+fn hhIndexed(conn: u64, index: u64, both: bool, mut out: u8[], at: u64) -> u64 {
+    if index == 0 { return 0 }
+    if index <= 61 {
+        end = hpack.emitText(mut out, at, 1, hpack.staticName(index))
+        if end == 0 || !both { return end }
+        return hpack.emitText(mut out, end, 2, hpack.staticValue(index))
+    }
+    table = slotBlob(conn, 11)
+    i = 62
+    pos = 0
+    while pos < table.len {
+        end = hhEntryEnd(table, pos)
+        if end == 0 { return 0 }
+        if i == index {
+            n = end - pos
+            if !both { n = table[pos] + 1 }
+            if !copyBytes(mut out, at, table, pos, n) { return 0 }
+            return at + n
+        }
+        i = i + 1
+        pos = end
+    }
+    return 0
+}
+
+fn hhDecode(conn: u64, input: u8[], mut output: u8[]) -> u64 {
+    scratch = heap(65536)
+    pos = 0
+    out = 0
+    updates = 0
+    while pos < input.len {
+        bits = 4
+        if input[pos] >= 128 { bits = 7 }
+        else if input[pos] >= 64 { bits = 6 }
+        else if input[pos] >= 32 { bits = 5 }
+        index = hpack.readInt(input, input.len, pos, bits)
+        if index.end == 0 { return sock.error() }
+        pos = index.end
+        if bits == 5 {
+            if out != 0 || index.value > 4096 || updates == 2 { return sock.error() }
+            if updates == 1 && index.value < slotGet(conn, 17) { return sock.error() }
+            slotSet(conn, 17, index.value)
+            if !hhTable(conn, input, 0, 0) { return sock.error() }
+            updates = updates + 1
+        } else if bits == 7 {
+            out = hhIndexed(conn, index.value, true, mut output, out)
+            if out == 0 { return sock.error() }
+        } else {
+            first = out
+            if index.value == 0 {
+                name = hpack.readString(input, input.len, pos, mut output, out, 1, mut scratch)
+                pos = name.end
+                out = name.out
+            } else {
+                out = hhIndexed(conn, index.value, false, mut output, out)
+            }
+            if out == 0 { return sock.error() }
+            value = hpack.readString(input, input.len, pos, mut output, out, 2, mut scratch)
+            if value.end == 0 { return sock.error() }
+            pos = value.end
+            out = value.out
+            if bits == 6 && !hhTable(conn, output, first, out - first) { return sock.error() }
+        }
+    }
+    return out
+}

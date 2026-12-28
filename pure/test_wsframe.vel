@@ -1,0 +1,301 @@
+import wsframe
+
+// Compare a[at, at + n) with b[0, n).
+fn same(a: u8[], at: u64, b: u8[], n: u64) -> bool {
+    if at > a.len || n > a.len - at || n > b.len { return false }
+    for i in 0..n {
+        if a[at + i] != b[i] { return false }
+    }
+    return true
+}
+
+fn fields(info: u64[], opcode: u64, offset: u64, size: u64, fin: u64, key: u64, total: u64) -> bool {
+    if info.len < 6 { return false }
+    return info[0] == opcode && info[1] == offset && info[2] == size &&
+        info[3] == fin && info[4] == key && info[5] == total
+}
+
+// Every strict prefix of a valid frame is incomplete, never invalid.
+fn cuts(frame: u8[], total: u64, masked: bool) -> bool {
+    info = array(6)
+    for k in 0..total {
+        if wsframe.parse(frame, k, masked, mut info) != 0 { return false }
+    }
+    return wsframe.parse(frame, total, masked, mut info) == 1
+}
+
+// Prefixes that end inside the header leave info[5] at zero.
+fn headerCuts(frame: u8[], header: u64, masked: bool) -> bool {
+    info = array(6)
+    for k in 0..header {
+        if wsframe.parse(frame, k, masked, mut info) != 0 || info[5] != 0 { return false }
+    }
+    return true
+}
+
+fn parsed(frame: u8[], masked: bool) -> u64 {
+    info = array(6)
+    return wsframe.parse(frame, frame.len, masked, mut info)
+}
+
+fn closeCode(code: u64) -> u64 {
+    frame = [0x88, 0x02, 0x00, 0x00]
+    frame[2] = code >> 8
+    frame[3] = code & 255
+    info = array(6)
+    return wsframe.parse(frame, 4, false, mut info)
+}
+
+// RFC 6455 section 5.7: a single-frame unmasked text message.
+fn testUnmaskedHello() {
+    frame = [0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f]
+    hello = [0x48, 0x65, 0x6c, 0x6c, 0x6f]
+    info = array(6)
+    if wsframe.parse(frame, 7, false, mut info) != 1 { fail("unmasked hello: parse") }
+    if !fields(info, 1, 2, 5, 1, 0, 7) { fail("unmasked hello: info") }
+    if !same(frame, info[1], hello, info[2]) { fail("unmasked hello: payload") }
+    if !cuts(frame, 7, false) { fail("unmasked hello: cuts") }
+    if !headerCuts(frame, 2, false) { fail("unmasked hello: header cuts") }
+    if wsframe.parse(frame, 7, true, mut info) != 2 { fail("unmasked hello: mask mismatch") }
+
+    out = bytes(16)
+    size = wsframe.encode(1, hello, 5, mut out)
+    if size != 7 { fail("unmasked hello: write length") }
+    if !same(out, 0, frame, 7) { fail("unmasked hello: write bytes") }
+
+    // Bytes after a complete frame belong to the next one.
+    longer = [0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f, 0x89]
+    if wsframe.parse(longer, 8, false, mut info) != 1 { fail("trailing byte: parse") }
+    if info[5] != 7 { fail("trailing byte: total") }
+
+    empty = [0x81, 0x00]
+    if wsframe.parse(empty, 2, false, mut info) != 1 { fail("empty text: parse") }
+    if !fields(info, 1, 2, 0, 1, 0, 2) { fail("empty text: info") }
+}
+
+// RFC 6455 section 5.7: a single-frame masked text message.
+fn testMaskedHello() {
+    frame = [0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58]
+    hello = [0x48, 0x65, 0x6c, 0x6c, 0x6f]
+    info = array(6)
+    if wsframe.parse(frame, 11, false, mut info) != 2 { fail("masked hello: mask mismatch") }
+    if !cuts(frame, 11, true) { fail("masked hello: cuts") }
+    if !headerCuts(frame, 6, true) { fail("masked hello: header cuts") }
+    if wsframe.parse(frame, 11, true, mut info) != 1 { fail("masked hello: parse") }
+    if !fields(info, 1, 6, 5, 1, 2, 11) { fail("masked hello: info") }
+    if wsframe.unmask_frame(mut frame, info[1], info[2], info[4]) != 1 { fail("masked hello: unmask") }
+    if !same(frame, 6, hello, 5) { fail("masked hello: payload") }
+    if frame[2] != 0x37 || frame[5] != 0x3d { fail("masked hello: key changed") }
+
+    // A separate key buffer, and masking twice restores the input.
+    data = [0x7f, 0x9f, 0x4d, 0x51, 0x58]
+    key = [0x37, 0xfa, 0x21, 0x3d]
+    if wsframe.unmask(mut data, 0, 5, key, 0) != 1 { fail("unmask: key buffer") }
+    if !same(data, 0, hello, 5) { fail("unmask: key buffer payload") }
+    if wsframe.unmask(mut data, 0, 5, key, 0) != 1 { fail("unmask: second pass") }
+    if data[0] != 0x7f || data[4] != 0x58 { fail("unmask: second pass payload") }
+
+    // Out-of-bounds ranges fail without writing.
+    if wsframe.unmask(mut data, 1, 5, key, 0) != 0 { fail("unmask: data range") }
+    if wsframe.unmask(mut data, 6, 0, key, 0) != 0 { fail("unmask: data start") }
+    if wsframe.unmask(mut data, 0, 5, key, 1) != 0 { fail("unmask: key range") }
+    if wsframe.unmask_frame(mut frame, 6, 5, 8) != 0 { fail("unmask_frame: key range") }
+    if wsframe.unmask_frame(mut frame, 7, 5, 2) != 0 { fail("unmask_frame: data range") }
+    if data[0] != 0x7f || data[4] != 0x58 { fail("unmask: wrote on failure") }
+    if !same(frame, 6, hello, 5) { fail("unmask_frame: wrote on failure") }
+    if wsframe.unmask(mut data, 5, 0, key, 0) != 1 { fail("unmask: empty range") }
+
+    empty = [0x81, 0x80, 0x01, 0x02, 0x03, 0x04]
+    if wsframe.parse(empty, 6, true, mut info) != 1 { fail("masked empty: parse") }
+    if !fields(info, 1, 6, 0, 1, 2, 6) { fail("masked empty: info") }
+}
+
+// RFC 6455 section 5.7: a fragmented unmasked text message.
+fn testFragments() {
+    first = [0x01, 0x03, 0x48, 0x65, 0x6c]
+    last = [0x80, 0x02, 0x6c, 0x6f]
+    info = array(6)
+    if wsframe.parse(first, 5, false, mut info) != 1 { fail("fragment 1: parse") }
+    if !fields(info, 1, 2, 3, 0, 0, 5) { fail("fragment 1: info") }
+    if !cuts(first, 5, false) { fail("fragment 1: cuts") }
+    if wsframe.parse(last, 4, false, mut info) != 1 { fail("fragment 2: parse") }
+    if !fields(info, 0, 2, 2, 1, 0, 4) { fail("fragment 2: info") }
+    if !cuts(last, 4, false) { fail("fragment 2: cuts") }
+
+    hel = [0x48, 0x65, 0x6c]
+    lo = [0x6c, 0x6f]
+    out = bytes(16)
+    size = wsframe.write_part(1, false, hel, 3, mut out)
+    if size != 5 || !same(out, 0, first, 5) { fail("fragment 1: write") }
+    size = wsframe.write_part(0, true, lo, 2, mut out)
+    if size != 4 || !same(out, 0, last, 4) { fail("fragment 2: write") }
+    size = wsframe.encode(0, lo, 2, mut out)
+    if size != 4 || !same(out, 0, last, 4) { fail("fragment 2: write final") }
+}
+
+// RFC 6455 section 5.7: an unmasked ping, and control frame limits.
+fn testPing() {
+    ping = [0x89, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f]
+    hello = [0x48, 0x65, 0x6c, 0x6c, 0x6f]
+    info = array(6)
+    if wsframe.parse(ping, 7, false, mut info) != 1 { fail("ping: parse") }
+    if !fields(info, 9, 2, 5, 1, 0, 7) { fail("ping: info") }
+    if !cuts(ping, 7, false) { fail("ping: cuts") }
+
+    out = bytes(200)
+    size = wsframe.encode(9, hello, 5, mut out)
+    if size != 7 || !same(out, 0, ping, 7) { fail("ping: write") }
+
+    fragmented = [0x09, 0x00]
+    if parsed(fragmented, false) != 2 { fail("ping: FIN=0 accepted") }
+    if wsframe.parse(fragmented, 1, false, mut info) != 2 { fail("ping: FIN=0 first byte") }
+    long = [0x89, 0x7e, 0x00, 0x7e]
+    if parsed(long, false) != 2 { fail("ping: 126 bytes accepted") }
+
+    payload = bytes(126)
+    if wsframe.encode(9, payload, 126, mut out) != 0 { fail("ping: wrote 126 bytes") }
+    if wsframe.write_part(9, false, hello, 5, mut out) != 0 { fail("ping: wrote FIN=0") }
+    size = wsframe.encode(9, payload, 125, mut out)
+    if size != 127 || out[0] != 0x89 || out[1] != 125 { fail("ping: 125 bytes") }
+    size = wsframe.encode(10, payload, 0, mut out)
+    if size != 2 || out[0] != 0x8a || out[1] != 0 { fail("pong: empty") }
+}
+
+// 16-bit and 64-bit extended lengths, boundaries and write encodings.
+fn testLengths() {
+    info = array(6)
+    head16 = [0x82, 0x7e, 0x01, 0x00]
+    if !headerCuts(head16, 4, false) { fail("256 header: cuts") }
+    if wsframe.parse(head16, 4, false, mut info) != 0 { fail("256 header: incomplete") }
+    if !fields(info, 2, 4, 256, 1, 0, 260) { fail("256 header: info") }
+
+    head64 = [0x82, 0x7f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00]
+    if !headerCuts(head64, 10, false) { fail("64 KiB header: cuts") }
+    if wsframe.parse(head64, 10, false, mut info) != 0 { fail("64 KiB header: incomplete") }
+    if !fields(info, 2, 10, 65536, 1, 0, 65546) { fail("64 KiB header: info") }
+
+    masked64 = [0x82, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04]
+    if !headerCuts(masked64, 14, true) { fail("masked 64 KiB header: cuts") }
+    if wsframe.parse(masked64, 14, true, mut info) != 0 { fail("masked 64 KiB header: incomplete") }
+    if !fields(info, 2, 14, 65536, 1, 10, 65550) { fail("masked 64 KiB header: info") }
+
+    payload = bytes(256)
+    for i in 0..256 { payload[i] = i }
+    out = bytes(300)
+    size = wsframe.encode(2, payload, 256, mut out)
+    if size != 260 || !same(out, 0, head16, 4) { fail("256 write: header") }
+    if !same(out, 4, payload, 256) { fail("256 write: payload") }
+    if wsframe.parse(out, 260, false, mut info) != 1 { fail("256 write: parse") }
+    if !fields(info, 2, 4, 256, 1, 0, 260) { fail("256 write: info") }
+    if wsframe.parse(out, 259, false, mut info) != 0 { fail("256 write: one byte short") }
+
+    size = wsframe.encode(2, payload, 125, mut out)
+    if size != 127 || out[0] != 0x82 || out[1] != 125 { fail("125 write") }
+    size = wsframe.encode(2, payload, 126, mut out)
+    if size != 130 || out[1] != 126 || out[2] != 0 || out[3] != 126 { fail("126 write") }
+    if wsframe.parse(out, 130, false, mut info) != 1 || info[2] != 126 { fail("126 parse") }
+
+    small = bytes(129)
+    if wsframe.encode(2, payload, 126, mut small) != 0 { fail("write: output too small") }
+    tiny = bytes(1)
+    if wsframe.encode(2, payload, 0, mut tiny) != 0 { fail("write: no room for header") }
+    if wsframe.encode(2, payload, 257, mut out) != 0 { fail("write: n beyond payload") }
+    if wsframe.encode(3, payload, 1, mut out) != 0 { fail("write: opcode 3") }
+    if wsframe.encode(11, payload, 1, mut out) != 0 { fail("write: opcode 11") }
+}
+
+fn testInvalid() {
+    info = array(6)
+    rsv1 = [0xc1, 0x00]
+    rsv2 = [0xa1, 0x00]
+    rsv3 = [0x91, 0x00]
+    if parsed(rsv1, false) != 2 || parsed(rsv2, false) != 2 || parsed(rsv3, false) != 2 {
+        fail("RSV bit accepted")
+    }
+    op3 = [0x83, 0x00]
+    op7 = [0x87, 0x00]
+    op11 = [0x8b, 0x00]
+    if parsed(op3, false) != 2 { fail("opcode 3 accepted") }
+    if parsed(op7, false) != 2 || parsed(op11, false) != 2 { fail("reserved opcode accepted") }
+
+    unmasked = [0x82, 0x00]
+    if parsed(unmasked, true) != 2 { fail("unmasked client frame accepted") }
+    masked = [0x82, 0x80, 0x01, 0x02, 0x03, 0x04]
+    if parsed(masked, false) != 2 { fail("masked server frame accepted") }
+
+    short16 = [0x82, 0x7e, 0x00, 0x05]
+    if parsed(short16, false) != 2 { fail("non-minimal 16-bit length accepted") }
+    edge16 = [0x82, 0x7e, 0x00, 0x7d]
+    if parsed(edge16, false) != 2 { fail("16-bit length 125 accepted") }
+    top64 = [0x82, 0x7f, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+    if parsed(top64, false) != 2 { fail("64-bit length with MSB accepted") }
+    short64 = [0x82, 0x7f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff]
+    if parsed(short64, false) != 2 { fail("non-minimal 64-bit length accepted") }
+
+    frame = [0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f]
+    if wsframe.parse(frame, 8, false, mut info) != 2 { fail("n beyond input accepted") }
+    few = array(5)
+    if wsframe.parse(frame, 7, false, mut few) != 2 { fail("short info accepted") }
+}
+
+fn testClose() {
+    info = array(6)
+    empty = [0x88, 0x00]
+    if wsframe.parse(empty, 2, false, mut info) != 1 { fail("close: empty") }
+    if !fields(info, 8, 2, 0, 1, 0, 2) { fail("close: empty info") }
+    normal = [0x88, 0x02, 0x03, 0xe8]
+    if !cuts(normal, 4, false) { fail("close: 1000") }
+    reason = [0x88, 0x05, 0x03, 0xe8, 0x62, 0x79, 0x65]
+    if !cuts(reason, 7, false) { fail("close: 1000 with reason") }
+    one = [0x88, 0x01, 0x03]
+    if parsed(one, false) != 2 { fail("close: 1-byte payload accepted") }
+    code1005 = [0x88, 0x02, 0x03, 0xed]
+    if parsed(code1005, false) != 2 { fail("close: 1005 accepted") }
+
+    // A masked close is checked after unmasking: 1000 is valid, 1005 is not.
+    masked1000 = [0x88, 0x82, 0x37, 0xfa, 0x21, 0x3d, 0x34, 0x12]
+    if !cuts(masked1000, 8, true) { fail("close: masked 1000") }
+    masked1005 = [0x88, 0x82, 0x37, 0xfa, 0x21, 0x3d, 0x34, 0x17]
+    if parsed(masked1005, true) != 2 { fail("close: masked 1005 accepted") }
+
+    if closeCode(999) != 2 || closeCode(1004) != 2 || closeCode(1005) != 2 {
+        fail("close: reserved code below 1007 accepted")
+    }
+    if closeCode(1006) != 2 || closeCode(1010) != 2 || closeCode(1015) != 2 {
+        fail("close: reserved code accepted")
+    }
+    if closeCode(2999) != 2 || closeCode(5000) != 2 { fail("close: unassigned code accepted") }
+    if closeCode(1000) != 1 || closeCode(1003) != 1 || closeCode(1007) != 1 {
+        fail("close: valid code rejected")
+    }
+    if closeCode(1011) != 1 || closeCode(3000) != 1 || closeCode(4999) != 1 {
+        fail("close: valid range rejected")
+    }
+
+    if closeCode(1012) != 1 || closeCode(1013) != 1 || closeCode(1014) != 1 {
+        fail("close: registered service status rejected")
+    }
+    clientOnly = [0x88, 0x82, 0x37, 0xfa, 0x21, 0x3d, 0x34, 0x08]
+    if parsed(clientOnly, true) != 1 { fail("close: masked client 1010 rejected") }
+    good = [0x03, 0xe8]
+    bad = [0x03, 0xed]
+    out = bytes(16)
+    size = wsframe.encode(8, good, 2, mut out)
+    if size != 4 || !same(out, 0, normal, 4) { fail("close: write 1000") }
+    size = wsframe.encode(8, good, 0, mut out)
+    if size != 2 || !same(out, 0, empty, 2) { fail("close: write empty") }
+    if wsframe.encode(8, good, 1, mut out) != 0 { fail("close: wrote 1-byte payload") }
+    if wsframe.encode(8, bad, 2, mut out) != 0 { fail("close: wrote 1005") }
+    only = [0x03, 0xf2]
+    if wsframe.encode(8, only, 2, mut out) != 0 { fail("close: server wrote 1010") }
+}
+
+fn main() {
+    testUnmaskedHello()
+    testMaskedHello()
+    testFragments()
+    testPing()
+    testLengths()
+    testInvalid()
+    testClose()
+}

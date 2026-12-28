@@ -1,0 +1,151 @@
+// Streams hold only unread wire bytes plus the current payload slice.
+// Keep a separate offset for a partial readInto so subsequent readChunk
+// consumes exactly the outstanding bytes. Scalar fields 15..19 track
+// staged bytes, framing, payload remaining, chunk suffix and overhead.
+fn hcStreamEnd(id: u64) -> Result {
+    if !hcDetachResponse(id, slotGet(id, 16) != 0) { return failure("HTTP TLS transfer failed") }
+    slotSet(id, 10, 3)
+    return success("")
+}
+
+fn hcStreamStart(id: u64, head: HcHead, input: u8[]) -> Result {
+    if head.status == 204 || head.status == 304 || slotText(id, 0) == "HEAD" ||
+        (head.framing == 2 && head.length == 0) {
+        slotSet(id, 16, 2)
+        return hcStreamEnd(id)
+    }
+    pending = snapshot(input, head.first, head.last - head.first)?
+    slotSave(id, 14, pending)
+    slotSet(id, 10, 2)
+    slotSet(id, 15, pending.len)
+    slotSet(id, 16, head.framing)
+    slotSet(id, 17, head.length)
+    return success("")
+}
+
+fn hcChunkLine(id: u64, reader: client.Cursor, mut input: u8[]) -> Result<client.Cursor> {
+    line = bytes(8192)
+    cursor = reader
+    invalid = "invalid HTTP chunk metadata"
+    overhead = slotGet(id, 19)
+    if slotGet(id, 18) != 0 {
+        cursor = client.readLine(cursor, mut input, mut line, 0)
+        if cursor.error != 0 || cursor.end != 2 { return failure(invalid) }
+        overhead = overhead + 2
+    }
+    cursor = client.readLine(cursor, mut input, mut line, 0)
+    if cursor.error != 0 || overhead + cursor.end > 65536 { return failure(invalid) }
+    overhead = overhead + cursor.end
+    end = cursor.end - 2
+    size = 0
+    i = 0
+    while i < end && client.hexDigit(line[i]) < 16 {
+        if size > 1_152_921_504_606_846_975 { return failure(invalid) }
+        size = size * 16 + client.hexDigit(line[i])
+        i = i + 1
+    }
+    if i == 0 || !client.extensions(line, i, end) { return failure(invalid) }
+    slotSet(id, 17, size)
+    slotSet(id, 18, 1)
+    slotSet(id, 19, overhead)
+    if size != 0 { return success(cursor) }
+    while overhead < 65536 {
+        cursor = client.readLine(cursor, mut input, mut line, 0)
+        if cursor.error != 0 || overhead + cursor.end > 65536 { return failure(invalid) }
+        if cursor.end == 2 { return success(cursor) }
+        field = client.parseField(line, 0, cursor.end - 2, true)
+        if field.kind != 1 { return failure(invalid) }
+        overhead = overhead + cursor.end
+    }
+    return failure(invalid)
+}
+
+fn hcPiece(id: u64) -> Result {
+    current = slotBlob(id, 12)
+    if slotGet(id, 13) < current.len || slotGet(id, 10) != 2 { return success("") }
+    pending = slotBlob(id, 14)
+    input = bytes(16384)
+    copyBytes(mut input, 0, pending, 0, pending.len)
+    framing = slotGet(id, 16)
+    cursor = client.Cursor(slotGet(id, 11), slotGet(id, 4), 0, pending.len, 0, 0)
+    if framing == 3 && slotGet(id, 17) == 0 {
+        cursor = hcChunkLine(id, cursor, mut input)?
+        if slotGet(id, 17) == 0 { return hcStreamEnd(id) }
+    }
+    if cursor.first == cursor.last { cursor = client.refill(cursor, mut input) }
+    if cursor.error == 5 && framing == 0 { return hcStreamEnd(id) }
+    if cursor.error != 0 { return failure("incomplete HTTP stream") }
+    count = cursor.last - cursor.first
+    if framing != 0 {
+        remaining = slotGet(id, 17)
+        if count > remaining { count = remaining }
+        slotSet(id, 17, remaining - count)
+    }
+    piece = snapshot(input, cursor.first, count)?
+    first = cursor.first + count
+    rest = snapshot(input, first, cursor.last - first)?
+    slotSave(id, 14, rest)
+    slotSave(id, 12, piece)
+    slotSet(id, 13, 0)
+    slotSet(id, 15, rest.len + count)
+    if framing == 2 && slotGet(id, 17) == 0 { return hcStreamEnd(id) }
+    return success("")
+}
+
+fn hcStreamID(handle: string) -> Result<u64> {
+    id = slotID(handle, "", 3)
+    if id == 0 || slotGet(id, 0) != 2 { return failure("invalid HTTP stream") }
+    return success(id)
+}
+
+fn streamHead(handle: string) -> Result {
+    id = hcStreamID(handle)?
+    hcReady(id)?
+    return success(slotText(id, 11))
+}
+
+fn hcRead(id: u64) -> Result {
+    hcReady(id)?
+    result = hcPiece(id)
+    if !result.ok { hcDispose(id) }
+    return result
+}
+
+fn hcAdvance(id: u64, count: u64) {
+    slotSet(id, 13, slotGet(id, 13) + count)
+    if slotGet(id, 10) == 2 { slotSet(id, 15, slotGet(id, 15) - count) }
+}
+
+fn readChunkBytes(handle: string) -> Result<Blob> {
+    id = hcStreamID(handle)?
+    hcRead(id)?
+    data = slotBlob(id, 12)
+    start = slotGet(id, 13)
+    count = data.len - start
+    if count > 65536 { count = 65536 }
+    hcAdvance(id, count)
+    if count == data.len { return success(data) }
+    return snapshot(data, start, count)
+}
+
+fn readInto(handle: string, mut data: u8[]) -> Result<u64> {
+    id = hcStreamID(handle)?
+    if data.len == 0 { return failure("expected a nonempty HTTP stream buffer") }
+    hcRead(id)?
+    piece = slotBlob(id, 12)
+    offset = slotGet(id, 13)
+    count = piece.len - offset
+    if count > data.len { count = data.len }
+    copyBytes(mut data, 0, piece, offset, count)
+    hcAdvance(id, count)
+    return success(count)
+}
+
+fn hcDrain(id: u64) -> Result {
+    while slotGet(id, 10) == 2 {
+        hcRead(id)?
+        piece = slotBlob(id, 12)
+        hcAdvance(id, piece.len - slotGet(id, 13))
+    }
+    return success("")
+}

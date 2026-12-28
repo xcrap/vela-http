@@ -1,0 +1,164 @@
+import inflate
+import gzip
+
+// Copy data[first..stop] into buf at offset at and return the end offset.
+fn put(mut buf: u8[], at: u64, data: u8[], first: u64, stop: u64) -> u64 {
+    i = at
+    for k in first..stop {
+        buf[i] = data[k]
+        i = i + 1
+    }
+    return i
+}
+
+fn failed(result: u64) -> bool {
+    return result == 18446744073709551615
+}
+
+fn same(out: u8[], size: u64, want: string) -> bool {
+    if size != want.len || size > out.len { return false }
+    for i in 0..size {
+        if out[i] != want[i] { return false }
+    }
+    return true
+}
+
+// Every proper prefix of a valid member must be rejected.
+fn truncations(data: u8[], size: u64, mut out: u8[]) -> bool {
+    for cut in 0..size {
+        if !failed(inflate.decode(data, cut, mut out)) { return false }
+    }
+    return true
+}
+
+fn main() {
+    out = bytes(64)
+    buf = bytes(64)
+
+    // 1f 8b 08 00 00 00 00 00 00 ff 03 00 | crc 0, isize 0
+    empty = [31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    if inflate.decode(empty, empty.len, mut out) != 0 { fail("empty member") }
+    if gzip.crc32(empty, 0) != 0 { fail("crc32 of nothing") }
+
+    // gzip of "hello" with fixed Huffman:
+    // 1f 8b 08 00 00 00 00 00 02 ff cb 48 cd c9 c9 07 00 86 a6 10 36 05 00 00 00
+    hello = [31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 203, 72, 205, 201, 201, 7, 0,
+        134, 166, 16, 54, 5, 0, 0, 0]
+    if inflate.decode(hello, hello.len, mut out) != 5 || !same(out, 5, "hello") { fail("fixed hello") }
+    if gzip.crc32(out, 5) != 0x3610a686 { fail("crc32 of hello") }
+
+    // Stored block: 01 (BFINAL, BTYPE 00), LEN 0005, NLEN fffa, "hello".
+    stored = [31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 1, 5, 0, 250, 255,
+        104, 101, 108, 108, 111, 134, 166, 16, 54, 5, 0, 0, 0]
+    if inflate.decode(stored, stored.len, mut out) != 5 || !same(out, 5, "hello") { fail("stored hello") }
+
+    // Fixed block "a" + <length 9, distance 1> = ten 'a' (overlapping copy).
+    // Bits in stream order: BFINAL 1 | BTYPE 1,0 | 'a' (97 -> 8-bit 10010001)
+    // | 263 (length 9, 7-bit 0000111) | distance code 0 (00000) | 256 (0000000)
+    // | 2 pad bits. Packed LSB first: 4b 84 03 00.
+    tenA = [31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 75, 132, 3, 0, 240, 205, 17, 76, 10, 0, 0, 0]
+    if inflate.decode(tenA, tenA.len, mut out) != 10 || !same(out, 10, "aaaaaaaaaa") { fail("overlapping copy") }
+    if gzip.crc32(out, 10) != 0x4c11cdf0 { fail("crc32 of ten a") }
+
+    // "a" + <length 3 (257, 0000001), distance 1> = "aaaa": 4b 04 02 00.
+    // CRC32("aaaa") = 0xad98e545.
+    fourA = [31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 75, 4, 2, 0, 69, 229, 152, 173, 4, 0, 0, 0]
+    if inflate.decode(fourA, fourA.len, mut out) != 4 || !same(out, 4, "aaaa") { fail("length 3 copy") }
+
+    // Dynamic block, HLIT 2 (259 codes), HDIST 0 (1 code), HCLEN 14 (18).
+    // Code-length code: 18 -> 0, 1 -> 10, 0 -> 110, 2 -> 111.
+    // Lengths: 18+86 (97 zeros), 1 ('a'), 18+127 (138 zeros), 18+9 (20 zeros),
+    // 2 (256), 0 (257), 2 (258), 1 (distance 0).
+    // Codes: 'a' -> 0, 256 -> 10, 258 -> 11, distance 0 -> 0.
+    // Data: 'a', 258 (length 4) with distance 1, 256. Output "aaaaa".
+    // CRC32("aaaaa") = 0xeeac93b9.
+    dynamic = [31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 21, 192, 129, 12, 0, 0, 0, 192,
+        32, 214, 252, 37, 190, 103, 1, 185, 147, 172, 238, 5, 0, 0, 0]
+    if inflate.decode(dynamic, dynamic.len, mut out) != 5 || !same(out, 5, "aaaaa") { fail("dynamic block") }
+
+    // FLG 1e: FEXTRA (XLEN 2, "xy"), FNAME "hi", empty FCOMMENT and FHCRC.
+    head = [31, 139, 8, 30, 0, 0, 0, 0, 0, 255, 2, 0, 120, 121, 104, 105, 0, 0]
+    n = put(mut buf, 0, head, 0, head.len)
+    crc = gzip.crc32(buf, n)
+    buf[n] = crc & 255
+    buf[n + 1] = (crc >> 8) & 255
+    n = put(mut buf, n + 2, hello, 10, hello.len)
+    if n != 35 { fail("header test size") }
+    if inflate.decode(buf, n, mut out) != 5 || !same(out, 5, "hello") { fail("optional header fields") }
+    if !truncations(buf, n, mut out) { fail("truncated optional header") }
+    buf[18] = buf[18] ^ 1
+    if !failed(inflate.decode(buf, n, mut out)) { fail("bad header crc") }
+
+    // Truncation at every cut point.
+    if !truncations(empty, empty.len, mut out) { fail("truncated empty") }
+    if !truncations(hello, hello.len, mut out) { fail("truncated hello") }
+    if !truncations(stored, stored.len, mut out) { fail("truncated stored") }
+    if !truncations(tenA, tenA.len, mut out) { fail("truncated copy") }
+    if !truncations(dynamic, dynamic.len, mut out) { fail("truncated dynamic") }
+    if !failed(inflate.decode(hello, hello.len + 1, mut out)) { fail("n beyond input") }
+
+    // Bad CRC and bad ISIZE.
+    n = put(mut buf, 0, hello, 0, hello.len)
+    buf[17] = buf[17] ^ 1
+    if !failed(inflate.decode(buf, n, mut out)) { fail("bad crc") }
+    n = put(mut buf, 0, hello, 0, hello.len)
+    buf[21] = 6
+    if !failed(inflate.decode(buf, n, mut out)) { fail("bad isize") }
+    n = put(mut buf, 0, hello, 0, hello.len)
+    buf[24] = 1
+    if !failed(inflate.decode(buf, n, mut out)) { fail("bad isize high byte") }
+
+    // Bad magic, method and reserved flags.
+    n = put(mut buf, 0, hello, 0, hello.len)
+    buf[0] = 0x1e
+    if !failed(inflate.decode(buf, n, mut out)) { fail("bad magic 0") }
+    n = put(mut buf, 0, hello, 0, hello.len)
+    buf[1] = 0x8c
+    if !failed(inflate.decode(buf, n, mut out)) { fail("bad magic 1") }
+    n = put(mut buf, 0, hello, 0, hello.len)
+    buf[2] = 7
+    if !failed(inflate.decode(buf, n, mut out)) { fail("bad method") }
+    n = put(mut buf, 0, hello, 0, hello.len)
+    buf[3] = 32
+    if !failed(inflate.decode(buf, n, mut out)) { fail("reserved flag") }
+
+    // Trailing garbage and a second member are both rejected.
+    n = put(mut buf, 0, hello, 0, hello.len)
+    buf[n] = 0
+    if inflate.decode(buf, n, mut out) != 5 { fail("trailing control") }
+    if !failed(inflate.decode(buf, n + 1, mut out)) { fail("trailing garbage") }
+    n = put(mut buf, n, hello, 0, hello.len)
+    if !failed(inflate.decode(buf, n, mut out)) { fail("second member") }
+
+    // Output capacity.
+    tiny = bytes(4)
+    nine = bytes(9)
+    ten = bytes(10)
+    if !failed(inflate.decode(hello, hello.len, mut tiny)) { fail("small fixed output") }
+    if !failed(inflate.decode(stored, stored.len, mut tiny)) { fail("small stored output") }
+    if !failed(inflate.decode(dynamic, dynamic.len, mut tiny)) { fail("small dynamic output") }
+    if !failed(inflate.decode(tenA, tenA.len, mut nine)) { fail("small copy output") }
+    if inflate.decode(tenA, tenA.len, mut ten) != 10 { fail("exact output") }
+
+    // Distance 2 with one byte of history: distance code 1 is 00001,
+    // so the third byte becomes 42. The same trailer as fourA.
+    far = [31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 75, 4, 66, 0, 69, 229, 152, 173, 4, 0, 0, 0]
+    if !failed(inflate.decode(far, far.len, mut out)) { fail("distance beyond history") }
+
+    // Distance code 30 (11110): third byte 3e.
+    dist30 = [31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 75, 4, 62, 0, 69, 229, 152, 173, 4, 0, 0, 0]
+    if !failed(inflate.decode(dist30, dist30.len, mut out)) { fail("distance code 30") }
+
+    // Length symbol 286 (8-bit 11000110) right after the fixed header: 1b 03.
+    len286 = [31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 27, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    if !failed(inflate.decode(len286, len286.len, mut out)) { fail("length symbol 286") }
+
+    // BTYPE 11 is reserved.
+    btype3 = [31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    if !failed(inflate.decode(btype3, btype3.len, mut out)) { fail("reserved block type") }
+
+    // Stored LEN must equal the complement of NLEN.
+    n = put(mut buf, 0, stored, 0, stored.len)
+    buf[13] = 251
+    if !failed(inflate.decode(buf, n, mut out)) { fail("stored nlen") }
+}

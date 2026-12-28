@@ -1,0 +1,196 @@
+import h3
+
+// Decode one integer at offset zero and require its value and size.
+fn read_is(data: u8[], value: u64, size: u64) -> bool {
+    info = array(1)
+    used = h3.varint_read(data, data.len, 0, mut info)
+    return used == size && info[0] == value
+}
+
+// Compare plen bytes of wire at offset with the start of payload.
+fn same_payload(wire: u8[], offset: u64, payload: u8[], plen: u64) -> bool {
+    if offset > wire.len || plen > wire.len - offset || plen > payload.len { return false }
+    for i in 0..plen {
+        if wire[offset + i] != payload[i] { return false }
+    }
+    return true
+}
+
+fn main() {
+    header_exchange()
+    info = array(4)
+
+    // RFC 9000 appendix A.1 sample encodings.
+    v8 = [194, 25, 124, 94, 255, 20, 232, 140] // c2 19 7c 5e ff 14 e8 8c
+    v4 = [157, 127, 62, 125]                   // 9d 7f 3e 7d
+    v2 = [123, 189]                            // 7b bd
+    v1 = bytes(1)
+    v1[0] = 37                                 // 25
+    long37 = [64, 37]                          // 40 25
+    if !read_is(v8, 151_288_809_941_952_652, 8) { fail("eight-byte varint vector") }
+    if !read_is(v4, 494_878_333, 4) { fail("four-byte varint vector") }
+    if !read_is(v2, 15_293, 2) { fail("two-byte varint vector") }
+    if !read_is(v1, 37, 1) { fail("one-byte varint vector") }
+    if !read_is(long37, 37, 2) { fail("two-byte encoding of 37") }
+    if h3.varint_read(v8, 7, 0, mut info) != 0 { fail("truncated eight-byte varint") }
+    if h3.varint_read(v2, 1, 0, mut info) != 0 { fail("truncated two-byte varint") }
+    if h3.varint_read(v4, 4, 4, mut info) != 0 { fail("varint read past the end") }
+    if h3.varint_read(long37, 2, 1, mut info) != 1 || info[0] != 37 { fail("varint read at an offset") }
+
+    // Minimal writes and the 2^62 limit.
+    out = bytes(16)
+    if h3.varint_write(37, mut out, 0) != 1 || out[0] != 37 { fail("minimal write of 37") }
+    if h3.varint_write(15_293, mut out, 0) != 2 || out[0] != 123 || out[1] != 189 {
+        fail("minimal write of 15293")
+    }
+    if h3.varint_write(494_878_333, mut out, 0) != 4 || !same_payload(out, 0, v4, 4) {
+        fail("four-byte write")
+    }
+    if h3.varint_write(151_288_809_941_952_652, mut out, 4) != 8 || !same_payload(out, 4, v8, 8) {
+        fail("eight-byte write")
+    }
+    if h3.varint_write(4_611_686_018_427_387_904, mut out, 0) != 0 { fail("2^62 has no encoding") }
+    if h3.varint_write(4_611_686_018_427_387_903, mut out, 0) != 8 { fail("2^62 - 1 uses eight bytes") }
+    if h3.varint_write(15_293, mut out, 15) != 0 { fail("varint write without room") }
+
+    // SETTINGS round trip: 04 0a 01 50 00 07 10 06 80 00 40 00.
+    frame = bytes(32)
+    total = h3.settings_write(16_384, mut frame)
+    if total != 12 { fail("SETTINGS frame size") }
+    if h3.frame_parse(frame, total, mut info) != 1 || info[0] != h3.frame_settings() ||
+        info[1] != 2 || info[2] != 10 || info[3] != 12 {
+        fail("SETTINGS frame header")
+    }
+    settings = array(5)
+    if h3.settings_parse(frame, info[1], info[3], mut settings) != 1 { fail("SETTINGS payload") }
+    if settings[0] != 4096 || settings[1] != 16_384 || settings[2] != 16 || settings[3] != 0 ||
+        settings[4] != 7 {
+        fail("SETTINGS values")
+    }
+    empty = [4, 0]
+    if h3.frame_parse(empty, 2, mut info) != 1 || info[2] != 0 { fail("empty SETTINGS frame") }
+    if h3.settings_parse(empty, 2, 2, mut settings) != 1 ||
+        settings[1] != 4_611_686_018_427_387_903 || settings[3] != 0 || settings[4] != 0 {
+        fail("SETTINGS defaults")
+    }
+    extended = [4, 4, 33, 5, 8, 1] // grease id 0x21, ENABLE_CONNECT_PROTOCOL 1
+    if h3.frame_parse(extended, 6, mut info) != 1 { fail("SETTINGS with grease frame") }
+    if h3.settings_parse(extended, 2, 6, mut settings) != 1 || settings[3] != 1 {
+        fail("SETTINGS with grease and extended CONNECT")
+    }
+
+    // Invalid SETTINGS: the frame is well formed but its identifiers are not.
+    twice = [4, 4, 1, 0, 1, 5]
+    if h3.frame_parse(twice, 6, mut info) != 1 { fail("duplicate SETTINGS framing") }
+    if h3.settings_parse(twice, 2, 6, mut settings) != 2 { fail("duplicate SETTINGS id") }
+    h2only = [4, 2, 2, 0]
+    if h3.settings_parse(h2only, 2, 4, mut settings) != 2 { fail("HTTP/2 SETTINGS id 0x02") }
+    connect2 = [4, 2, 8, 2]
+    if h3.settings_parse(connect2, 2, 4, mut settings) != 2 { fail("ENABLE_CONNECT_PROTOCOL 2") }
+    if settings[3] != 1 { fail("failed SETTINGS changed the output") }
+    odd = [4, 1, 1]
+    if h3.frame_parse(odd, 3, mut info) != 2 { fail("SETTINGS with an unpaired id") }
+    split = [4, 2, 6, 64, 0]
+    if h3.frame_parse(split, 5, mut info) != 2 { fail("SETTINGS varint crossing the payload") }
+
+    // Single-varint control frames.
+    goaway = [7, 1, 0]
+    if h3.frame_parse(goaway, 3, mut info) != 1 || info[0] != h3.frame_goaway() { fail("GOAWAY") }
+    goaway2 = [7, 2, 0, 0]
+    if h3.frame_parse(goaway2, 4, mut info) != 2 { fail("GOAWAY with two varints") }
+    if h3.frame_write(h3.frame_goaway(), goaway2, 2, mut frame) != 0 { fail("invalid GOAWAY write") }
+    cancel = [3, 2, 64, 5]
+    if h3.frame_parse(cancel, 4, mut info) != 1 { fail("CANCEL_PUSH with a two-byte id") }
+    small = array(2)
+    if h3.frame_parse(goaway, 3, mut small) != 2 { fail("frame info needs four words") }
+
+    // HEADERS round trip with an opaque QPACK field section.
+    block = [0, 0, 209, 215]
+    wire = bytes(64)
+    if h3.frame_write(h3.frame_headers(), block, 4, mut wire) != 6 { fail("HEADERS write") }
+    if h3.frame_parse(wire, wire.len, mut info) != 1 || info[0] != h3.frame_headers() ||
+        info[1] != 2 || info[2] != 4 || info[3] != 6 || !same_payload(wire, info[1], block, 4) {
+        fail("HEADERS round trip")
+    }
+
+    // DATA round trip with a two-byte length: 00 40 64 then 100 bytes.
+    body = bytes(100)
+    for i in 0..100 {
+        body[i] = (i * 7) & 255
+    }
+    data_wire = bytes(128)
+    if h3.frame_write(h3.frame_data(), body, 100, mut data_wire) != 103 { fail("DATA write") }
+    if h3.frame_parse(data_wire, 103, mut info) != 1 || info[0] != h3.frame_data() ||
+        info[1] != 3 || info[2] != 100 || info[3] != 103 || !same_payload(data_wire, 3, body, 100) {
+        fail("DATA round trip")
+    }
+    if h3.frame_write(h3.frame_data(), body, 100, mut wire) != 0 { fail("DATA write without room") }
+    if h3.frame_write(h3.frame_data(), body, 101, mut data_wire) != 0 { fail("plen beyond payload") }
+
+    // Incomplete input.
+    if h3.frame_parse(data_wire, 0, mut info) != 0 { fail("empty input") }
+    if h3.frame_parse(data_wire, 2, mut info) != 0 { fail("truncated frame header") }
+    if h3.frame_parse(data_wire, 102, mut info) != 0 || info[3] != 103 { fail("truncated DATA payload") }
+
+    // Reserved HTTP/2 type and an ignorable grease type.
+    reserved = [2, 0]
+    if h3.frame_parse(reserved, 2, mut info) != 2 { fail("reserved frame type 0x02") }
+    if h3.frame_write(2, block, 0, mut wire) != 0 { fail("writing reserved frame type 0x02") }
+    grease = [33, 1, 0]
+    if h3.frame_parse(grease, 3, mut info) != 1 || info[0] != 33 { fail("grease frame type 0x21") }
+
+    // Control stream order.
+    if h3.control_next(0, h3.frame_data()) != 99 { fail("DATA first on the control stream") }
+    if h3.control_next(0, 33) != 99 { fail("grease before SETTINGS") }
+    state = h3.control_next(0, h3.frame_settings())
+    state = h3.control_next(state, h3.frame_goaway())
+    if state != 1 { fail("SETTINGS then GOAWAY") }
+    if h3.control_next(state, 33) != 1 { fail("grease after SETTINGS") }
+    if h3.control_next(state, h3.frame_max_push_id()) != 1 { fail("MAX_PUSH_ID after SETTINGS") }
+    if h3.control_next(state, h3.frame_settings()) != 99 { fail("second SETTINGS") }
+    if h3.control_next(state, h3.frame_headers()) != 99 { fail("HEADERS on the control stream") }
+    if h3.control_next(state, 6) != 99 { fail("reserved type on the control stream") }
+
+    // Request stream order.
+    if h3.request_next(0, h3.frame_data()) != 99 { fail("DATA before HEADERS") }
+    state = 0
+    state = h3.request_next(state, h3.frame_headers())
+    state = h3.request_next(state, h3.frame_data())
+    state = h3.request_next(state, h3.frame_data())
+    if state != 2 { fail("HEADERS DATA DATA") }
+    if h3.request_next(state, 33) != 2 { fail("unknown frame on a request stream") }
+    state = h3.request_next(state, h3.frame_headers())
+    if state != 3 { fail("HEADERS DATA DATA HEADERS") }
+    if h3.request_next(state, h3.frame_data()) != 99 { fail("DATA after trailers") }
+    if h3.request_next(state, h3.frame_headers()) != 99 { fail("HEADERS after trailers") }
+    if h3.request_next(1, h3.frame_headers()) != 3 { fail("trailers without DATA") }
+    if h3.request_next(2, h3.frame_settings()) != 99 { fail("SETTINGS on a request stream") }
+    if h3.request_next(1, h3.frame_goaway()) != 99 { fail("GOAWAY on a request stream") }
+}
+
+// One complete field section and the beginning of a DATA frame can
+// arrive together. Only the HEADERS payload belongs to the QPACK decoder.
+fn header_exchange() {
+    fields = [7, ':', 'm', 'e', 't', 'h', 'o', 'd', 0, 3, 'G', 'E', 'T',
+              7, ':', 's', 'c', 'h', 'e', 'm', 'e', 0, 5, 'h', 't', 't', 'p', 's',
+              10, ':', 'a', 'u', 't', 'h', 'o', 'r', 'i', 't', 'y', 0, 4, 'v', 'e', 'l', 'a',
+              5, ':', 'p', 'a', 't', 'h', 0, 1, '/']
+    wire = bytes(64)
+    info = array(4)
+    decoded = bytes(128)
+    size = h3.headers_write(fields, fields.len, mut wire)
+    expected = [1, 11, 0, 0, 209, 215, 80, 4, 'v', 'e', 'l', 'a', 193]
+    if size != expected.len || !same_payload(wire, 0, expected, size) { fail("QPACK frame bytes") }
+    wire[size] = 0
+    wire[size + 1] = 1
+    wire[size + 2] = 42
+    n = h3.headers_read(wire, size + 3, mut info, mut decoded)
+    if n != fields.len || info[3] != size || !same_payload(decoded, 0, fields, n) {
+        fail("QPACK frame round trip")
+    }
+    if h3.headers_read(wire, size - 1, mut info, mut decoded) != 0 { fail("truncated headers") }
+    wire[2] = 1
+    if h3.headers_read(wire, size, mut info, mut decoded) != 0 { fail("dynamic QPACK reference") }
+    wire[0] = 0
+    if h3.headers_read(wire, size, mut info, mut decoded) != 0 { fail("DATA as headers") }
+}

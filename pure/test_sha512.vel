@@ -1,0 +1,104 @@
+import sha512
+
+// Known answers from FIPS 180-2 appendix C and the NIST SHA-512 examples
+// (one block, two blocks and one million repetitions of 'a'), plus the
+// empty message. Negative cases check the length rules.
+
+fn hexDigit(c: u64) -> u64 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    return 16
+}
+
+// True when digest[0..64] equals the 128 lowercase hex digits.
+fn digestIs(digest: u8[], expected: string) -> bool {
+    if expected.len != 128 || digest.len < 64 { return false }
+    for i in 0..64 {
+        hi = hexDigit(expected[2 * i])
+        lo = hexDigit(expected[2 * i + 1])
+        if hi > 15 || lo > 15 { return false }
+        if digest[i] != hi * 16 + lo { return false }
+    }
+    return true
+}
+
+// Copy text to the start of data. Return its length, or 0 without room.
+fn load(mut data: u8[], text: string) -> u64 {
+    if text.len > data.len { return 0 }
+    for i in 0..text.len { data[i] = text[i] }
+    return text.len
+}
+
+fn main() {
+    emptyDigest = "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+    abcDigest = "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+    out = bytes(64)
+
+    // Empty message.
+    empty = bytes(1)
+    empty[0] = 0
+    if !sha512.hash(empty, 0, mut out) { fail("empty message rejected") }
+    if !digestIs(out, emptyDigest) { fail("SHA-512 of the empty message") }
+
+    // "abc", one block. Only the first n bytes of the buffer count.
+    message = bytes(128)
+    for i in 0..128 { message[i] = 'x' }
+    count = load(mut message, "abc")
+    if count != 3 || !sha512.hash(message, count, mut out) { fail("abc rejected") }
+    if !digestIs(out, abcDigest) { fail("SHA-512 of abc") }
+
+    // A zero count ignores the buffer contents.
+    if !sha512.hash(message, 0, mut out) { fail("zero count rejected") }
+    if !digestIs(out, emptyDigest) { fail("SHA-512 of zero bytes from a full buffer") }
+
+    // 448-bit message, one block.
+    count = load(mut message, "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+    if count != 56 || !sha512.hash(message, count, mut out) { fail("448-bit message rejected") }
+    if !digestIs(out, "204a8fc6dda82f0a0ced7beb8e08a41657c16ef468b228a8279be331a703c33596fd15c13b1b07f9aa1d3bea57789ca031ad85c7a71dd70354ec631238ca3445") {
+        fail("SHA-512 of the 448-bit message")
+    }
+
+    // 896-bit message. 112 bytes leave no room for the length, so the
+    // padding spills into a second block.
+    long = "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+    longDigest = "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909"
+    count = load(mut message, long)
+    if count != 112 || !sha512.hash(message, count, mut out) { fail("896-bit message rejected") }
+    if !digestIs(out, longDigest) { fail("SHA-512 of the 896-bit message") }
+
+    // The same message in a buffer of exactly its length.
+    exact = bytes(112)
+    if load(mut exact, long) != 112 || !sha512.hash(exact, exact.len, mut out) {
+        fail("exact 896-bit buffer rejected")
+    }
+    if !digestIs(out, longDigest) { fail("SHA-512 of an exact-length buffer") }
+
+    // One million repetitions of 'a': 7812 full blocks and a 64-byte tail.
+    million = heap(1_000_000)
+    for i in 0..million.len { million[i] = 'a' }
+    if !sha512.hash(million, million.len, mut out) { fail("one million bytes rejected") }
+    if !digestIs(out, "e718483d0ce769644e2e42c7bc15b4638e1f98b13b2044285632a803afa973ebde0ff244877ea60a4cb0432ce577c31beb009c5c2c49aa2e4eadb217ad8cc09b") {
+        fail("SHA-512 of one million 'a'")
+    }
+
+    // A larger output keeps bytes past the digest.
+    wide = bytes(80)
+    for i in 0..80 { wide[i] = 7 }
+    count = load(mut message, "abc")
+    if !sha512.hash(message, count, mut wide) || !digestIs(wide, abcDigest) { fail("digest in a wide output") }
+    for i in 64..80 {
+        if wide[i] != 7 { fail("write past the 64-byte digest") }
+    }
+
+    // Invalid lengths fail and leave the output unchanged.
+    if !sha512.hash(message, 3, mut out) || !digestIs(out, abcDigest) { fail("abc before negative cases") }
+    if sha512.hash(message, 129, mut out) { fail("count beyond the input") }
+    if sha512.hash(exact, 113, mut out) { fail("count one past the input") }
+    small = bytes(63)
+    for i in 0..63 { small[i] = 5 }
+    if sha512.hash(message, 3, mut small) { fail("63-byte output") }
+    for i in 0..63 {
+        if small[i] != 5 { fail("short output was written") }
+    }
+    if !digestIs(out, abcDigest) { fail("failed hash changed the output") }
+}

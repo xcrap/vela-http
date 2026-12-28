@@ -1,0 +1,482 @@
+// Strict readers for the TLS 1.3 handshake over TCP or QUIC v1.
+// RFC 8446 section 4 and RFC 9001 section 8 describe ClientHello, ServerHello
+// and EncryptedExtensions, each including its 4-byte handshake header.
+//
+// Each reader borrows input[0..n] holding exactly one message. The 24-bit
+// handshake length must equal n - 4, so no byte may trail the message.
+// Every length field must exactly fill its parent, and every read is
+// checked against the enclosing length before it happens. An extension
+// type, known or unknown, may appear only once, and a message may carry at
+// most 64 extensions.
+//
+// The only parameters this endpoint negotiates are TLS 1.3 (0x0304),
+// TLS_AES_128_GCM_SHA256 (0x1301), X25519 (0x001d) and Ed25519 (0x0807),
+// P-256 (0x0403) or RSA-PSS signatures. ALPN names are compared byte by byte with the caller's alpn
+// text. QUIC transport parameters (type 57) are copied opaquely and limited
+// to 4096 bytes.
+//
+// A reader returns true only for a complete, valid message, with every
+// output written. On false the outputs may hold partial results and must be
+// ignored. These messages hold no secret values (key shares are public
+// keys), so branching on their bytes reveals nothing an observer of the
+// handshake could not already learn.
+//
+// Required buffer sizes: pub >= 32, session >= 32, params large enough for the wire value and
+// info >= 2 words.
+
+// Big-endian 16-bit and 24-bit fields. Callers check the range first.
+fn be16(input: u8[], at: u64) -> u64 {
+    return (input[at] << 8) | input[at + 1]
+}
+
+fn be24(input: u8[], at: u64) -> u64 {
+    return (input[at] << 16) | (input[at + 1] << 8) | input[at + 2]
+}
+
+// Append kind to seen[0..count]. False when kind is already present or no
+// slot is left, which rejects repeats and oversized lists alike.
+fn remember(mut seen: u64[], count: u64, kind: u64) -> bool {
+    if count >= seen.len { return false }
+    for i in 0..count {
+        if seen[i] == kind { return false }
+    }
+    seen[count] = kind
+    return true
+}
+
+// True when the list of two-byte entries in input[start..stop] holds the
+// entry hi, lo. The caller has checked that the range has an even size.
+fn hasPair(input: u8[], start: u64, stop: u64, hi: u64, lo: u64) -> bool {
+    found = false
+    i = start
+    while i + 1 < stop {
+        if input[i] == hi && input[i + 1] == lo { found = true }
+        i = i + 2
+    }
+    return found
+}
+
+// An extension body input[start..stop] (start <= stop) that is exactly one
+// non-empty len16 list of two-byte entries, as in supported_groups and
+// signature_algorithms.
+fn list16(input: u8[], start: u64, stop: u64) -> bool {
+    if stop - start < 4 { return false }
+    size = be16(input, start)
+    return size == stop - start - 2 && (size & 1) == 0
+}
+
+// True when input[at..at + size] holds exactly the bytes of name.
+fn sameName(input: u8[], at: u64, size: u64, name: string) -> bool {
+    if size != name.len || at > input.len || size > input.len - at { return false }
+    diff = 0
+    for i in 0..size {
+        diff = diff | (input[at + i] ^ name[i])
+    }
+    return diff == 0
+}
+
+// "h3" is the two bytes 0x68 0x33.
+fn isH3(alpn: string) -> bool {
+    return alpn.len == 2 && alpn[0] == 104 && alpn[1] == 51
+}
+
+// True when input[at..at + 32] is the HelloRetryRequest random, the
+// SHA-256 of "HelloRetryRequest" (RFC 8446 section 4.1.3):
+// cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c.
+fn retryRandom(input: u8[], at: u64) -> bool {
+    magic = [207, 33, 173, 116, 229, 154, 97, 17, 190, 29, 140, 2, 30, 101, 184, 145,
+             194, 162, 17, 22, 122, 187, 140, 94, 7, 158, 9, 226, 200, 168, 51, 156]
+    if at > input.len || input.len - at < 32 { return false }
+    diff = 0
+    for i in 0..32 {
+        diff = diff | (input[at + i] ^ magic[i])
+    }
+    return diff == 0
+}
+
+// ClientHello supported_versions body: versions<2..254>, a len8 list of
+// two-byte versions that fills the body and includes TLS 1.3 (0x0304).
+fn clientVersions(input: u8[], start: u64, stop: u64) -> bool {
+    if stop - start < 3 { return false }
+    size = input[start]
+    if size != stop - start - 1 || (size & 1) != 0 { return false }
+    return hasPair(input, start + 1, stop, 3, 4)
+}
+
+// ClientHello key_share body: a len16 client_shares list of entries
+// (group16, len16, key) that fills the body exactly. Every key is
+// non-empty, no group repeats and the X25519 entry, which is required,
+// carries exactly 32 bytes. Its key is copied to pub.
+fn clientShares(input: u8[], start: u64, stop: u64, mut pub: u8[]) -> bool {
+    if stop - start < 2 || be16(input, start) != stop - start - 2 { return false }
+    groups = array(64)
+    count = 0
+    found = false
+    pos = start + 2
+    while pos < stop {
+        if stop - pos < 4 { return false }
+        group = be16(input, pos)
+        size = be16(input, pos + 2)
+        pos = pos + 4
+        if size == 0 || size > stop - pos { return false }
+        if !remember(mut groups, count, group) { return false }
+        count = count + 1
+        if group == 29 {
+            if size != 32 { return false }
+            for i in 0..32 { pub[i] = input[pos + i] }
+            found = true
+        }
+        pos = pos + size
+    }
+    return found
+}
+
+// ClientHello ALPN body: a non-empty len16 protocol_name_list of non-empty
+// len8 names that fills the body exactly. Return 2 when one name equals
+// alpn, 1 when the list is valid without it and 0 when it is malformed.
+fn alpnList(input: u8[], start: u64, stop: u64, alpn: string) -> u64 {
+    if stop - start < 4 || be16(input, start) != stop - start - 2 { return 0 }
+    found = false
+    pos = start + 2
+    while pos < stop {
+        size = input[pos]
+        pos = pos + 1
+        if size == 0 || size > stop - pos { return 0 }
+        if sameName(input, pos, size, alpn) { found = true }
+        pos = pos + size
+    }
+    if found { return 2 }
+    return 1
+}
+
+// ClientHello (handshake type 1):
+//   legacy_version 0x0303, random[32], legacy_session_id<0..32>,
+//   cipher_suites<2..2^16-2>, legacy_compression_methods = 01 00,
+//   extensions<8..2^16-1>.
+// Required extensions: supported_versions (43) with 0x0304,
+// supported_groups (10) with 0x001d, signature_algorithms (13) with 0x0807
+// and key_share (51) with a 32-byte X25519 key, copied to pub. A non-empty
+// alpn also requires ALPN (16) listing it, and "h3" requires
+// quic_transport_parameters (57). Validate SNI framing but never route
+// on it. Unknown extensions are ignored after framing checks. On true, session[0..info[0]] holds the
+// legacy_session_id and params[0..info[1]] the transport parameters
+// (info[1] = 0 when absent).
+// Check the complete PSK vectors independently of selection. A peer can
+// offer several tickets or a different hash. Such an offer may still
+// complete a certificate-authenticated handshake.
+fn identities(input: u8[], pos: u64, stop: u64) -> bool {
+    if stop > input.len || pos > stop || stop - pos < 44 { return false }
+    at = pos + 2
+    boundary = at + be16(input, pos)
+    if boundary + 2 > stop { return false }
+    count = 0
+    while at < boundary {
+        if boundary - at < 7 { return false }
+        name = be16(input, at)
+        if name == 0 || name + 6 > boundary - at { return false }
+        at = at + name + 6
+        count = count + 1
+    }
+    if count == 0 || be16(input, at) != stop - at - 2 { return false }
+    at = at + 2
+    while at < stop {
+        size = input[at]
+        if count == 0 || size < 32 || size + 1 > stop - at { return false }
+        count = count - 1
+        at = at + size + 1
+    }
+    return count == 0
+}
+
+// Select only a single SHA-256 PSK identity with its four-byte ticket age
+// and 32-byte binder. Zero means no compatible identity.
+fn identity(input: u8[], pos: u64, stop: u64) -> u64 {
+    if stop > input.len || pos > stop || stop - pos < 44 { return 0 }
+    n = be16(input, pos + 2)
+    if n == 0 || n + 43 != stop - pos || be16(input, pos) != n + 6 ||
+        be16(input, stop - 35) != 33 || input[stop - 33] != 32 { return 0 }
+    return pos + 4
+}
+
+// Validate and locate the ClientHello extension vector without assuming
+// a fixed suite list or legacy session identifier.
+fn extensionsAt(input: u8[], n: u64) -> u64 {
+    if n > input.len || n < 47 || input[0] != 1 || be24(input, 1) != n - 4 { return 0 }
+    at = 39 + input[38]
+    if input[38] > 32 || at + 2 > n { return 0 }
+    suites = be16(input, at)
+    at = at + 2 + suites
+    if suites < 2 || suites % 2 != 0 || at + 4 > n ||
+        input[at] != 1 || input[at + 1] != 0 || be16(input, at + 2) != n - at - 4 { return 0 }
+    return at + 4
+}
+
+struct Offered {
+    name: u64
+    size: u64
+    psk: u64
+    modes: bool
+    early: bool
+}
+
+// This parser locates an offered identity for lookup. The full ClientHello
+// still passes through accepts() before any selected PSK may be used.
+fn offered(input: u8[], n: u64) -> Offered {
+    bad = Offered(0, 0, 0, false, false)
+    at = extensionsAt(input, n)
+    if at == 0 { return bad }
+    result = Offered(0, 0, 0, false, false)
+    while at < n {
+        if n - at < 4 { return bad }
+        kind = be16(input, at)
+        size = be16(input, at + 2)
+        at = at + 4
+        stop = at + size
+        if stop > n { return bad }
+        if kind == 0 {
+            if size < 6 || size > 260 { return bad }
+            result.name = at + 5
+            result.size = size - 5
+        } else if kind == 45 {
+            if size < 2 || input[at] != size - 1 { return bad }
+            for i in at + 1..stop { if input[i] == 1 { result.modes = true } }
+        } else if kind == 42 {
+            if size != 0 { return bad }
+            result.early = true
+        } else if kind == 41 {
+            if stop != n || !identities(input, at, stop) { return bad }
+            result.psk = identity(input, at, stop)
+        }
+        at = stop
+    }
+    return result
+}
+
+fn client(input: u8[], n: u64, alpn: string, mut pub: u8[], mut session: u8[], mut params: u8[],
+    mut info: u64[]) -> bool {
+    return accepts(input, n, alpn, 2055, mut pub, mut session, mut params, mut info)
+}
+
+fn accepts(input: u8[], n: u64, alpn: string, scheme: u64, mut pub: u8[], mut session: u8[],
+    mut params: u8[], mut info: u64[]) -> bool {
+    if n > input.len || pub.len < 32 || session.len < 32 || info.len < 2 ||
+        alpn.len > 255 { return false }
+    // Header (4), legacy_version (2) and random (32), then the session id
+    // length byte at offset 38.
+    if n < 39 || input[0] != 1 || be24(input, 1) != n - 4 { return false }
+    if input[4] != 3 || input[5] != 3 { return false }
+    pos = 38
+    sessionSize = input[pos]
+    pos = pos + 1
+    if sessionSize > 32 || sessionSize > n - pos { return false }
+    for i in 0..sessionSize { session[i] = input[pos + i] }
+    info[0] = sessionSize
+    pos = pos + sessionSize
+
+    // An even, non-empty cipher suite list containing TLS_AES_128_GCM_SHA256.
+    if n - pos < 2 { return false }
+    suites = be16(input, pos)
+    pos = pos + 2
+    if suites < 2 || (suites & 1) != 0 || suites > n - pos { return false }
+    if !hasPair(input, pos, pos + suites, 19, 1) { return false }
+    pos = pos + suites
+
+    // Only the null compression method.
+    if n - pos < 2 || input[pos] != 1 || input[pos + 1] != 0 { return false }
+    pos = pos + 2
+
+    // The extension block fills the rest of the message.
+    if n - pos < 2 || be16(input, pos) != n - pos - 2 { return false }
+    pos = pos + 2
+
+    seen = array(64)
+    count = 0
+    have = 0 // 1 versions, 2 groups, 4 signatures, 8 key share, 16 ALPN, 32 parameters
+    paramsSize = 0
+    while pos < n {
+        if n - pos < 4 { return false }
+        kind = be16(input, pos)
+        size = be16(input, pos + 2)
+        pos = pos + 4
+        if size > n - pos { return false }
+        if !remember(mut seen, count, kind) { return false }
+        count = count + 1
+        stop = pos + size
+        if kind == 0 {
+            // One nonempty host_name with no embedded NUL octet.
+            if size < 6 || be16(input, pos) != size - 2 || input[pos + 2] != 0 ||
+                be16(input, pos + 3) != size - 5 { return false }
+            for j in pos + 5..stop {
+                if input[j] == 0 { return false }
+            }
+        } else if kind == 41 {
+            if !isH3(alpn) || stop != n || !identities(input, pos, stop) { return false }
+            have = have | 64
+        } else if kind == 42 {
+            if !isH3(alpn) || size != 0 { return false }
+            have = have | 128
+        } else if kind == 45 {
+            if size < 2 || input[pos] != size - 1 { return false }
+            have = have | 256
+        } else if kind == 44 {
+            return false
+        } else if kind == 43 {
+            if !clientVersions(input, pos, stop) { return false }
+            have = have | 1
+        } else if kind == 10 {
+            if !list16(input, pos, stop) || !hasPair(input, pos + 2, stop, 0, 29) { return false }
+            have = have | 2
+        } else if kind == 13 {
+            if !list16(input, pos, stop) { return false }
+            selected = scheme
+            if !hasPair(input, pos + 2, stop, scheme / 256, scheme % 256) {
+                if scheme != 2052 { return false }
+                if hasPair(input, pos + 2, stop, 8, 5) { selected = 2053 }
+                else if hasPair(input, pos + 2, stop, 8, 6) { selected = 2054 }
+                else { return false }
+            }
+            if info.len > 2 { info[2] = selected }
+            have = have | 4
+        } else if kind == 51 {
+            if !clientShares(input, pos, stop, mut pub) { return false }
+            have = have | 8
+        } else if kind == 16 {
+            listed = alpnList(input, pos, stop, alpn)
+            if listed == 0 || (alpn.len != 0 && listed != 2) { return false }
+            have = have | 16
+        } else if kind == 57 {
+            if size == 0 || size > 4096 || size > params.len { return false }
+            for i in 0..size { params[i] = input[pos + i] }
+            paramsSize = size
+            have = have | 32
+        }
+        pos = stop
+    }
+    if (have & 15) != 15 { return false }
+    if (have & 128) != 0 && (have & 64) == 0 { return false }
+    if (have & 64) != 0 && (have & 256) == 0 { return false }
+    if alpn.len != 0 && (have & 16) == 0 { return false }
+    if isH3(alpn) && (have & 32) == 0 { return false }
+    info[1] = paramsSize
+    return true
+}
+
+// ServerHello (handshake type 2) for a client with an empty session ID.
+//   legacy_version 0x0303, random[32] (not the HelloRetryRequest value),
+//   an empty legacy_session_id_echo, cipher suite 0x1301, compression 0,
+//   then extensions filling the message. Exactly supported_versions (43)
+//   with body 0x0304 and key_share (51) with body 001d 0020 and a 32-byte
+//   key, copied to pub. Any other extension or a repeat is rejected.
+fn server(input: u8[], n: u64, mut pub: u8[]) -> bool {
+    choice = array(1)
+    return serverChoice(input, n, mut pub, false, mut choice)
+}
+
+fn serverChoice(input: u8[], n: u64, mut pub: u8[], offeredPsk: bool, mut choice: u64[]) -> bool {
+    if choice.len == 0 { return false }
+    choice[0] = 0
+    if n > input.len || pub.len < 32 { return false }
+    // 4 header, 2 version, 32 random, 1 session, 2 suite, 1 compression and
+    // 2 extension length bytes precede the first extension at offset 44.
+    if n < 44 || input[0] != 2 || be24(input, 1) != n - 4 { return false }
+    if input[4] != 3 || input[5] != 3 || retryRandom(input, 6) { return false }
+    if input[38] != 0 { return false }
+    if input[39] != 19 || input[40] != 1 || input[41] != 0 { return false }
+    if be16(input, 42) != n - 44 { return false }
+
+    seen = array(64)
+    count = 0
+    have = 0 // 1 versions, 2 key share
+    pos = 44
+    while pos < n {
+        if n - pos < 4 { return false }
+        kind = be16(input, pos)
+        size = be16(input, pos + 2)
+        pos = pos + 4
+        if size > n - pos { return false }
+        if !remember(mut seen, count, kind) { return false }
+        count = count + 1
+        if kind == 43 {
+            if size != 2 || input[pos] != 3 || input[pos + 1] != 4 { return false }
+            have = have | 1
+        } else if kind == 51 {
+            if size != 36 || be16(input, pos) != 29 || be16(input, pos + 2) != 32 { return false }
+            for i in 0..32 { pub[i] = input[pos + 4 + i] }
+            have = have | 2
+        } else if kind == 41 {
+            if !offeredPsk || size != 2 || be16(input, pos) != 0 { return false }
+            choice[0] = 1
+        } else {
+            return false
+        }
+        pos = pos + size
+    }
+    return have == 3
+}
+
+// EncryptedExtensions (handshake type 8): one len16 extension list filling
+// the message. Allowed: server_name (0) with an empty body,
+// supported_groups (10) as a valid list that is ignored, ALPN (16) with
+// exactly one name equal to a non-empty alpn, and quic_transport_parameters
+// (57) of at most 4096 bytes, copied to params. Any other type or a repeat
+// is rejected. HTTP/1.1 may run without ALPN. Other nonempty protocols require
+// ALPN, and "h3" also requires transport parameters.
+// On true, info[0] is the selected ALPN length (0 when none) and info[1] the
+// transport parameter length (0 when absent). If present, info[2] indicates
+// a server_name acknowledgement, which requires a matching offer.
+fn extensions(input: u8[], n: u64, alpn: string, mut params: u8[], mut info: u64[]) -> bool {
+    return negotiated(input, n, alpn, mut params, mut info, false)
+}
+
+fn negotiated(input: u8[], n: u64, alpn: string, mut params: u8[], mut info: u64[], resumed: bool) -> bool {
+    if info.len > 3 { info[3] = 0 }
+    if n > input.len || info.len < 2 || alpn.len > 255 { return false }
+    if n < 6 || input[0] != 8 || be24(input, 1) != n - 4 || be16(input, 4) != n - 6 { return false }
+
+    seen = array(64)
+    count = 0
+    selected = 0
+    acknowledged = 0
+    paramsSize = 0
+    have = 0 // 1 ALPN, 2 parameters
+    pos = 6
+    while pos < n {
+        if n - pos < 4 { return false }
+        kind = be16(input, pos)
+        size = be16(input, pos + 2)
+        pos = pos + 4
+        if size > n - pos { return false }
+        if !remember(mut seen, count, kind) { return false }
+        count = count + 1
+        if kind == 0 {
+            if size != 0 { return false }
+            acknowledged = 1
+        } else if kind == 42 {
+            if !resumed || !isH3(alpn) || info.len < 4 || size != 0 { return false }
+            info[3] = 1
+        } else if kind == 10 {
+            if !list16(input, pos, pos + size) { return false }
+        } else if kind == 16 {
+            // 00 len+1 | len | name, a list holding exactly one name.
+            if alpn.len == 0 || size < 3 { return false }
+            if be16(input, pos) != size - 2 || input[pos + 2] != size - 3 { return false }
+            if !sameName(input, pos + 3, size - 3, alpn) { return false }
+            selected = size - 3
+            have = have | 1
+        } else if kind == 57 {
+            if size == 0 || size > 4096 || size > params.len { return false }
+            for i in 0..size { params[i] = input[pos + i] }
+            paramsSize = size
+            have = have | 2
+        } else {
+            return false
+        }
+        pos = pos + size
+    }
+    if alpn.len != 0 && alpn != "http/1.1" && (have & 1) == 0 { return false }
+    if isH3(alpn) && (have & 2) == 0 { return false }
+    if info.len > 2 { info[2] = acknowledged }
+    info[0] = selected
+    info[1] = paramsSize
+    return true
+}

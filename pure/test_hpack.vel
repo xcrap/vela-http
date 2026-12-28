@@ -1,0 +1,190 @@
+import hpack
+
+// RFC 7541 Appendix C vectors and boundary cases for the static-only codec.
+fn main() {
+    rfcVectors()
+    literalForms()
+    roundTrip()
+    longStrings()
+    rejections()
+    smallOutput()
+}
+
+fn digit(c: u64) -> u64 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    return 16
+}
+
+// Read lowercase hex pairs into out, skipping spaces. Return the byte count.
+fn unhex(value: string, mut out: u8[]) -> u64 {
+    n = 0
+    i = 0
+    while i < value.len {
+        if value[i] == ' ' {
+            i = i + 1
+        } else {
+            if i + 1 >= value.len || n >= out.len { fail("invalid test hex") }
+            high = digit(value[i])
+            low = digit(value[i + 1])
+            if high > 15 || low > 15 { fail("invalid test hex") }
+            out[n] = high * 16 + low
+            n = n + 1
+            i = i + 2
+        }
+    }
+    return n
+}
+
+// Append one flattened field and return its end.
+fn putField(mut out: u8[], at: u64, name: string, value: string) -> u64 {
+    end = at + 3 + name.len + value.len
+    if name.len > 255 || value.len > 65535 || end > out.len { fail("test field does not fit") }
+    out[at] = name.len
+    for i in 0..name.len { out[at + 1 + i] = name[i] }
+    pos = at + 1 + name.len
+    out[pos] = value.len >> 8
+    out[pos + 1] = value.len & 255
+    for i in 0..value.len { out[pos + 2 + i] = value[i] }
+    return end
+}
+
+fn same(a: u8[], an: u64, b: u8[], bn: u64) -> bool {
+    if an != bn || an > a.len || bn > b.len { return false }
+    for i in 0..an {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// Decode a hex block and compare the result with the expected fields.
+fn decodes(block: string, expected: u8[], want: u64) -> bool {
+    input = bytes(512)
+    n = unhex(block, mut input)
+    output = bytes(1024)
+    got = hpack.decode(input, n, mut output)
+    return got != 0 && same(output, got, expected, want)
+}
+
+fn rejected(block: string) -> bool {
+    input = bytes(512)
+    n = unhex(block, mut input)
+    output = bytes(1024)
+    return hpack.decode(input, n, mut output) == 0
+}
+
+fn requestFields(mut out: u8[]) -> u64 {
+    at = putField(mut out, 0, ":method", "GET")
+    at = putField(mut out, at, ":scheme", "http")
+    at = putField(mut out, at, ":path", "/")
+    return putField(mut out, at, ":authority", "www.example.com")
+}
+
+fn rfcVectors() {
+    expected = bytes(256)
+    want = requestFields(mut expected)
+    if want != 64 { fail("expected request size") }
+    if !decodes("828684410f7777772e6578616d706c652e636f6d", expected, want) { fail("RFC 7541 C.3.1") }
+    if !decodes("828684418cf1e3c2e5f23a6ba0ab90f4ff", expected, want) { fail("RFC 7541 C.4.1") }
+    // The encoder sends :authority as a literal without indexing.
+    block = bytes(256)
+    size = hpack.encode(expected, want, mut block)
+    wire = bytes(256)
+    wireCount = unhex("828684010f7777772e6578616d706c652e636f6d", mut wire)
+    if !same(block, size, wire, wireCount) { fail("encode C.3.1 fields") }
+}
+
+fn literalForms() {
+    expected = bytes(256)
+    want = putField(mut expected, 0, "custom-key", "custom-header")
+    if !decodes("400a637573746f6d2d6b65790d637573746f6d2d686561646572", expected, want) { fail("RFC 7541 C.2.1") }
+    want = putField(mut expected, 0, ":path", "/sample/path")
+    if !decodes("040c2f73616d706c652f70617468", expected, want) { fail("RFC 7541 C.2.2") }
+    want = putField(mut expected, 0, "password", "secret")
+    if !decodes("100870617373776f726406736563726574", expected, want) { fail("RFC 7541 C.2.3") }
+    want = putField(mut expected, 0, "user-agent", "vela")
+    if !decodes("1f2b0476656c61", expected, want) { fail("never-indexed static name 58") }
+    want = putField(mut expected, 0, "www-authenticate", "")
+    if !decodes("bd", expected, want) { fail("static index 61") }
+    want = putField(mut expected, 0, ":method", "GET")
+    if !decodes("2082", expected, want) { fail("size update to zero") }
+}
+
+fn roundTrip() {
+    flat = bytes(256)
+    at = putField(mut flat, 0, ":method", "GET")
+    at = putField(mut flat, at, ":path", "/api")
+    at = putField(mut flat, at, "x-custom", "yes")
+    at = putField(mut flat, at, "user-agent", "vela")
+    n = putField(mut flat, at, ":status", "200")
+    block = bytes(256)
+    size = hpack.encode(flat, n, mut block)
+    expected = bytes(256)
+    want = unhex("82 04042f617069 0008782d637573746f6d03796573 0f2b0476656c61 88", mut expected)
+    if !same(block, size, expected, want) { fail("encoded field block") }
+    output = bytes(256)
+    got = hpack.decode(block, size, mut output)
+    if !same(output, got, flat, n) { fail("encode and decode round trip") }
+    small = bytes(16)
+    if hpack.encode(flat, n, mut small) != 0 { fail("encode into a small buffer accepted") }
+    if hpack.encode(flat, n - 1, mut block) != 0 { fail("truncated flattened field accepted") }
+}
+
+fn longStrings() {
+    // 300 = 127 + 173 needs two continuation bytes: 7f ad 01.
+    flat = bytes(512)
+    at = putField(mut flat, 0, "x-long", "")
+    flat[at - 2] = 1
+    flat[at - 1] = 44
+    for i in 0..300 { flat[at + i] = 'a' }
+    n = at + 300
+    block = bytes(512)
+    size = hpack.encode(flat, n, mut block)
+    if size != 311 || block[8] != 127 || block[9] != 173 || block[10] != 1 { fail("long value length") }
+    output = bytes(512)
+    got = hpack.decode(block, size, mut output)
+    if !same(output, got, flat, n) { fail("long value round trip") }
+
+    // A literal name may use 255 bytes (7f 80 01) but not 256 (7f 81 01).
+    input = bytes(512)
+    input[0] = 0
+    input[1] = 127
+    input[2] = 128
+    input[3] = 1
+    for i in 0..255 { input[4 + i] = 'n' }
+    input[259] = 0
+    if hpack.decode(input, 260, mut output) != 258 { fail("255-byte name rejected") }
+    input[2] = 129
+    for i in 0..256 { input[4 + i] = 'n' }
+    input[260] = 0
+    if hpack.decode(input, 261, mut output) != 0 { fail("256-byte name accepted") }
+}
+
+fn rejections() {
+    if !rejected("be") { fail("dynamic index 62 accepted") }
+    if !rejected("80") { fail("index 0 accepted") }
+    if !rejected("7e0161") { fail("dynamic name index 62 accepted") }
+    if !rejected("3fe11f") { fail("size update to 4096 accepted") }
+    if !rejected("21") { fail("size update to 1 accepted") }
+    if !rejected("8220") { fail("size update after a field accepted") }
+    if !rejected("20202082") { fail("accepted three table size updates") }
+    if !rejected("410f7777772e") { fail("truncated string accepted") }
+    if !rejected("418cf1e3c2") { fail("truncated Huffman string accepted") }
+    if !rejected("0401") { fail("truncated value accepted") }
+    if !rejected("40") { fail("missing literal name accepted") }
+    if !rejected("0f") { fail("truncated integer accepted") }
+    if !rejected("007fffffffff7f") { fail("overflowing length accepted") }
+}
+
+fn smallOutput() {
+    input = bytes(64)
+    n = unhex("828684410f7777772e6578616d706c652e636f6d", mut input)
+    exact = bytes(64)
+    if hpack.decode(input, n, mut exact) != 64 { fail("exact output buffer rejected") }
+    small = bytes(63)
+    if hpack.decode(input, n, mut small) != 0 { fail("short output buffer accepted") }
+    if hpack.decode(input, 65, mut exact) != 0 { fail("length beyond input accepted") }
+    if hpack.lengthPrefix(mut exact, 0, 0, 0) != 0 { fail("invalid length width") }
+    if hpack.putInt(mut exact, 0, 9, 0, 300) != 0 { fail("oversized prefix") }
+    if hpack.putInt(mut exact, 0, 7, 1, 0) != 0 { fail("flags overlap prefix") }
+}

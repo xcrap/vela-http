@@ -1,0 +1,182 @@
+// Deterministic AES-128-GCM records produced independently by OpenSSL.
+// These zero-key test fixtures are never used by a negotiated connection.
+import tlsio
+import sock
+import linuxsys
+
+fn record(mut traffic: u8[], expected: u8[]) {
+    plain = [0, 255, 1, 2, 0]
+    wire = bytes(26)
+    n = tlsio.seal(mut traffic, 23, mut plain, 4, mut wire)
+    if n != 26 || wire[0] != 23 || wire[1] != 3 || wire[2] != 3 ||
+        wire[3] != 0 || wire[4] != 21 { fail("record header") }
+    for i in 0..21 {
+        if wire[i + 5] != expected[i] { fail("TLS GCM vector") }
+    }
+}
+
+fn recordVectors() {
+    tx = bytes(36)
+    rx = bytes(36)
+    first = [3, 119, 219, 204, 119, 183, 55, 135, 25, 107, 225, 126, 186, 86, 111, 255, 7, 8, 103, 73, 32]
+    second = [110, 254, 216, 50, 16, 186, 236, 0, 236, 160, 60, 130, 209, 144, 20, 244, 183, 30, 30, 199, 175]
+    record(mut tx, first)
+    record(mut tx, second)
+    plain = bytes(64)
+    header = [23, 3, 3, 0, 21]
+    frame = tlsio.decrypt(mut rx, header, first, mut plain)
+    if frame.kind != 23 || frame.size != 4 || plain[0] != 0 || plain[1] != 255 { fail("first record") }
+    frame = tlsio.decrypt(mut rx, header, second, mut plain)
+    if frame.kind != 23 || frame.size != 4 { fail("second record") }
+    padded = [208, 21, 32, 140, 115, 93, 246, 172, 50, 130, 16, 194, 170, 131, 193, 14, 209, 221, 25, 192, 72, 75, 184, 255]
+    header[4] = 24
+    frame = tlsio.decrypt(mut rx, header, padded, mut plain)
+    if frame.kind != 23 || frame.size != 3 || plain[2] != 0 { fail("strip padding only after type") }
+    zeros = [131, 136, 51, 100, 183, 157, 192, 133, 206, 76, 77, 253, 112, 148, 199, 190, 55, 123, 182, 85]
+    header[4] = 20
+    frame = tlsio.decrypt(mut rx, header, zeros, mut plain)
+    if frame.kind != 0 || frame.size != 10 { fail("missing inner type") }
+    header[4] = 21
+    frame = tlsio.decrypt(mut rx, header, first, mut plain)
+    if frame.kind != 0 || frame.size != 20 { fail("wrong sequence") }
+    oversized = heap(16402)
+    output = heap(16386)
+    header[3] = 64
+    header[4] = 18
+    frame = tlsio.decrypt(mut rx, header, oversized, mut output)
+    if frame.kind != 0 || frame.size != 22 { fail("oversize inner plaintext") }
+    sock.pack(mut tx, 28, 16777216, 8)
+    full = bytes(26)
+    if tlsio.seal(mut tx, 23, mut plain, 4, mut full) != 0 { fail("epoch limit") }
+}
+
+fn messages() {
+    pending = bytes(64)
+    first = [4, 0, 0, 14, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 13, 0, 0, 24, 0]
+    second = [0, 1, 1]
+    result = tlsio.postHandshake(false, first, first.len, mut pending, 0)
+    if result.used != 2 || result.change != 0 { fail("ticket followed by fragmented KeyUpdate") }
+    result = tlsio.postHandshake(false, second, second.len, mut pending, result.used)
+    if result.used != 0 || result.change != 2 { fail("KeyUpdate request") }
+    result = tlsio.postHandshake(true, first, first.len, mut pending, 0)
+    if result.change != 3 { fail("ticket sent to server") }
+    trailing = [24, 0, 0, 1, 0, 4]
+    result = tlsio.postHandshake(false, trailing, trailing.len, mut pending, 0)
+    if result.change != 3 { fail("key change must end record") }
+}
+
+fn fragmentedHello() {
+    pair = bytes(8)
+    if linuxsys.osSocketPair(mut pair) != 0 { fail("fragment socketpair") }
+    endpoints = sock.unpack(pair, 0)
+    peer = endpoints & 4294967295
+    fd = endpoints >> 32
+    // Split the 24-bit handshake length across two plaintext records.
+    wire = [22, 3, 1, 0, 2, 1, 0, 22, 3, 3, 0, 4, 0, 2, 33, 99]
+    msg = bytes(8)
+    ccs = [20, 3, 3, 0, 1, 1]
+    for i in 0..2 {
+        if sock.send(peer, ccs, 0, ccs.len, 3000) != ccs.len { fail("compatibility CCS") }
+    }
+    if sock.send(peer, wire, 0, wire.len, 3000) != wire.len ||
+        tlsio.readHello(fd, sock.now() + 3000, true, mut msg) != 6 ||
+        msg[0] != 1 || msg[4] != 33 || msg[5] != 99 { fail("fragmented Hello") }
+    wire[13] = 1
+    if sock.send(peer, wire, 0, wire.len, 3000) != wire.len ||
+        tlsio.readHello(fd, sock.now() + 3000, false, mut msg) != 0 { fail("extra data at key change") }
+    sock.close(peer)
+    sock.close(fd)
+}
+
+fn readFrame(fd: u64, mut rx: u8[], mut plain: u8[]) -> tlsio.Frame {
+    header = bytes(5)
+    wire = bytes(64)
+    until = sock.now() + 3000
+    if !tlsio.exact(fd, until, mut header, 5) ||
+        !tlsio.exact(fd, until, mut wire, tlsio.be16(header, 3)) { fail("read test record") }
+    return tlsio.decrypt(mut rx, header, wire, mut plain)
+}
+
+// Exercise the actual fork and socketpair path after the key schedule.
+// 0 local EOF first, 1 peer half-close, 2 truncation, 3 bad tag, 4 duplex.
+// Broken writes after an authenticated peer close (5 alert, 6 data),
+// or without a peer close (7 alert).
+fn channel(mode: u64) {
+    pair = bytes(8)
+    if linuxsys.osSocketPair(mut pair) != 0 { fail("test socketpair") }
+    endpoints = sock.unpack(pair, 0)
+    peer = endpoints & 4294967295
+    fd = endpoints >> 32
+    state = heap(131072)
+    rx = bytes(36)
+    tx = bytes(36)
+    tx[0] = 1
+    link = tlsio.startRelay(fd, true, mut state, mut rx, mut tx)
+    if link.fd == ~0 { fail("start relay") }
+    plain = bytes(64)
+    wire = bytes(64)
+    if mode == 2 || mode == 3 {
+        if mode == 2 {
+            linuxsys.osShutdown(peer, 1)
+        } else {
+            n = tlsio.seal(mut rx, 23, mut plain, 4, mut wire)
+            wire[n - 1] = wire[n - 1] ^ 1
+            if sock.send(peer, wire, 0, n, 3000) != n { fail("test record write") }
+        }
+        if sock.read(link.fd, mut plain, 0, 1, 3000) != 0 { fail("expected EOF on relay failure") }
+        if tlsio.finish(link) { fail("accepted a truncated or unauthenticated record") }
+        if mode == 3 {
+            frame = readFrame(peer, mut tx, mut plain)
+            if frame.kind != 21 || plain[0] != 2 || plain[1] != 20 { fail("expected bad_record_mac alert") }
+        }
+    } else {
+        if mode == 1 || mode == 5 || mode == 6 {
+            plain[0] = 1
+            plain[1] = 0
+            n = tlsio.seal(mut rx, 21, mut plain, 2, mut wire)
+            if sock.send(peer, wire, 0, n, 3000) != n ||
+                sock.read(link.fd, mut plain, 0, 1, 3000) != 0 { fail("peer close_notify") }
+        }
+        // Force a broken write on the transport shared with the relay.
+        if mode >= 5 && linuxsys.osShutdown(fd, 1) != 0 { fail("force broken send") }
+        if mode == 4 {
+            plain[0] = 9
+            n = tlsio.seal(mut rx, 23, mut plain, 1, mut wire)
+            if sock.send(peer, wire, 0, 2, 3000) != 2 { fail("partial header") }
+            if sock.send(link.fd, plain, 0, 1, 3000) != 1 { fail("duplex write") }
+            frame = readFrame(peer, mut tx, mut plain)
+            if frame.kind != 23 || frame.size != 1 || plain[0] != 9 { fail("stalled behind partial header") }
+            if sock.send(peer, wire, 2, n - 2, 3000) != n - 2 ||
+                sock.read(link.fd, mut plain, 0, 1, 3000) != 1 || plain[0] != 9 { fail("duplex read") }
+        }
+        response = [0, 255, 65]
+        if mode >= 5 {
+            if mode == 6 && sock.send(link.fd, response, 0, 3, 3000) != 3 { fail("queue final application data") }
+            if tlsio.finish(link) != (mode == 5) { fail("distinguish close_notify from application write failure") }
+            sock.close(peer)
+            sock.close(fd)
+            return
+        }
+        if sock.send(link.fd, response, 0, 3, 3000) != 3 || !tlsio.finish(link) { fail("drain and finish") }
+        frame = readFrame(peer, mut tx, mut plain)
+        if frame.kind != 23 || frame.size != 3 || plain[1] != 255 { fail("response after half-close") }
+        frame = readFrame(peer, mut tx, mut plain)
+        if frame.kind != 21 || frame.size != 2 || plain[1] != 0 { fail("worker close_notify") }
+    }
+    sock.close(peer)
+    sock.close(fd)
+}
+
+fn main() {
+    recordVectors()
+    messages()
+    fragmentedHello()
+    channel(0)
+    channel(1)
+    channel(2)
+    channel(3)
+    channel(4)
+    channel(5)
+    channel(6)
+    channel(7)
+}

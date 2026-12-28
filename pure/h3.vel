@@ -1,0 +1,342 @@
+// HTTP/3 framing (RFC 9114 section 7) and QUIC variable-length integers
+// (RFC 9000 section 16). This is the frame layer only. It reads and writes
+// frame bytes and checks frame order on one control or request stream.
+// The caller supplies ordered bytes from a QUIC stream. The codec does
+// not own packets, stream identifiers, flow control, loss recovery or TLS.
+import qpack
+import qtable
+//
+// Each input is a borrowed u8[] with an explicit byte count n. Reads stop
+// at the smaller of n and the buffer length. Writers check for room first
+// and leave the output untouched when they fail.
+//
+// Frame types: DATA 0x00, HEADERS 0x01, CANCEL_PUSH 0x03, SETTINGS 0x04,
+// PUSH_PROMISE 0x05, GOAWAY 0x07 and MAX_PUSH_ID 0x0d. The HTTP/2 types
+// 0x02, 0x06, 0x08 and 0x09 are reserved and always invalid. Types
+// 0x1f * k + 0x21 are grease and, like any other unknown type, carry no
+// meaning.
+fn frame_data() -> u64 {
+    return 0
+}
+
+fn frame_headers() -> u64 {
+    return 1
+}
+
+fn frame_cancel_push() -> u64 {
+    return 3
+}
+
+fn frame_settings() -> u64 {
+    return 4
+}
+
+fn frame_push_promise() -> u64 {
+    return 5
+}
+
+fn frame_goaway() -> u64 {
+    return 7
+}
+
+fn frame_max_push_id() -> u64 {
+    return 13 // 0x0d
+}
+
+fn reserved_type(frame_type: u64) -> bool {
+    return frame_type == 2 || frame_type == 6 || frame_type == 8 || frame_type == 9
+}
+
+// A decoded integer and the bytes it used. Size zero means truncated.
+struct VarintField {
+    value: u64
+    size: u64
+}
+
+// Bytes that may be read: the smaller of the claimed count and capacity.
+fn readable(input: u8[], n: u64) -> u64 {
+    if n > input.len { return input.len }
+    return n
+}
+
+// The top two bits of the first byte select 1, 2, 4 or 8 bytes. Longer
+// than minimal encodings are valid input.
+fn varint_field(input: u8[], n: u64, pos: u64) -> VarintField {
+    limit = readable(input, n)
+    if pos >= limit { return VarintField(0, 0) }
+    first = input[pos]
+    size = 1 << (first >> 6)
+    if size > limit - pos { return VarintField(0, 0) }
+    value = first & 63
+    for i in 1..size {
+        value = (value << 8) | input[pos + i]
+    }
+    return VarintField(value, size)
+}
+
+// Return the bytes consumed (1, 2, 4 or 8) and store the value in info[0].
+// Return 0 when the integer is truncated or info has no slot.
+fn varint_read(input: u8[], n: u64, pos: u64, mut info: u64[]) -> u64 {
+    field = varint_field(input, n, pos)
+    if field.size == 0 || info.len < 1 { return 0 }
+    info[0] = field.value
+    return field.size
+}
+
+// Two-bit length code of the minimal encoding, or 4 for values of 2^62
+// and above, which have no encoding.
+fn varint_code(value: u64) -> u64 {
+    if value < 64 { return 0 }
+    if value < 16_384 { return 1 }
+    if value < 1_073_741_824 { return 2 }
+    if value < 4_611_686_018_427_387_904 { return 3 }
+    return 4
+}
+
+// Minimal encoded size in bytes, or 0 when the value is at least 2^62.
+fn varint_size(value: u64) -> u64 {
+    code = varint_code(value)
+    if code > 3 { return 0 }
+    return 1 << code
+}
+
+// Write the minimal encoding at output[pos] and return its size. Return 0
+// without writing when the value is at least 2^62 or there is no room.
+fn varint_write(value: u64, mut output: u8[], pos: u64) -> u64 {
+    code = varint_code(value)
+    if code > 3 { return 0 }
+    size = 1 << code
+    if pos > output.len || size > output.len - pos { return 0 }
+    for i in 0..size {
+        output[pos + i] = (value >> ((size - 1 - i) * 8)) & 255
+    }
+    output[pos] = output[pos] | (code << 6)
+    return size
+}
+
+// True when varints exactly fill input[start..stop]: a single integer, or
+// for SETTINGS any number of identifier and value pairs.
+fn varints_fill(input: u8[], start: u64, stop: u64, pairs: bool) -> bool {
+    if start > stop || stop > input.len { return false }
+    pos = start
+    count = 0
+    while pos < stop {
+        field = varint_field(input, stop, pos)
+        if field.size == 0 { return false }
+        pos = pos + field.size
+        count = count + 1
+    }
+    if pairs { return (count % 2) == 0 }
+    return count == 1
+}
+
+// Parse the frame at the start of input[0..n]. Return 1 when it is
+// complete, 0 when its header or payload is incomplete, and 2 when it is
+// invalid or info has fewer than four slots. Once the header is complete,
+// info holds the type, payload offset, payload length and total length, so
+// an incomplete frame still reports how many bytes it needs. SETTINGS
+// identifiers are checked separately by settings_parse.
+fn frame_parse(input: u8[], n: u64, mut info: u64[]) -> u64 {
+    if info.len < 4 { return 2 }
+    kind = varint_field(input, n, 0)
+    if kind.size == 0 { return 0 }
+    if reserved_type(kind.value) { return 2 }
+    length = varint_field(input, n, kind.size)
+    if length.size == 0 { return 0 }
+    offset = kind.size + length.size
+    total = offset + length.value
+    if total < offset { return 2 } // The length wrapped past 2^64.
+    frame_type = kind.value
+    info[0] = frame_type
+    info[1] = offset
+    info[2] = length.value
+    info[3] = total
+    // These payloads hold exactly one varint, so reject a bad length early.
+    single = frame_type == frame_goaway() || frame_type == frame_cancel_push() ||
+        frame_type == frame_max_push_id()
+    if single && length.value != 1 && length.value != 2 &&
+        length.value != 4 && length.value != 8 { return 2 }
+    if total > readable(input, n) { return 0 }
+    if single && !varints_fill(input, offset, total, false) { return 2 }
+    if frame_type == frame_settings() && !varints_fill(input, offset, total, true) { return 2 }
+    return 1
+}
+
+// Write the type, the payload length and the first plen payload bytes at
+// output[0]. Return the total, or 0 for a reserved or unencodable type,
+// plen beyond the payload, or too little room. Nothing is written then.
+fn frame_write(frame_type: u64, payload: u8[], plen: u64, mut output: u8[]) -> u64 {
+    head = varint_size(frame_type)
+    size = varint_size(plen)
+    if reserved_type(frame_type) || head == 0 || size == 0 || plen > payload.len { return 0 }
+    if (frame_type == frame_goaway() || frame_type == frame_cancel_push() ||
+        frame_type == frame_max_push_id()) && !varints_fill(payload, 0, plen, false) { return 0 }
+    if frame_type == frame_settings() && !varints_fill(payload, 0, plen, true) { return 0 }
+    pos = head + size
+    if pos > output.len || plen > output.len - pos { return 0 }
+    varint_write(frame_type, mut output, 0)
+    varint_write(plen, mut output, head)
+    for i in 0..plen {
+        output[pos + i] = payload[i]
+    }
+    return pos + plen
+}
+
+// Wrap a nonempty, flattened field list in a HEADERS frame. Limit the
+// encoded QPACK section to 8192 bytes and leave the destination untouched
+// on failure. As with frame_write, a zero result signals failure.
+fn headers_write(fields: u8[], n: u64, mut output: u8[]) -> u64 {
+    if n == 0 { return 0 }
+    block = bytes(8192)
+    size = qpack.encode(fields, n, mut block)
+    if size == 0 { return 0 }
+    return frame_write(frame_headers(), block, size, mut output)
+}
+
+// Decode the first complete, nonempty HEADERS section. info[3] tells the
+// caller where the next frame begins. Zero means no usable field list.
+fn headers_read(input: u8[], n: u64, mut info: u64[], mut output: u8[]) -> u64 {
+    if n > input.len || frame_parse(input, n, mut info) != 1 ||
+        info[0] != frame_headers() || info[2] > 8192 { return 0 }
+    return qpack.decodeRange(input, info[1], info[3], mut output)
+}
+
+// Read a SETTINGS payload in input[start..stop]. Return 1 and store
+// QPACK_MAX_TABLE_CAPACITY (0x01), MAX_FIELD_SECTION_SIZE (0x06),
+// QPACK_BLOCKED_STREAMS (0x07) and ENABLE_CONNECT_PROTOCOL (0x08) in
+// info[0..4]. Absent settings take 0, 2^62 - 1 (unlimited), 0 and 0.
+// If supplied, info[4] records the identifiers explicitly present, with
+// bit i corresponding to info[i]. Resumption must distinguish omissions.
+// Unknown and grease identifiers are ignored. Return 2 and leave info
+// unchanged for an HTTP/2-only identifier, a repeated known identifier,
+// ENABLE_CONNECT_PROTOCOL other than 0 or 1, or a pair crossing stop.
+fn settings_parse(input: u8[], start: u64, stop: u64, mut info: u64[]) -> u64 {
+    if info.len < 4 || start > stop || stop > input.len { return 2 }
+    capacity = 0
+    field_size = 4_611_686_018_427_387_903
+    blocked = 0
+    connect = 0
+    seen = 0
+    pos = start
+    while pos < stop {
+        key = varint_field(input, stop, pos)
+        if key.size == 0 { return 2 }
+        pos = pos + key.size
+        setting = varint_field(input, stop, pos)
+        if setting.size == 0 { return 2 }
+        pos = pos + setting.size
+        id = key.value
+        value = setting.value
+        bit = 0
+        if id == 0 || (id >= 2 && id <= 5) {
+            return 2 // HTTP/2-only identifiers 0x00 and 0x02 through 0x05.
+        } else if id == 1 {
+            bit = 1
+            capacity = value
+        } else if id == 6 {
+            bit = 2
+            field_size = value
+        } else if id == 7 {
+            bit = 4
+            blocked = value
+        } else if id == 8 {
+            if value > 1 { return 2 }
+            bit = 8
+            connect = value
+        }
+        if (seen & bit) != 0 { return 2 }
+        seen = seen | bit
+    }
+    info[0] = capacity
+    info[1] = field_size
+    info[2] = blocked
+    info[3] = connect
+    if info.len > 4 { info[4] = seen }
+    return 1
+}
+
+// A connection can have at most 16 open request streams. Advertise the
+// matching blocked-stream count and a 4096-byte receive table.
+fn settings_write(max_field_section: u64, mut output: u8[]) -> u64 {
+    payload = bytes(16)
+    payload[0] = 1 // QPACK_MAX_TABLE_CAPACITY
+    if varint_write(qtable.capacity(), mut payload, 1) != 2 { return 0 }
+    payload[3] = 7 // QPACK_BLOCKED_STREAMS
+    payload[4] = 16
+    payload[5] = 6 // MAX_FIELD_SECTION_SIZE
+    size = varint_write(max_field_section, mut payload, 6)
+    if size == 0 { return 0 }
+    return frame_write(frame_settings(), payload, 6 + size, mut output)
+}
+
+// Control stream order. State 0 waits for SETTINGS, 1 is ready and 99 is
+// a connection error. SETTINGS comes first and only once. DATA, HEADERS
+// and PUSH_PROMISE never belong here. CANCEL_PUSH, GOAWAY, MAX_PUSH_ID
+// and unknown or grease types are accepted after SETTINGS.
+fn control_next(state: u64, frame_type: u64) -> u64 {
+    if (state != 0 && state != 1) || reserved_type(frame_type) { return 99 }
+    if state == 0 {
+        if frame_type == frame_settings() { return 1 }
+        return 99
+    }
+    if frame_type == frame_settings() || frame_type == frame_data() ||
+        frame_type == frame_headers() || frame_type == frame_push_promise() { return 99 }
+    return 1
+}
+
+// Request stream order. States: 0 start, 1 after HEADERS, 2 after DATA,
+// 3 after trailing HEADERS and 99 error. One HEADERS frame opens the
+// message, DATA may repeat and an optional second HEADERS carries the
+// trailers, after which neither DATA nor HEADERS may follow. Control
+// frames are errors. PUSH_PROMISE (server to client only) and unknown
+// types leave the state unchanged. Fields are not decoded here, so a
+// client that reads an interim 1xx response resets its state to 0.
+fn request_next(state: u64, frame_type: u64) -> u64 {
+    if state > 3 || reserved_type(frame_type) { return 99 }
+    if frame_type == frame_settings() || frame_type == frame_goaway() ||
+        frame_type == frame_max_push_id() || frame_type == frame_cancel_push() { return 99 }
+    if frame_type == frame_headers() {
+        if state == 0 { return 1 }
+        if state == 3 { return 99 }
+        return 3
+    }
+    if frame_type == frame_data() {
+        if state == 1 || state == 2 { return 2 }
+        return 99
+    }
+    return state
+}
+
+// Decode one HEADERS frame at a stream offset. Save the original end
+// offset separately because the decoded fields can be larger than their
+// compressed representation. Keep the stream pending when encoder bytes
+// have not yet arrived. A completed field section is acknowledged once.
+struct DecodedHead {
+    end: u64
+    size: u64
+    blocked: bool
+}
+
+fn readSection(mut table: u8[], stream: u64, input: u8[], start: u64, stop: u64,
+    mut fields: u8[]) -> DecodedHead {
+    bad = DecodedHead(~0, 0, false)
+    incomplete = DecodedHead(start, 0, false)
+    if start > stop || stop > input.len { return bad }
+    kind = varint_field(input, stop, start)
+    if kind.size == 0 { return incomplete }
+    if kind.value != frame_headers() { return bad }
+    length = varint_field(input, stop, start + kind.size)
+    if length.size == 0 { return incomplete }
+    pos = start + kind.size + length.size
+    if length.value > 8192 || length.value < 2 { return bad }
+    if length.value > stop - pos { return incomplete }
+    end = pos + length.value
+    used = qpack.section(table, input, pos, end, mut fields)
+    if used == ~0 { return DecodedHead(start, 0, true) }
+    if used == 0 { return bad }
+    if input[pos] != 0 {
+        need = qpack.requiredCount(table, input, pos, end)
+        if !qtable.queue(mut table, stream, need) { return bad }
+    }
+    return DecodedHead(end, used, false)
+}

@@ -1,0 +1,277 @@
+// Transfers are owned by the current worker. Slots retain immutable copies
+// of submitted entities, including the bytes used to replay a request.
+//
+// kind 3: 0 mode, 1 protocol, 2 proxy mode, 3 connect budget, 4 deadline,
+// 5 redirects left, 6 retries left, 7 backoff, 8 attempts, 9 session,
+// 10 phase (0 queued, 1 sent, 2 streaming, 3 complete, 4 failed),
+// 11 descriptor, 12 TLS relay, 13 body offset, 14 expected resume total.
+// 27 and 28 hold the outer TLS descriptor and PID for nested HTTPS.
+// 29 records early acceptance, 30 a mandatory non-early 425 retry.
+// Text/blob: 0 method, 1 URL, 2 fields, 3 upload, 4 proxy, 5 CA,
+// 6 certificate, 7 key, 8 validator, 9 destination, 10 error,
+// 11 response head, 12 response entity, 13 original file prefix, 15 file identity.
+// kind 4: 0 borrowers, 1 cached fd + 1. Text 1 origin, 15 cookies.
+fn maxPathBytes() -> u64 { return 4096 }
+
+fn supportsVersion(protocol: string) -> bool {
+    return protocol == "HTTP/1.1" || protocol == "HTTP/2" || protocol == "HTTP/3"
+}
+
+fn hcReserve(kind: u64) -> u64 {
+    count = 0
+    for i in 0..4096 {
+        if slotAt(i, kind) != 0 { count = count + 1 }
+        if count == 32 { return 0 }
+    }
+    return slotNew(kind)
+}
+
+fn session() -> Result {
+    id = hcReserve(4)
+    if id == 0 { return failure("too many HTTP sessions") }
+    return success(text(id))
+}
+
+fn clearCookies(handle: string) -> Result {
+    id = slotID(handle, "", 4)
+    if id == 0 || slotGet(id, 0) != 0 { return failure("invalid or busy HTTP session") }
+    hcForgetTicket(id)
+    slotPut(id, 15, "")
+    slotPut(id, 2, "")
+    slotPut(id, 3, "")
+    slotPut(id, 4, "")
+    return success("")
+}
+
+fn closeSession(handle: string) -> Result {
+    id = slotID(handle, "", 4)
+    if id == 0 || slotGet(id, 0) != 0 { return failure("invalid or busy HTTP session") }
+    sock.close(slotGet(id, 1) - 1)
+    slotFree(id)
+    return success("")
+}
+
+fn hcChannel(id: u64) -> tlsio.Channel {
+    return tlsio.Channel(slotGet(id, 11), slotGet(id, 12))
+}
+
+fn hcDetach(id: u64) -> bool {
+    // Cancellation or a failed attempt has nothing left to flush.
+    return hcReleaseConnection(id, false, 0)
+}
+
+fn hcDetachResponse(id: u64, complete: bool) -> bool {
+    return hcReleaseConnection(id, complete, slotGet(id, 4))
+}
+
+fn hcReleaseConnection(id: u64, complete: bool, until: u64) -> bool {
+    if slotGet(id, 24) != 0 { return hcReap(id, complete) }
+    phase = slotGet(id, 10)
+    if phase == 1 || phase == 2 {
+        ch = hcChannel(id)
+        slotSet(id, 10, 0)
+        if ch.pid != 0 && slotText(id, 4) != "" {
+            deadline = until
+            ok = hcProxyFinish(ch, complete, deadline)
+            if slotGet(id, 28) == 0 { return ok }
+            outer = tlsio.Channel(slotGet(id, 27), slotGet(id, 28))
+            slotSet(id, 27, 0)
+            slotSet(id, 28, 0)
+            if !ok { deadline = 0 }
+            return hcProxyFinish(outer, complete, deadline) && ok
+        }
+        if ch.pid != 0 { return tlsio.finishMessage(ch, complete) }
+        return hcClose(ch)
+    }
+    return true
+}
+
+fn hcDispose(id: u64) {
+    hcDetach(id)
+    jar = slotGet(id, 9)
+    if jar != 0 { slotSet(jar, 0, slotGet(jar, 0) - 1) }
+    slotFree(id)
+}
+
+fn cancel(handle: string) -> Result {
+    id = slotID(handle, "", 3)
+    if id == 0 { return failure("invalid HTTP transfer") }
+    hcDispose(id)
+    return success("")
+}
+
+fn hcQueue(method: string, url: string, fields: string, body: u8[], session: string, output: string,
+    plan: ClientSettings, budget: ClientBudget) -> Result {
+    origin = hostURL(url)?
+    secureProxy = false
+    if plan.proxy != "" {
+        proxy = hostURL(plan.proxy)?
+        secureProxy = proxy.secure
+    }
+    if output.len >= maxPathBytes() { return failure("invalid HTTP output path") }
+    jar = 0
+    if session != "" {
+        jar = slotID(session, "", 4)
+        if jar == 0 { return failure("invalid HTTP session") }
+    }
+    // Retain a matched snapshot. File rotation must not mix a new trust
+    // anchor or client identity with cookies from an existing session.
+    empty = heap(0)
+    trust = freeze(empty)
+    certificate = trust
+    seed = trust
+    if origin.secure || secureProxy { trust = hostPin(plan.ca)? }
+    if plan.cert != "" {
+        certificate = hostBundle(plan.cert, true)?
+        seed = hostSeed(plan.key)?
+        if !tls.keyMatches(seed, certificate, certificate.len) {
+            return failure("mismatched or unsupported TLS client identity")
+        }
+    }
+    id = hcReserve(3)
+    if id == 0 { return failure("too many HTTP transfers, wait or cancel one first") }
+    if output != "" {
+        stamp = hcDestination(output)
+        if !stamp.ok {
+            slotFree(id)
+            return failure(stamp.error)
+        }
+        slotSave(id, 15, stamp.value)
+    }
+    if plan.etag != "" {
+        prefix = readPath(output, 1_073_741_823)
+        if !prefix.ok {
+            slotFree(id)
+            return failure(prefix.error)
+        }
+        original = prefix.value
+        if original.len == 0 {
+            slotFree(id)
+            return failure("expected a regular, nonempty HTTP download prefix below 1 GiB")
+        }
+        slotSave(id, 13, original)
+    }
+    if jar != 0 {
+        identity = slotText(jar, 2)
+        oldTrust = slotBlob(jar, 3)
+        oldCertificate = slotBlob(jar, 4)
+        if identity != "" && (oldTrust != trust || oldCertificate != certificate) {
+            slotFree(id)
+            return failure("TLS identity changed, use a separate HTTP session or clear cookies")
+        }
+        slotPut(jar, 2, "bound")
+        slotSave(jar, 3, trust)
+        slotSave(jar, 4, certificate)
+        slotSet(jar, 0, slotGet(jar, 0) + 1)
+    }
+    slotSet(id, 0, plan.mode)
+    if plan.protocol == "HTTP/1.1" { slotSet(id, 1, 11) }
+    if plan.protocol == "HTTP/2" { slotSet(id, 1, 20) }
+    if plan.protocol == "HTTP/3" { slotSet(id, 1, 30) }
+    slotSet(id, 2, plan.proxyMode)
+    slotSet(id, 3, budget.connectMs)
+    slotSet(id, 4, sock.now() + budget.timeoutMs)
+    slotSet(id, 5, budget.redirects)
+    slotSet(id, 6, budget.retries)
+    slotSet(id, 7, budget.backoff)
+    slotSet(id, 9, jar)
+    slotPut(id, 0, method)
+    slotPut(id, 1, url)
+    slotPut(id, 2, fields)
+    slotSave(id, 3, body)
+    slotPut(id, 4, plan.proxy)
+    timed = trustUntil(trust, slotGet(id, 4))
+    slotSave(id, 5, timed)
+    slotSave(id, 6, certificate)
+    slotSave(id, 7, seed)
+    slotPut(id, 8, plan.etag)
+    slotPut(id, 9, output)
+    return success(text(id))
+}
+
+fn queueBytesNative(method: string, url: string, fields: string, data: u8[], session: string,
+    output: string, mode: u64, protocol: string, proxy: string, proxyMode: u64,
+    ca: string, cert: string, key: string, etag: string, connectMs: u64, timeoutMs: u64,
+    redirects: u64, retries: u64, backoff: u64) -> Result {
+    if data.len > 16_777_216 { return failure("HTTP request exceeds 16 MiB") }
+    plan = ClientSettings(mode, protocol, proxy, proxyMode, ca, cert, key, etag)
+    budget = ClientBudget(connectMs, timeoutMs, redirects, retries, backoff)
+    return hcQueue(method, url, fields, data, session, output, plan, budget)
+}
+
+fn queueNative(method: string, url: string, fields: string, body: string, kind: string,
+    session: string, output: string, mode: u64, protocol: string, proxy: string,
+    proxyMode: u64, ca: string, cert: string, key: string, etag: string, connectMs: u64,
+    timeoutMs: u64, redirects: u64, retries: u64, backoff: u64, spans: u64[]) -> Result {
+    plan = ClientSettings(mode, protocol, proxy, proxyMode, ca, cert, key, etag)
+    budget = ClientBudget(connectMs, timeoutMs, redirects, retries, backoff)
+    if kind == "upload" {
+        file = readPath(body, 1_073_741_824)?
+        return hcQueue(method, url, fields, file, session, output, plan, budget)
+    }
+    if kind == "multipart" {
+        boundary = hcBoundary()?
+        content = hcMultipart(body, spans, boundary)?
+        headers = hcLines(fields) + "Content-Type: multipart/form-data; boundary=" + boundary
+        return hcQueue(method, url, headers, content, session, output, plan, budget)
+    }
+    data = textBytes(body)?
+    return hcQueue(method, url, fields, data, session, output, plan, budget)
+}
+
+fn binaryJob(handle: string) -> bool {
+    id = slotID(handle, "", 3)
+    return id != 0 && slotGet(id, 0) == 1
+}
+
+fn hcBuffered(handle: string) -> Result<u64> {
+    id = slotID(handle, "", 3)
+    if id == 0 || slotGet(id, 0) == 2 || slotText(id, 9) != "" {
+        return failure("expected a buffered HTTP job")
+    }
+    hcFinish(id)?
+    return success(id)
+}
+
+fn jobHead(handle: string) -> Result {
+    id = hcBuffered(handle)?
+    return success(slotText(id, 11))
+}
+
+fn waitBytes(handle: string) -> Result<Blob> {
+    id = hcBuffered(handle)?
+    data = slotBlob(id, 12)
+    hcDispose(id)
+    return success(data)
+}
+
+fn waitInto(handle: string, mut data: u8[]) -> Result {
+    id = hcBuffered(handle)?
+    body = slotBlob(id, 12)
+    head = slotText(id, 11)
+    hcDispose(id)
+    if !copyBytes(mut data, 0, body, 0, body.len) { return failure("HTTP destination buffer too small") }
+    return success(head + text(body.len))
+}
+
+fn hcResult(id: u64) -> Result {
+    head = slotText(id, 11)
+    if slotText(id, 9) != "" {
+        hcPublish(id)?
+        return success(head)
+    }
+    if slotGet(id, 0) == 2 { return success(head) }
+    data = slotBlob(id, 12)
+    body = bytesText(data)
+    if !body.ok { return failure("expected NUL-free UTF-8 response, use http.sendBinary or a file") }
+    return success(head + body.value)
+}
+
+fn waitNative(handle: string) -> Result {
+    id = slotID(handle, "", 3)
+    if id == 0 { return failure("invalid HTTP transfer") }
+    hcFinish(id)?
+    result = hcResult(id)
+    hcDispose(id)
+    return result
+}

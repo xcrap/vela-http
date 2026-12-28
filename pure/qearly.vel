@@ -1,0 +1,339 @@
+// One optional QUIC 0-RTT GET or HEAD on request stream zero. The server
+// authenticates the binder, consumes the ticket exactly once, verifies
+// client Finished, then processes the staged packet. A rejected offer
+// leaves all HTTP/3 and stream state at its original defaults.
+import linuxsys
+import qpath
+import qpacket
+import tickets
+import helloread
+import tls
+import sock
+import h2
+import h3
+
+// io[3840] opted-in client, [3841] attempted, [3842] accepted,
+// [3843..3845] staged packet length, PN offset and consumed flag,
+// [3846] contiguous post-handshake CRYPTO length, [3847] settings seen,
+// [3848] bytes validated as complete NewSessionTicket messages,
+// [3849] invalid post-handshake CRYPTO.
+// [3856..4025] first candidate packet. [4026..4154] first KiB of
+// CRYPTO, [4154..4170] presence bitmap. [4176..4240] current cache
+// metadata, [4240..4304] previous cache metadata.
+fn stash(mut io: u64[], packet: u8[], n: u64, offset: u64) {
+    if io.len < 4608 || io[10] == 0 || io[3843] != 0 || n > 1350 ||
+        n > packet.len || n < 21 || offset >= n || !qpath.equal(io, 3217, 3221) { return }
+    qpath.pack(mut io, 3856, packet, 0, n)
+    io[3843] = n
+    io[3844] = offset
+}
+
+// Store the limits used by this implementation, never connection IDs,
+// reset tokens or ACK timing from an earlier connection (RFC 9000 §7.4.1).
+fn limits(params: u8[], n: u64, mut cache: u8[]) -> bool {
+    if n > params.len || cache.len != 512 { return false }
+    sock.pack(mut cache, 342 + 8 * 14, 2, 8)
+    sock.pack(mut cache, 342 + 8 * 3, 65527, 8)
+    pos = 0
+    while pos < n {
+        id = h3.varint_field(params, n, pos)
+        pos = pos + id.size
+        bytes = h3.varint_field(params, n, pos)
+        pos = pos + bytes.size
+        if id.size == 0 || bytes.size == 0 || bytes.value > n - pos { return false }
+        k = id.value
+        end = pos + bytes.value
+        if k == 1 || (k >= 3 && k <= 9) || k == 14 {
+            value = h3.varint_field(params, end, pos)
+            if value.size == 0 || value.size != bytes.value { return false }
+            sock.pack(mut cache, 342 + k * 8, value.value, 8)
+        }
+        if k == 12 { sock.pack(mut cache, 342 + k * 8, 1, 8) }
+        pos = end
+    }
+    cache[510] = 1
+    return true
+}
+
+fn compatible(previous: u8[], current: u8[]) -> bool {
+    if previous.len != 512 || current.len != 512 || previous[510] != 1 || current[510] != 1 { return false }
+    for i in 4..15 {
+        if i <= 9 || i == 14 {
+            if sock.unpack(current, 342 + i * 8) < sock.unpack(previous, 342 + i * 8) { return false }
+        }
+    }
+    return true
+}
+
+// No credentials, query strings, other request fields, trailers or body.
+// This profile also bounds a request to one early packet.
+fn publicRequest(data: u8[], n: u64) -> u64 {
+    if n == 0 || n > 1024 || n > data.len { return 0 }
+    fields = bytes(8192)
+    info = array(4)
+    used = h3.headers_read(data, n, mut info, mut fields)
+    if used == 0 || info[3] != n { return 0 }
+    req = h2.requestWithin(fields, used, "https", 0)
+    if req.methodLen == 0 || (!h2.matches(fields, req.method, req.methodLen, "GET") &&
+        !h2.matches(fields, req.method, req.methodLen, "HEAD")) { return 0 }
+    for i in req.target..req.target + req.targetLen { if fields[i] == '?' { return 0 } }
+    i = 0
+    cost = 0
+    while i < used {
+        name = fields[i]
+        if fields[i + 1] != ':' { return 0 }
+        p = i + name + 1
+        value = fields[p] * 256 + fields[p + 1]
+        cost = cost + name + value + 32
+        i = p + 2 + value
+    }
+    return cost
+}
+
+fn eligible(cache: u8[], request: u8[], n: u64) -> bool {
+    if n > 1024 || !tickets.valid(cache, sock.now()) || cache[510] != 1 { return false }
+    // The control stream carries its type and SETTINGS. Two further type
+    // bytes open the QPACK streams before the request can be acknowledged.
+    control = bytes(32)
+    size = h3.settings_write(8192, mut control)
+    if size == 0 || sock.unpack(cache, 374) < n + size + 3 ||
+        sock.unpack(cache, 390) < n || sock.unpack(cache, 398) < size + 1 ||
+        sock.unpack(cache, 406) == 0 || sock.unpack(cache, 414) < 3 { return false }
+    cost = publicRequest(request, n)
+    return cost > 0 && cost <= sock.unpack(cache, 470)
+}
+
+fn remember(mut io: u64[], state: u8[], cache: u8[], params: u8[], n: u64) -> bool {
+    fresh = bytes(512)
+    if !limits(params, n, mut fresh) { return false }
+    if tls.resuming(state) {
+        if !tickets.inherit(cache, mut fresh) { return false }
+    } else {
+        // A slow response must not extend certificate authentication's
+        // lifetime merely by delaying collection of its session ticket.
+        tickets.authenticated(mut fresh)
+    }
+    if tls.earlyAccepted(state) {
+        if !compatible(cache, fresh) || io[3841] == 0 { return false }
+        qpath.pack(mut io, 4240, cache, 0, 512)
+        io[3842] = 1
+    }
+    qpath.pack(mut io, 4176, fresh, 0, 512)
+    return true
+}
+
+// Validate authenticated SETTINGS against the previous connection and
+// retain them for a fresh ticket, which may have arrived before SETTINGS.
+fn settings(mut io: u64[], values: u64[]) -> bool {
+    if io.len < 4608 { return false }
+    if io[3840] == 0 || io[3847] != 0 { return true }
+    if values.len < 5 { return false }
+    fresh = bytes(512)
+    old = bytes(512)
+    qpath.unpack(io, 4176, mut fresh, 0, 512)
+    if io[3842] != 0 { qpath.unpack(io, 4240, mut old, 0, 512) }
+    for i in 0..4 {
+        at = 462 + i * 8
+        if io[3842] != 0 {
+            previous = sock.unpack(old, at)
+            initial = 0
+            if i == 1 { initial = 4_611_686_018_427_387_903 }
+            // RFC 9114 §7.2.4.2 also forbids dropping a non-default
+            // setting when its implicit default would raise the limit.
+            if values[i] < previous ||
+                (previous != initial && (values[4] & (1 << i)) == 0) { return false }
+        }
+        sock.pack(mut fresh, at, values[i], 8)
+    }
+    qpath.pack(mut io, 4176, fresh, 0, 512)
+    io[3847] = 1
+    return true
+}
+
+// A full GET or HEAD in a single FIN STREAM frame. It consumes application
+// packet number zero. Rejection never permits recycling that packet number.
+fn stream(request: u8[], n: u64, mut frame: u8[]) -> u64 {
+    if n == 0 || n > 1024 || n > request.len || n + 4 > frame.len { return 0 }
+    frame[0] = 11
+    frame[1] = 0
+    at = 2 + h3.varint_write(n, mut frame, 2)
+    if !linuxsys.copy(mut frame, at, request, 0, n) { return 0 }
+    return at + n
+}
+
+fn send(fd: u64, mut io: u64[], ids: u8[], state: u8[], request: u8[], n: u64) -> bool {
+    if io.len < 4608 || io[10] != 0 || io[8] != 0 || io[11] != 8 { return false }
+    header = bytes(27)
+    frame = bytes(1100)
+    packet = bytes(1200)
+    secret = bytes(32)
+    key = bytes(44)
+    size = stream(request, n, mut frame)
+    if size == 0 || !tls.earlyTraffic(state, mut secret) || !qpacket.keys(secret, mut key) { return false }
+    header[0] = 209
+    header[4] = 1
+    header[5] = 8
+    header[14] = 8
+    if !linuxsys.copy(mut header, 6, ids, 0, 8) || !linuxsys.copy(mut header, 15, ids, 20, 8) { return false }
+    header[23] = 64 + (size + 18) / 256
+    header[24] = (size + 18) % 256
+    amount = qpacket.seal(key, 0, header, 27, frame, size, mut packet)
+    if amount == 0 || !qpath.send(fd, io, packet, amount, 3217) { return false }
+    io[8] = 1
+    io[18] = io[18] + amount
+    io[3841] = 1
+    return true
+}
+
+// Reserve retransmission storage only after the server authenticated
+// acceptance. If the early packet was lost, retry its stream bytes under
+// fresh 1-RTT keys without opening a second HTTP request.
+fn arm(mut io: u64[], request: u8[], n: u64) -> bool {
+    if n > io[14] || n > io[15] { return false }
+    frame = bytes(1100)
+    size = stream(request, n, mut frame)
+    if size == 0 { return false }
+    for j in 0..16 {
+        at = 32 + j * 150
+        if io[at] == 0 {
+            io[at] = size
+            io[at + 1] = 2
+            io[at + 2] = sock.now() + 300
+            io[at + 3] = 0
+            io[at + 4] = 0
+            qpath.pack(mut io, at + 8, frame, 0, size)
+            io[14] = io[14] - n
+            io[30] = io[30] + n
+            return true
+        }
+    }
+    return false
+}
+
+// Only the first KiB of the post-handshake CRYPTO stream is retained.
+// Reject conflicting duplicates and wait for a complete contiguous body.
+fn crypto(mut io: u64[], off: u64, data: u8[], start: u64, n: u64) -> bool {
+    if io.len < 4608 || start > data.len || n > data.len - start { return false }
+    if n == 0 { return true }
+    if io[10] != 0 { return false }
+    if off >= 1024 { return true }
+    size = n
+    if size > 1024 - off { size = 1024 - off }
+    for j in 0..size {
+        k = off + j
+        i = 4026 + k / 8
+        shift = (k % 8) * 8
+        word = 4154 + k / 64
+        bit = 1 << (k % 64)
+        if (io[word] & bit) != 0 && ((io[i] >> shift) & 255) != data[start + j] { return false }
+        io[word] = io[word] | bit
+        io[i] = io[i] | (data[start + j] << shift)
+    }
+    count = io[3846]
+    while count < 1024 && (io[4154 + count / 64] & (1 << (count % 64))) != 0 { count = count + 1 }
+    io[3846] = count
+    // Validate before the HTTP response is delivered, independently of
+    // whether the application opted into retaining a ticket.
+    if count >= io[3848] + 4 {
+        block = bytes(1024)
+        ticket = bytes(1024)
+        qpath.unpack(io, 4026, mut block, 0, count)
+        while count >= io[3848] + 4 {
+            pos = io[3848]
+            if block[pos] != 4 { return false }
+            length = tls.length(block, pos + 1) + 4
+            if length > count - pos { return true }
+            if !linuxsys.copy(mut ticket, 0, block, pos, length) ||
+                tickets.validate(ticket, length) == 0 { return false }
+            io[3848] = pos + length
+        }
+    }
+    return true
+}
+
+fn collect(io: u64[], state: u8[], mut cache: u8[]) -> bool {
+    if cache.len != 512 || io.len < 4608 || io[3847] == 0 || io[3846] < 4 { return false }
+    secret = bytes(32)
+    ticket = bytes(1024)
+    if !tls.resumptionSecret(state, mut secret) { return false }
+    qpath.unpack(io, 4026, mut ticket, 0, io[3846])
+    n = 4 + tls.length(ticket, 1)
+    if n > io[3846] { return false }
+    fresh = bytes(512)
+    qpath.unpack(io, 4176, mut fresh, 0, 512)
+    return tickets.receive(secret, ticket, n, mut fresh) == 1 &&
+        linuxsys.copy(mut cache, 0, fresh, 0, 512)
+}
+
+// Validate the early payload before exposing any byte to the normal frame
+// parser. The profile admits exactly one complete, uncredentialed request
+// and the peer's three critical HTTP/3 streams, plus PING and PADDING.
+// Return 1 to deliver, 2 to defer valid incomplete startup, 0 to reject.
+fn classify(data: u8[], n: u64) -> u64 {
+    if n == 0 || n > data.len { return 0 }
+    i = 0
+    request = bytes(1024)
+    present = false
+    split = false
+    while i < n {
+        kind = data[i]
+        i = i + 1
+        if kind >= 8 && kind <= 15 {
+            id = h3.varint_field(data, n, i)
+            if id.size == 0 { return 0 }
+            i = i + id.size
+            off = 0
+            if (kind & 4) != 0 {
+                offset = h3.varint_field(data, n, i)
+                if offset.size == 0 { return 0 }
+                i = i + offset.size
+                off = offset.value
+            }
+            size = n - i
+            if (kind & 2) != 0 {
+                len = h3.varint_field(data, n, i)
+                i = i + len.size
+                if len.size == 0 || len.value > n - i { return 0 }
+                size = len.value
+            }
+            if id.value == 0 {
+                if present { return 0 }
+                if off != 0 || (kind & 1) == 0 { split = true }
+                else {
+                    if !linuxsys.copy(mut request, 0, data, i, size) || publicRequest(request, size) == 0 { return 0 }
+                    present = true
+                }
+            } else if id.value != 2 && id.value != 6 && id.value != 10 { return 0 }
+            i = i + size
+        } else if kind > 1 { return 0 }
+    }
+    // No early ACK for control-only or fragmented requests. Their
+    // stream bytes must be retransmitted under authenticated 1-RTT keys.
+    if split || !present { return 2 }
+    return 1
+}
+
+fn open(mut io: u64[], state: u8[], mut payload: u8[]) -> u64 {
+    if io.len < 4608 || io[3842] == 0 || io[3843] == 0 || io[3845] != 0 { return 0 }
+    io[3845] = 1
+    packet = bytes(1350)
+    key = bytes(44)
+    secret = bytes(32)
+    info = array(3)
+    qpath.unpack(io, 3856, mut packet, 0, io[3843])
+    if !tls.earlyAccepted(state) || !tls.earlyTraffic(state, mut secret) ||
+        !qpacket.keys(secret, mut key) { return ~0 }
+    size = qpacket.open(key, io[5], packet, io[3843], io[3844], mut payload, mut info)
+    if size == 0 { return 0 }
+    if (info[2] & 252) != 208 { return ~0 }
+    result = classify(payload, size)
+    if result == 0 { return ~0 }
+    if result == 2 { return 0 }
+    number = info[0]
+    entry = 2944 + number % 256
+    if number + 256 < io[5] || io[entry] == number + 1 { return 0 }
+    io[entry] = number + 1
+    io[19] = number
+    if number >= io[5] { io[5] = number + 1 }
+    return size
+}

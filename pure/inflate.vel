@@ -1,0 +1,240 @@
+// Decode one complete gzip member into a borrowed destination. DEFLATE bits
+// are consumed least-significant first except for canonical Huffman codes.
+// No partial output is exposed as a success. Empty input is not a member.
+import gzip
+
+fn le32(input: u8[], pos: u64) -> u64 {
+    return input[pos] | (input[pos + 1] << 8) | (input[pos + 2] << 16) | (input[pos + 3] << 24)
+}
+
+fn header(input: u8[], n: u64) -> u64 {
+    if n < 20 || n > input.len || input[0] != 31 || input[1] != 139 || input[2] != 8 { return 0 }
+    flags = input[3]
+    if flags >= 32 { return 0 }
+    pos = 10
+    stop = n - 8
+    if (flags & 4) != 0 {
+        if stop - pos < 2 { return 0 }
+        pos = pos + 2 + input[pos] + 256 * input[pos + 1]
+        if pos > stop { return 0 }
+    }
+    for k in 3..5 {
+        if (flags & (1 << k)) != 0 {
+            while pos < stop && input[pos] != 0 { pos = pos + 1 }
+            if pos == stop { return 0 }
+            pos = pos + 1
+        }
+    }
+    if (flags & 2) != 0 {
+        if stop - pos < 2 || (gzip.crc32(input, pos) & 65535) != input[pos] + 256 * input[pos + 1] { return 0 }
+        pos = pos + 2
+    }
+    return pos
+}
+
+// st[0] is the bit cursor and st[1] excludes the gzip trailer.
+fn bits(input: u8[], mut st: u64[], count: u64) -> u64 {
+    p = st[0]
+    if count == 0 || count > 16 || p > st[1] || count > st[1] - p { return ~0 }
+    // A field of at most 16 bits spans at most three bytes.
+    i = p >> 3
+    shift = p & 7
+    value = input[i]
+    if shift + count > 8 { value = value | (input[i + 1] << 8) }
+    if shift + count > 16 { value = value | (input[i + 2] << 16) }
+    st[0] = p + count
+    return (value >> shift) & ((1 << count) - 1)
+}
+
+// At each tree base, 16 counts and 16 scratch offsets precede the symbols
+// in canonical order. Kinds are 0 code lengths, 1 literals, 2 distances.
+fn build(lengths: u8[], start: u64, n: u64, kind: u64, mut st: u64[], tree: u64) -> bool {
+    for k in 0..16 { st[tree + k] = 0 }
+    for i in 0..n {
+        b = lengths[start + i]
+        if b > 15 { return false }
+        st[tree + b] = st[tree + b] + 1
+    }
+    left = 1
+    total = 0
+    for k in 1..16 {
+        if left * 2 < st[tree + k] { return false }
+        left = left * 2 - st[tree + k]
+        st[tree + 16 + k] = tree + 32 + total
+        total = total + st[tree + k]
+    }
+    if total == 0 { return kind == 2 }
+    if left != 0 && (kind == 0 || total != 1 || st[tree + 1] != 1) { return false }
+    for i in 0..n {
+        b = lengths[start + i]
+        if b != 0 {
+            offset = st[tree + 16 + b]
+            st[offset] = i
+            st[tree + 16 + b] = offset + 1
+        }
+    }
+    return true
+}
+
+fn symbol(input: u8[], mut st: u64[], tree: u64) -> u64 {
+    cursor = 0
+    offset = tree + 32
+    p = st[0]
+    for k in 1..16 {
+        if p >= st[1] { return ~0 }
+        cursor = cursor * 2 + ((input[p >> 3] >> (p & 7)) & 1)
+        p = p + 1
+        count = st[tree + k]
+        if cursor < count {
+            st[0] = p
+            return st[offset + cursor]
+        }
+        cursor = cursor - count
+        offset = offset + count
+    }
+    return ~0
+}
+
+fn fixed(mut lengths: u8[]) {
+    for k in 0..144 { lengths[k] = 8 }
+    for k in 144..256 { lengths[k] = 9 }
+    for k in 256..280 { lengths[k] = 7 }
+    for k in 280..288 { lengths[k] = 8 }
+    for k in 288..320 { lengths[k] = 5 }
+}
+
+fn dynamic(input: u8[], mut st: u64[], mut lengths: u8[], tree: u64, total: u64) -> bool {
+    count = bits(input, mut st, 4)
+    if count > 15 { return false }
+    order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    for i in 0..19 { lengths[i] = 0 }
+    for i in 0..count + 4 {
+        width = bits(input, mut st, 3)
+        if width > 7 { return false }
+        lengths[order[i]] = width
+    }
+    if !build(lengths, 0, 19, 0, mut st, tree) { return false }
+    i = 0
+    while i < total {
+        c = symbol(input, mut st, tree)
+        if c > 18 { return false }
+        value = c
+        run = 1
+        if c >= 16 {
+            width = 2
+            base = 3
+            value = 0
+            if c == 16 {
+                if i == 0 { return false }
+                value = lengths[i - 1]
+            }
+            if c == 17 { width = 3 }
+            if c == 18 {
+                width = 7
+                base = 11
+            }
+            more = bits(input, mut st, width)
+            if more == ~0 { return false }
+            run = base + more
+        }
+        if run > total - i { return false }
+        for k in 0..run { lengths[i + k] = value }
+        i = i + run
+    }
+    return true
+}
+
+fn stored(input: u8[], mut st: u64[], mut output: u8[], at: u64) -> u64 {
+    st[0] = (st[0] + 7) & ~7
+    n = bits(input, mut st, 16)
+    inverse = bits(input, mut st, 16)
+    if n > 65535 || inverse != 65535 - n || n > output.len - at { return ~0 }
+    if n * 8 > st[1] - st[0] { return ~0 }
+    pos = st[0] >> 3
+    for i in 0..n { output[at + i] = input[pos + i] }
+    st[0] = st[0] + n * 8
+    return at + n
+}
+
+fn compressed(input: u8[], mut st: u64[], lit: u64, dist: u64, mut output: u8[], at: u64) -> u64 {
+    pos = at
+    while true {
+        c = symbol(input, mut st, lit)
+        if c > 285 { return ~0 }
+        if c == 256 { return pos }
+        if c < 256 {
+            if pos == output.len { return ~0 }
+            output[pos] = c
+            pos = pos + 1
+        } else {
+            index = c - 257
+            length = index + 3
+            if c == 285 {
+                length = 258
+            } else if index >= 8 {
+                width = index / 4 - 1
+                more = bits(input, mut st, width)
+                if more == ~0 { return ~0 }
+                length = ((4 + index % 4) << width) + more + 3
+            }
+            d = symbol(input, mut st, dist)
+            if d > 29 { return ~0 }
+            distance = d + 1
+            if d >= 4 {
+                width = d / 2 - 1
+                more = bits(input, mut st, width)
+                if more == ~0 { return ~0 }
+                distance = ((2 + d % 2) << width) + more + 1
+            }
+            if distance > pos || length > output.len - pos { return ~0 }
+            for i in 0..length { output[pos + i] = output[pos + i - distance] }
+            pos = pos + length
+        }
+    }
+    return ~0
+}
+
+// Accept stored, fixed and dynamic DEFLATE blocks and validate both trailer
+// fields. Exactly one complete member is required. Return ~0 on any failure.
+fn decode(input: u8[], n: u64, mut output: u8[]) -> u64 {
+    start = header(input, n)
+    if start == 0 || n > ~0 / 8 || le32(input, n - 4) > output.len { return ~0 }
+    lengths = bytes(320)
+    // One workspace holds the cursor, a 288-symbol literal tree and a
+    // 32-symbol distance tree. Code lengths reuse the literal tree first.
+    lit = 2
+    dist = lit + 32 + 288
+    st = array(dist + 32 + 32)
+    st[0] = start * 8
+    st[1] = (n - 8) * 8
+    pos = 0
+    last = 0
+    while last == 0 {
+        last = bits(input, mut st, 1)
+        kind = bits(input, mut st, 2)
+        if kind > 2 { return ~0 }
+        if kind == 0 {
+            pos = stored(input, mut st, mut output, pos)
+        } else {
+            a = 288
+            b = 32
+            if kind == 1 {
+                fixed(mut lengths)
+            } else {
+                nl = bits(input, mut st, 5)
+                nd = bits(input, mut st, 5)
+                if nl > 29 || nd > 29 { return ~0 }
+                a = nl + 257
+                b = nd + 1
+                if !dynamic(input, mut st, mut lengths, lit, a + b) { return ~0 }
+            }
+            if lengths[256] == 0 || !build(lengths, 0, a, 1, mut st, lit) ||
+                !build(lengths, a, b, 2, mut st, dist) { return ~0 }
+            pos = compressed(input, mut st, lit, dist, mut output, pos)
+        }
+        if pos == ~0 { return ~0 }
+    }
+    if (st[0] + 7) / 8 != n - 8 || (pos & 4294967295) != le32(input, n - 4) { return ~0 }
+    if gzip.crc32(output, pos) != le32(input, n - 8) { return ~0 }
+    return pos
+}

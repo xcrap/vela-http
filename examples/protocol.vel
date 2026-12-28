@@ -1,7 +1,7 @@
 import http
 
 fn main() {
-    // With no URL, report the linked library's capabilities without I/O.
+    // With no URL, report the available HTTP versions without I/O.
     if arg(1) == "" {
         print(http.supportsVersion("HTTP/3"))
         return

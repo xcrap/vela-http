@@ -1,0 +1,700 @@
+// Server-only TLS 1.2 for HTTP. ECDHE with X25519, AES-128-GCM and
+// SHA-256, authenticated by a P-256, P-384 or RSA certificate.
+// Require RFC 7627 extended master secret. No resumption,
+// renegotiation, TLS compression or changes to a TLS 1.3 negotiation.
+import linuxsys
+import sock
+import tls
+import helloread
+import cert
+import p384
+import chain
+import ed25519
+import p256
+import rsa
+import x25519
+import sha256
+import hkdf
+import gcm
+
+struct Channel {
+    fd: u64
+    pid: u64
+}
+
+fn unavailable() -> Channel { return Channel(~0, 0) }
+
+fn put16(mut data: u8[], at: u64, n: u64) {
+    data[at] = n / 256
+    data[at + 1] = n % 256
+}
+
+fn putText(mut data: u8[], at: u64, value: string) {
+    for i in 0..value.len { data[at + i] = value[i] }
+}
+
+// Return 1 for http/1.1, 2 for h2 and 3 when no ALPN was sent. A zero
+// result defers to the TLS 1.3 reader. Values above 3 mean fatal alerts.
+fn offer(data: u8[], n: u64, identity: u64, mut chosen: u64[]) -> u64 {
+    if n < 45 || !tls.messageType(data, n, 1) || helloread.be16(data, 4) != 771 { return 0 }
+    sid = data[38]
+    if sid > 32 || 45 + sid > n { return 0 }
+    start = 41 + sid
+    end = start + helloread.be16(data, 39 + sid)
+    suite = 43
+    if identity == 2052 { suite = 47 }
+    if end + 4 > n || (end - start) % 2 != 0 ||
+        !helloread.hasPair(data, start, end, 192, suite) { return 0 }
+    fallback = helloread.hasPair(data, start, end, 86, 0)
+    if data[end] != 1 || data[end + 1] != 0 || helloread.be16(data, end + 2) != n - end - 4 { return 0 }
+    renegotiation = helloread.hasPair(data, start, end, 0, 255)
+    ems = false
+    group = false
+    signature = 0
+    selected = 3
+    seen = array(128)
+    count = 0
+    pos = end + 4
+    while pos < n {
+        if n - pos < 4 { return 0 }
+        kind = helloread.be16(data, pos)
+        size = helloread.be16(data, pos + 2)
+        pos = pos + 4
+        stop = pos + size
+        if stop > n || !helloread.remember(mut seen, count, kind) { return 0 }
+        count = count + 1
+        if kind == 0 {
+            // Validate one host_name. The listener serves one identity.
+            if size < 6 || helloread.be16(data, pos) != size - 2 || data[pos + 2] != 0 ||
+                helloread.be16(data, pos + 3) != size - 5 { return 0 }
+            for i in pos + 5..stop {
+                if data[i] == 0 { return 0 }
+            }
+        } else if kind == 41 || kind == 42 || kind == 44 || kind == 51 || kind == 57 {
+            // PSK negotiation, early data, cookies, key shares and QUIC
+            // parameters are never negotiated in this TLS 1.2 profile.
+            return 0
+        } else if kind == 43 {
+            if size < 3 || size % 2 != 1 || data[pos] != size - 1 ||
+                helloread.hasPair(data, pos + 1, stop, 3, 4) ||
+                !helloread.hasPair(data, pos + 1, stop, 3, 3) { return 0 }
+        } else if kind == 23 {
+            if size != 0 { return 0 }
+            ems = true
+        } else if kind == 10 {
+            group = helloread.list16(data, pos, stop) && helloread.hasPair(data, pos + 2, stop, 0, 29)
+        } else if kind == 13 {
+            if !helloread.list16(data, pos, stop) { return 0 }
+            if identity == 2052 {
+                if helloread.hasPair(data, pos + 2, stop, 8, 4) { signature = 2052 }
+                else if helloread.hasPair(data, pos + 2, stop, 8, 5) { signature = 2053 }
+                else if helloread.hasPair(data, pos + 2, stop, 8, 6) { signature = 2054 }
+                else if helloread.hasPair(data, pos + 2, stop, 4, 1) { signature = 1025 }
+                else if helloread.hasPair(data, pos + 2, stop, 5, 1) { signature = 1281 }
+                else if helloread.hasPair(data, pos + 2, stop, 6, 1) { signature = 1537 }
+            } else if identity == 1283 {
+                if helloread.hasPair(data, pos + 2, stop, 5, 3) { signature = 1283 }
+            } else if helloread.hasPair(data, pos + 2, stop, 4, 3) { signature = 1027 }
+        } else if kind == 65281 {
+            if size != 1 || data[pos] != 0 { return 0 }
+            renegotiation = true
+        } else if kind == 16 {
+            if helloread.alpnList(data, pos, stop, "h2") == 2 { selected = 2 }
+            else if helloread.alpnList(data, pos, stop, "http/1.1") == 2 { selected = 1 }
+            else if helloread.alpnList(data, pos, stop, "") == 0 { return 0 }
+            else { selected = 120 }
+        }
+        pos = stop
+    }
+    if fallback { return 86 }
+    if !ems || !group || signature == 0 || !renegotiation || chosen.len == 0 { return 0 }
+    chosen[0] = signature
+    return selected
+}
+
+fn offered(data: u8[], n: u64, identity: u64) -> bool {
+    chosen = array(1)
+    return offer(data, n, identity, mut chosen) != 0
+}
+
+// TLS 1.2 SHA-256 PRF (RFC 5246 section 5). A(i) is HMAC(secret, A(i-1))
+// starting with the label and seed. The longest expansion is 48 bytes.
+fn prf(key: u8[], label: string, context: u8[], mut out: u8[]) -> bool {
+    n = label.len + context.len
+    if n > 96 || out.len > 48 { return false }
+    initial = bytes(96)
+    putText(mut initial, 0, label)
+    if !linuxsys.copy(mut initial, label.len, context, 0, context.len) { return false }
+    a = bytes(32)
+    block = bytes(128)
+    digest = bytes(32)
+    if !hkdf.hmac(key, key.len, initial, n, mut a) ||
+        !linuxsys.copy(mut block, 32, initial, 0, n) { return false }
+    pos = 0
+    while pos < out.len {
+        if !linuxsys.copy(mut block, 0, a, 0, 32) ||
+            !hkdf.hmac(key, key.len, block, 32 + n, mut digest) { return false }
+        take = out.len - pos
+        if take > 32 { take = 32 }
+        if !linuxsys.copy(mut out, pos, digest, 0, take) { return false }
+        pos = pos + take
+        if pos < out.len && !hkdf.hmac(key, key.len, block, 32, mut a) { return false }
+    }
+    p256.wipe(mut a)
+    p256.wipe(mut digest)
+    p256.wipe(mut block)
+    return true
+}
+
+fn derive(secret: u8[], transcript: u8[], used: u64, random: u8[],
+    mut master: u8[], mut rx: u8[], mut tx: u8[]) -> bool {
+    hash = bytes(32)
+    keys = bytes(40)
+    ok = sha256.hash(transcript, used, mut hash) &&
+        prf(secret, "extended master secret", hash, mut master) &&
+        prf(master, "key expansion", random, mut keys)
+    if ok {
+        for i in 0..16 {
+            rx[i] = keys[i]
+            tx[i] = keys[16 + i]
+        }
+        for i in 0..4 {
+            rx[16 + i] = keys[32 + i]
+            tx[16 + i] = keys[36 + i]
+        }
+    }
+    p256.wipe(mut keys)
+    return ok
+}
+
+fn finished(master: u8[], label: string, transcript: u8[], used: u64, mut out: u8[]) -> bool {
+    digest = bytes(32)
+    verify = bytes(12)
+    if !sha256.hash(transcript, used, mut digest) || !prf(master, label, digest, mut verify) { return false }
+    out[0] = 20
+    tls.put24(mut out, 1, 12)
+    return linuxsys.copy(mut out, 4, verify, 0, 12)
+}
+
+fn header(mut data: u8[], kind: u64, n: u64) {
+    data[0] = kind
+    put16(mut data, 1, 771)
+    put16(mut data, 3, n)
+}
+
+// One direction holds an AES key, a four-byte salt and a sequence number.
+// TLS 1.2 carries the explicit eight-byte nonce on the wire. Authenticate
+// the independent implicit record sequence, type, version and clear length.
+fn material(mut traffic: u8[], kind: u64, n: u64, mut key: u8[], mut nonce: u8[], mut aad: u8[]) -> bool {
+    if traffic.len != 28 || n > 16384 { return false }
+    sequence = sock.unpack(traffic, 20)
+    if sequence >= 16777216 { return false }
+    for i in 0..16 { key[i] = traffic[i] }
+    for i in 0..4 { nonce[i] = traffic[16 + i] }
+    for i in 0..8 { aad[i] = traffic[27 - i] }
+    aad[8] = kind
+    put16(mut aad, 9, 771)
+    put16(mut aad, 11, n)
+    sock.pack(mut traffic, 20, sequence + 1, 8)
+    return true
+}
+
+fn seal(mut traffic: u8[], kind: u64, data: u8[], n: u64, mut wire: u8[]) -> u64 {
+    if n > 16384 || n > data.len || wire.len < n + 29 { return 0 }
+    key = bytes(16)
+    nonce = bytes(12)
+    aad = bytes(13)
+    if !material(mut traffic, kind, n, mut key, mut nonce, mut aad) { return 0 }
+    for i in 0..8 { nonce[4 + i] = aad[i] }
+    ok = gcm.seal(key, nonce, aad, 13, data, n, mut wire)
+    p256.wipe(mut key)
+    if !ok { return 0 }
+    for i in 0..n + 16 { wire[n + 28 - i] = wire[n + 15 - i] }
+    header(mut wire, kind, n + 24)
+    for i in 0..8 { wire[5 + i] = nonce[4 + i] }
+    return n + 29
+}
+
+fn open(mut traffic: u8[], kind: u64, mut body: u8[], n: u64, mut plain: u8[]) -> bool {
+    if n < 24 || n > 16408 || n > body.len || n - 24 > plain.len { return false }
+    key = bytes(16)
+    nonce = bytes(12)
+    aad = bytes(13)
+    if !material(mut traffic, kind, n - 24, mut key, mut nonce, mut aad) { return false }
+    for i in 0..8 { nonce[4 + i] = body[i] }
+    for i in 0..n - 8 { body[i] = body[i + 8] }
+    ok = gcm.open(key, nonce, aad, 13, body, n - 8, mut plain)
+    p256.wipe(mut key)
+    return ok
+}
+
+fn remaining(deadline: u64) -> u64 {
+    now = sock.now()
+    if now >= deadline { return 0 }
+    return deadline - now
+}
+
+fn exact(fd: u64, deadline: u64, mut data: u8[], at: u64, size: u64) -> bool {
+    used = 0
+    while used < size {
+        n = sock.read(fd, mut data, at + used, size - used, remaining(deadline))
+        if n == 0 || n > size - used { return false }
+        used = used + n
+    }
+    return true
+}
+
+fn sendFlight(fd: u64, deadline: u64, data: u8[], start: u64, end: u64) -> bool {
+    wire = heap(16389)
+    pos = start
+    while pos < end {
+        size = end - pos
+        if size > 16384 { size = 16384 }
+        header(mut wire, 22, size)
+        if !linuxsys.copy(mut wire, 5, data, pos, size) ||
+            sock.send(fd, wire, 0, size + 5, remaining(deadline)) != size + 5 { return false }
+        pos = pos + size
+    }
+    return true
+}
+
+// The signed input is client_random || server_random || ServerECDHParams.
+// The key expansion PRF consumes the two randoms in the reverse order.
+fn flight(mut data: u8[], start: u64, alpn: u64, scheme: u64, seed: u8[], der: u8[], dn: u64,
+    mut scalar: u8[], mut randoms: u8[]) -> u64 {
+    random = bytes(32)
+    public = bytes(32)
+    if !tls.fresh(mut random, mut scalar, mut public) { return 0 }
+    // A TLS 1.3 capable server must mark its TLS 1.2 ServerHello.
+    putText(mut random, 24, "DOWNGRD")
+    random[31] = 1
+    signed = bytes(100)
+    for i in 0..32 {
+        signed[i] = data[6 + i]
+        signed[32 + i] = random[i]
+        randoms[i] = random[i]
+        randoms[32 + i] = data[6 + i]
+        signed[68 + i] = public[i]
+        data[start + 6 + i] = random[i]
+    }
+    signed[64] = 3
+    put16(mut signed, 65, 29)
+    signed[67] = 32
+    signature = bytes(512)
+    sn = 0
+    suite = 49195
+    if scheme == 1027 {
+        sn = p256.sign(seed, signed, 100, mut signature)
+    } else if scheme == 1283 {
+        sn = p384.sign(seed, signed, 100, mut signature)
+    } else {
+        suite = 49199
+        sn = rsa.sign(seed, signed, 100, scheme, mut signature)
+    }
+    if sn == 0 { return 0 }
+    data[start] = 2
+    put16(mut data, start + 4, 771)
+    data[start + 38] = 0
+    put16(mut data, start + 39, suite)
+    data[start + 41] = 0
+    put16(mut data, start + 44, 23)
+    put16(mut data, start + 46, 0)
+    put16(mut data, start + 48, 65281)
+    put16(mut data, start + 50, 1)
+    data[start + 52] = 0
+    pos = start + 53
+    if alpn != 3 {
+        name = "http/1.1"
+        if alpn == 2 { name = "h2" }
+        put16(mut data, pos, 16)
+        put16(mut data, pos + 2, name.len + 3)
+        put16(mut data, pos + 4, name.len + 1)
+        data[pos + 6] = name.len
+        putText(mut data, pos + 7, name)
+        pos = pos + 7 + name.len
+    }
+    put16(mut data, start + 42, pos - start - 44)
+    tls.put24(mut data, start + 1, pos - start - 4)
+    // TLS 1.2 prefixes each DER certificate with a three-byte length.
+    certStart = pos
+    data[pos] = 11
+    pos = pos + 7
+    first = 0
+    count = 0
+    while first < dn {
+        entry = cert.field(der, first, dn, 48)
+        if entry.end <= first || count >= 10 { return 0 }
+        size = entry.end - first
+        tls.put24(mut data, pos, size)
+        if !linuxsys.copy(mut data, pos + 3, der, first, size) { return 0 }
+        pos = pos + 3 + size
+        first = entry.end
+        count = count + 1
+    }
+    tls.put24(mut data, certStart + 1, pos - certStart - 4)
+    tls.put24(mut data, certStart + 4, pos - certStart - 7)
+    data[pos] = 12
+    tls.put24(mut data, pos + 1, 40 + sn)
+    if !linuxsys.copy(mut data, pos + 4, signed, 64, 36) { return 0 }
+    put16(mut data, pos + 40, scheme)
+    put16(mut data, pos + 42, sn)
+    if !linuxsys.copy(mut data, pos + 44, signature, 0, sn) { return 0 }
+    pos = pos + 44 + sn
+    data[pos] = 14
+    tls.put24(mut data, pos + 1, 0)
+    return pos + 4
+}
+
+fn record(fd: u64, deadline: u64, kind: u64) -> u64 {
+    head = bytes(5)
+    if !exact(fd, deadline, mut head, 0, 5) || head[0] != kind ||
+        helloread.be16(head, 1) != 771 { return 0 }
+    return helloread.be16(head, 3)
+}
+
+// Read either ClientKeyExchange alone, or Certificate, ClientKeyExchange
+// and CertificateVerify. A record may split or coalesce messages, but may
+// never cross the change of cipher state. Offsets point into the transcript.
+fn readClient(fd: u64, deadline: u64, mut data: u8[], first: u64, mutual: bool, mut offsets: u64[]) -> bool {
+    if offsets.len < 4 || data.len < first || data.len - first < 66100 { return false }
+    kinds = [11,16,15]
+    slot = 0
+    last = 3
+    if !mutual {
+        slot = 1
+        last = 2
+    }
+    start = first
+    used = first
+    while slot < last {
+        need = true
+        if used - start >= 4 {
+            n = 4 + tls.length(data, start + 1)
+            if data[start] != kinds[slot] || (slot == 0 && n > 65536) ||
+                (slot == 1 && n != 37) || (slot == 2 && n > 520) { return false }
+            if used - start >= n {
+                offsets[slot] = start
+                start = start + n
+                slot = slot + 1
+                offsets[slot] = start
+                need = false
+            }
+        }
+        if need {
+            size = record(fd, deadline, 22)
+            if size == 0 || size > 16384 || size > 66100 - (used - first) ||
+                !exact(fd, deadline, mut data, used, size) { return false }
+            used = used + size
+        }
+    }
+    return used == start
+}
+
+// The signed input ends at ClientKeyExchange. CertificateVerify itself is
+// included in Finished but excluded from the extended master secret hash.
+fn clientProof(data: u8[], marks: u64[], issuer: u8[], mut peerDer: u8[]) -> bool {
+    pos = marks[0]
+    end = marks[1]
+    proof = marks[2]
+    stop = marks[3]
+    if end - pos < 11 || tls.length(data, pos + 4) != end - pos - 7 || stop - proof <= 8 { return false }
+    sn = helloread.be16(data, proof + 6)
+    if sn > 512 || sn != stop - proof - 8 { return false }
+    scheme = helloread.be16(data, proof + 4)
+    start = pos + 7
+    count = 0
+    used = 0
+    peers = heap(end - pos)
+    while start < end {
+        if end - start < 4 || count == 10 { return false }
+        size = tls.length(data, start)
+        if size == 0 || size > 16384 || size > end - start - 3 { return false }
+        item = cert.field(data, start + 3, start + 3 + size, 48)
+        if item.end != start + 3 + size { return false }
+        if count != 0 {
+            if !linuxsys.copy(mut peers, used, data, start + 3, size) { return false }
+            used = used + size
+        }
+        start = start + size + 3
+        count = count + 1
+    }
+    n = tls.length(data, pos + 7)
+    leaf = heap(n)
+    signature = bytes(512)
+    if !linuxsys.copy(mut leaf, 0, data, pos + 10, n) ||
+        !linuxsys.copy(mut signature, 0, data, proof + 8, sn) ||
+        !chain.path(leaf, peers, used, issuer, "", cert.utcNow(), true) { return false }
+    key = bytes(520)
+    ok = false
+    if scheme == 1027 {
+        ok = cert.p256Key(leaf, n, mut key) && p256.verify(key, data, proof, signature, sn)
+    } else if scheme == 1283 {
+        ok = p384.publicKey(leaf, n, mut key) && p384.verify(key, data, proof, signature, sn, 1283)
+    } else if scheme == 2055 {
+        ok = sn == 64 && cert.publicKey(leaf, n, mut key) && ed25519.verify(key, data, proof, signature)
+    } else if (scheme >= 2052 && scheme <= 2054) || scheme == 1025 || scheme == 1281 || scheme == 1537 {
+        ok = rsa.publicKey(leaf, n, mut key) && rsa.verify(key, data, proof, signature, sn, scheme)
+    }
+    if !ok || !linuxsys.copy(mut peerDer, 3, leaf, 0, n) { return false }
+    tls.put24(mut peerDer, 0, n)
+    return true
+}
+
+fn handshake(fd: u64, deadline: u64, msg: u8[], n: u64, alpn: u64, scheme: u64, seed: u8[],
+    der: u8[], dn: u64, mut scalar: u8[], mut shared: u8[], mut master: u8[],
+    mut rx: u8[], mut tx: u8[], issuer: u8[], mut peerDer: u8[]) -> u64 {
+    transcript = heap(163840)
+    randoms = bytes(64)
+    if !linuxsys.copy(mut transcript, 0, msg, 0, n) { return 80 }
+    pos = flight(mut transcript, n, alpn, scheme, seed, der, dn, mut scalar, mut randoms)
+    if pos == 0 { return 80 }
+    if issuer.len != 0 {
+        // Request RSA or ECDSA client signing keys. The empty CA name
+        // list allows any issuer to be submitted for local verification.
+        request = [13,0,0,25,2,1,64,0,18,8,7,4,3,5,3,8,4,8,5,8,6,4,1,5,1,6,1,0,0]
+        if !linuxsys.copy(mut transcript, pos - 4, request, 0, request.len) { return 80 }
+        pos = pos + request.len
+        transcript[pos - 4] = 14
+        tls.put24(mut transcript, pos - 3, 0)
+    }
+    if !sendFlight(fd, deadline, transcript, n, pos) { return 256 }
+    marks = array(4)
+    if !readClient(fd, deadline, mut transcript, pos, issuer.len != 0, mut marks) { return 50 }
+    pos = marks[1]
+    if transcript[pos + 4] != 32 { return 50 }
+    if issuer.len != 0 && !clientProof(transcript, marks, issuer, mut peerDer) { return 51 }
+    peer = bytes(32)
+    if !linuxsys.copy(mut peer, 0, transcript, pos + 5, 32) ||
+        !x25519.exchange(scalar, peer, mut shared) { return 47 }
+    pos = marks[2]
+    if !derive(shared, transcript, pos, randoms, mut master, mut rx, mut tx) { return 80 }
+    if issuer.len != 0 { pos = marks[3] }
+    change = bytes(6)
+    if record(fd, deadline, 20) != 1 || !exact(fd, deadline, mut change, 5, 1) ||
+        change[5] != 1 { return 10 }
+    body = bytes(40)
+    plain = bytes(16)
+    expected = bytes(16)
+    used = 0
+    while used < 16 {
+        size = record(fd, deadline, 22)
+        if size <= 24 || size > 40 - used { return 50 }
+        if !exact(fd, deadline, mut body, 0, size) { return 256 }
+        if !open(mut rx, 22, mut body, size, mut plain) { return 20 }
+        if !linuxsys.copy(mut transcript, pos + used, plain, 0, size - 24) { return 80 }
+        used = used + size - 24
+    }
+    if !finished(master, "client finished", transcript, pos, mut expected) ||
+        !tls.equal(transcript, pos, expected, 16) { return 51 }
+    if !finished(master, "server finished", transcript, pos + 16, mut expected) { return 80 }
+    wire = bytes(45)
+    if seal(mut tx, 22, expected, 16, mut wire) != 45 { return 80 }
+    header(mut change, 20, 1)
+    if sock.send(fd, change, 0, 6, remaining(deadline)) != 6 ||
+        sock.send(fd, wire, 0, 45, remaining(deadline)) != 45 { return 256 }
+    return 0
+}
+
+fn fatal(fd: u64, code: u64, encrypted: bool, mut tx: u8[]) {
+    wire = bytes(31)
+    n = 7
+    if encrypted {
+        alert = bytes(2)
+        alert[0] = 2
+        alert[1] = code
+        n = seal(mut tx, 21, alert, 2, mut wire)
+    } else {
+        header(mut wire, 21, 2)
+        wire[5] = 2
+        wire[6] = code
+    }
+    if n > 0 { sock.send(fd, wire, 0, n, 500) }
+}
+
+// Each direction retains at most one record under backpressure. Only the
+// relay process owns the running record counters after the handshake.
+fn relayCode(fd: u64, local: u64, mut rx: u8[], mut tx: u8[]) -> u64 {
+    head = bytes(5)
+    body = heap(16408)
+    plain = heap(16384)
+    payload = heap(16384)
+    wire = heap(16413)
+    used = 0
+    size = 0
+    first = 0
+    end = 0
+    sent = 0
+    total = 0
+    closing = false
+    idle = sock.now()
+    written = idle
+    while true {
+        progress = false
+        if sent == total {
+            n = sock.kRead(local, mut payload, 0, 16384)
+            if n != ~0 - 1 {
+                if n > 16384 { return 1 }
+                sent = 0
+                if n == 0 {
+                    payload[0] = 1
+                    payload[1] = 0
+                    total = seal(mut tx, 21, payload, 2, mut wire)
+                    closing = true
+                } else {
+                    total = seal(mut tx, 23, payload, n, mut wire)
+                }
+                if total == 0 { return 1 }
+                written = sock.now()
+            }
+        }
+        if sent < total {
+            n = sock.kWrite(fd, wire, sent, total - sent)
+            if n != ~0 - 1 {
+                if n == 0 || n > total - sent { return 1 }
+                sent = sent + n
+                progress = true
+                written = sock.now()
+            }
+            if closing && sent == total {
+                linuxsys.osShutdown(fd, 1)
+                return 0
+            }
+        }
+        if !closing {
+            if first < end {
+                n = sock.kWrite(local, plain, first, end - first)
+                if n != ~0 - 1 {
+                    if n == 0 || n > end - first { return 1 }
+                    first = first + n
+                    progress = true
+                }
+            } else if used < 5 {
+                n = sock.kRead(fd, mut head, used, 5 - used)
+                if n != ~0 - 1 {
+                    if n == 0 && used == 0 && sent == total { return 2 }
+                    if n == 0 || n > 5 - used { return 1 }
+                    used = used + n
+                    progress = true
+                    if used == 5 {
+                        size = helloread.be16(head, 3)
+                        if helloread.be16(head, 1) != 771 || size < 24 || size > 16408 {
+                            if sent == total { fatal(fd, 22, true, mut tx) }
+                            return 1
+                        }
+                    }
+                }
+            } else {
+                need = size + 5 - used
+                n = sock.kRead(fd, mut body, used - 5, need)
+                if n != ~0 - 1 {
+                    if n == 0 || n > need { return 1 }
+                    progress = true
+                    used = used + n
+                    if n == need {
+                        used = 0
+                        if !open(mut rx, head[0], mut body, size, mut plain) {
+                            if sent == total { fatal(fd, 20, true, mut tx) }
+                            return 1
+                        }
+                        if head[0] == 23 {
+                            first = 0
+                            end = size - 24
+                        } else if head[0] == 21 {
+                            if size != 26 || plain[0] != 1 || plain[1] != 0 { return 1 }
+                            linuxsys.osShutdown(local, 1)
+                            // RFC 5246 requires discarding pending writes and
+                            // responding immediately to an authenticated close.
+                            if sent < total && sock.send(fd, wire, sent, total - sent, 500) != total - sent { return 1 }
+                            length = seal(mut tx, 21, plain, 2, mut wire)
+                            if length == 0 || sock.send(fd, wire, 0, length, 500) != length { return 1 }
+                            return 0
+                        } else {
+                            if sent == total { fatal(fd, 10, true, mut tx) }
+                            return 1
+                        }
+                    }
+                }
+            }
+        }
+        now = sock.now()
+        if sent < total && now - written > 10000 { return 1 }
+        if progress { idle = now }
+        else {
+            if now - idle > 30000 { return 1 }
+            if sent < total { sock.kWait(fd, 1, 4) }
+            else if first < end { sock.kWait(local, 1, 4) }
+            else { sock.kWait(local, 0, 4) }
+        }
+    }
+    return 1
+}
+
+fn startRelay(fd: u64, mut rx: u8[], mut tx: u8[]) -> Channel {
+    pair = bytes(8)
+    if linuxsys.osSocketPair(mut pair) != 0 { return unavailable() }
+    raw = sock.unpack(pair, 0)
+    local = sock.socketDescriptor(raw & 4294967295)
+    remote = sock.socketDescriptor(raw >> 32)
+    if local == ~0 || remote == ~0 {
+        sock.close(local)
+        sock.close(remote)
+        return unavailable()
+    }
+    parent = linuxsys.osPid()
+    pid = linuxsys.osFork()
+    if pid == 0 {
+        sock.close(local)
+        code = 1
+        if linuxsys.osParentSignal(1, 9, 0, 0, 0) == 0 && linuxsys.osParent() == parent {
+            code = relayCode(fd, remote, mut rx, mut tx)
+        }
+        sock.close(remote)
+        sock.close(fd)
+        sock.quit(code)
+        return unavailable()
+    }
+    sock.close(remote)
+    if pid > 2147483647 {
+        sock.close(local)
+        return unavailable()
+    }
+    return Channel(local, pid)
+}
+
+fn accept(fd: u64, deadline: u64, msg: u8[], n: u64, seed: u8[], der: u8[],
+    dn: u64, mut selected: u64[], issuer: u8[], mut peerDer: u8[]) -> Channel {
+    if fd > 2147483647 || selected.len == 0 || n > 65536 || n > msg.len ||
+        dn > 16384 || dn > der.len || dn == 0 || seed.len < 32 { return unavailable() }
+    selected[0] = 0
+    chosen = array(1)
+    identity = tls.identityScheme(seed, der, dn)
+    alpn = offer(msg, n, identity, mut chosen)
+    rx = bytes(28)
+    tx = bytes(28)
+    if alpn > 3 {
+        fatal(fd, alpn, false, mut tx)
+        return unavailable()
+    }
+    if alpn == 0 || identity == 2055 || !tls.keyMatches(seed, der, dn) {
+        fatal(fd, 40, false, mut tx)
+        return unavailable()
+    }
+    scalar = bytes(32)
+    shared = bytes(32)
+    master = bytes(48)
+    code = handshake(fd, deadline, msg, n, alpn, chosen[0], seed, der, dn, mut scalar,
+        mut shared, mut master, mut rx, mut tx, issuer, mut peerDer)
+    p256.wipe(mut scalar)
+    p256.wipe(mut shared)
+    p256.wipe(mut master)
+    result = unavailable()
+    if code == 0 {
+        result = startRelay(fd, mut rx, mut tx)
+        if result.pid != 0 && alpn != 3 { selected[0] = alpn }
+    } else if code < 256 {
+        fatal(fd, code, false, mut tx)
+    }
+    p256.wipe(mut rx)
+    p256.wipe(mut tx)
+    return result
+}

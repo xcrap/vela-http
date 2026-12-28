@@ -1,0 +1,239 @@
+// Detect a split cleartext prior-knowledge preface or verify negotiated h2.
+// Preserve nonmatching bytes so HTTP/1 sees the original request verb.
+fn hhProbe(id: u64, data: u8[], n: u64) -> u64 {
+    preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+    if !slotAppend(id, 10, data, 0, n) { return 503 }
+    raw = slotBlob(id, 10)
+    take = raw.len
+    if take > preface.len { take = preface.len }
+    for i in 0..take {
+        if raw[i] != preface[i] {
+            if slotText(id, 9) == "h2" { return sock.error() }
+            slotSave(id, 0, raw)
+            slotPut(id, 10, "")
+            slotPut(id, 9, "http/1")
+            return 2
+        }
+    }
+    if raw.len < preface.len { return 0 }
+    remaining = snapshot(raw, take, raw.len - take)
+    if !remaining.ok { return sock.error() }
+    slotPut(id, 10, "")
+    slotSave(id, 0, remaining.value)
+    s = slotGet(id, 1)
+    settings = bytes(18)
+    settings[1] = 1
+    slotSet(id, 17, 4096)
+    h2.store(mut settings, 2, 4096)
+    settings[7] = 3
+    h2.store(mut settings, 8, slotGet(s, 18))
+    settings[13] = 6
+    h2.store(mut settings, 14, slotGet(s, 5))
+    if !h2.send(slotGet(id, 0), h2.Frame(4, 0, 0, 18), settings, 0) { return sock.error() }
+    // Connection words 5..8 are highest client stream, initial stream
+    // window, connection send window and open stream count.
+    slotSet(id, 2, 3)
+    slotSet(id, 6, 65535)
+    slotSet(id, 7, 65535)
+    slotSet(id, 3, sock.now() + slotGet(s, 9))
+    return 0
+}
+
+fn hhCreate(conn: u64, number: u64) -> u64 {
+    s = slotGet(conn, 1)
+    if slotGet(s, 25) != 0 || slotGet(conn, 8) >= slotGet(s, 18) { return 0 }
+    pair = bytes(8)
+    if linuxsys.osSocketPair(mut pair) != 0 { return 0 }
+    first = sock.unpack(pair, 0) & 4294967295
+    second = sock.unpack(pair, 0) >> 32
+    id = slotNew(2)
+    if id == 0 {
+        sock.close(first)
+        sock.close(second)
+        return 0
+    }
+    hsAttach(s, id, first, 0, slotGet(s, 7), 0)
+    // Logical streams count against admission, not physical connections.
+    slotSet(s, 10, slotGet(s, 10) - 1)
+    hsCount(conn, 8)
+    slotSet(id, 2, 4)
+    slotSet(id, 15, conn)
+    slotSet(id, 16, number)
+    slotSet(id, 17, second)
+    slotSet(id, 18, slotGet(conn, 6))
+    slotSet(id, 22, 65535)
+    slotPut(id, 7, slotText(conn, 7))
+    cert = slotBlob(conn, 8)
+    slotSave(id, 8, cert)
+    slotPut(id, 9, "HTTP/2")
+    return id
+}
+
+fn hhBlock(conn: u64, number: u64, flags: u64) -> u64 {
+    compressed = slotBlob(conn, 1)
+    slotPut(conn, 1, "")
+    slotSet(conn, 12, 0)
+    fields = heap(65536)
+    n = hhDecode(conn, compressed, mut fields)
+    if n == sock.error() { return 9 }
+    s = slotGet(conn, 1)
+    id = hhFind(conn, number)
+    trailer = id != 0
+    done = (flags & 1) != 0
+    if trailer && !done { return 1 }
+    if !trailer {
+        if number <= slotGet(conn, 5) { return 5 }
+        slotSet(conn, 5, number)
+        id = hhCreate(conn, number)
+        if id == 0 {
+            hsCount(s, 14)
+            hhStatus(conn, number, 503)
+            return 0
+        }
+    }
+    scheme = "http"
+    if hostIsTLS(s) { scheme = "https" }
+    status = hhFields(s, id, fields, n, trailer, scheme)
+    if status == 0 && !done && slotGet(id, 30) != 0 {
+        if !hhStatus(conn, number, 100) { return 2 }
+    }
+    if status == 0 { status = hhInput(id, fields, 0, 0, 0, done) }
+    if status != 0 { hhCancel(id, status) }
+    return 0
+}
+
+fn hhWindow(conn: u64, number: u64, increment: u64) -> u64 {
+    if increment == 0 { return 1 }
+    id = conn
+    field = 7
+    if number != 0 {
+        id = hhFind(conn, number)
+        if id == 0 { return 0 }
+        field = 18
+    }
+    value = slotGet(id, field) + increment
+    if value > 2147483647 && value < 9223372036854775808 { return 3 }
+    slotSet(id, field, value)
+    return 0
+}
+
+fn hhSettings(conn: u64, data: u8[], flags: u64) -> u64 {
+    if data.len % 6 != 0 { return 6 }
+    if (flags & 1) != 0 {
+        if data.len != 0 { return 6 }
+        return 0
+    }
+    old = slotGet(conn, 6)
+    window = h2.settings(data, data.len, old)
+    if window > 2147483647 { return 1 }
+    if old != window {
+        slotSet(conn, 6, window)
+        p = slotGet(slotGet(conn, 1), 17)
+        while p != 0 {
+            if slotGet(p, 15) == conn && hhStream(p) {
+                adjusted = slotGet(p, 18) + window - old
+                if adjusted > 2147483647 && adjusted < 9223372036854775808 { return 3 }
+                slotSet(p, 18, adjusted)
+            }
+            p = slotGet(p, 11)
+        }
+    }
+    if !h2.send(slotGet(conn, 0), h2.Frame(4, 1, 0, 0), data, 0) { return 2 }
+    return 0
+}
+
+fn hhFrame(conn: u64, kind: u64, flags: u64, number: u64, data: u8[]) -> u64 {
+    if slotGet(conn, 14) == 0 {
+        if kind != 4 || (flags & 1) != 0 { return 1 }
+        slotSet(conn, 14, 1)
+    }
+    fd = slotGet(conn, 0)
+    continuation = slotGet(conn, 12)
+    if continuation != 0 && (kind != 9 || number != continuation) { return 1 }
+    if kind == 4 {
+        if number != 0 { return 1 }
+        return hhSettings(conn, data, flags)
+    }
+    if kind == 6 {
+        if number != 0 || data.len != 8 { return 6 }
+        if (flags & 1) == 0 && !h2.send(fd, h2.Frame(6, 1, 0, 8), data, 0) { return 2 }
+        return 0
+    }
+    if kind == 8 {
+        if data.len != 4 { return 6 }
+        return hhWindow(conn, number, h2.word(data, 0) & 2147483647)
+    }
+    if kind == 7 { return sock.error() }
+    if kind > 9 { return 0 }
+    if number == 0 || (number & 1) == 0 || kind == 5 { return 1 }
+    if kind == 2 {
+        if data.len != 5 { return 6 }
+        return 0
+    }
+    if kind == 3 {
+        if data.len != 4 { return 6 }
+        id = hhFind(conn, number)
+        if id != 0 { hhCancel(id, 0) }
+        return 0
+    }
+    start = 0
+    stop = data.len
+    if kind != 9 && (flags & 8) != 0 {
+        if stop == 0 || data[0] >= stop { return 1 }
+        stop = stop - data[0]
+        start = 1
+    }
+    if kind == 0 {
+        id = hhFind(conn, number)
+        if id == 0 {
+            if number > slotGet(conn, 5) { return 1 }
+            if data.len != 0 { h2.control(fd, 8, 0, data.len) }
+            return 0
+        }
+        code = hhInput(id, data, start, stop - start, data.len, (flags & 1) != 0)
+        if code != 0 { hhCancel(id, code) }
+        return 0
+    }
+    if kind == 1 {
+        if (flags & 32) != 0 {
+            if stop - start < 5 { return 6 }
+            if (h2.word(data, start) & 2147483647) == number { return 1 }
+            start = start + 5
+        }
+        slotSet(conn, 12, number)
+        slotSet(conn, 13, flags)
+    } else if continuation == 0 { return 1 }
+    block = slotBlob(conn, 1)
+    if block.len + stop - start > 65536 || !slotAppend(conn, 1, data, start, stop - start) { return 11 }
+    if (flags & 4) == 0 { return 0 }
+    return hhBlock(conn, number, slotGet(conn, 13))
+}
+
+fn hhComplete(data: u8[]) -> bool {
+    if data.len < 9 { return false }
+    n = h2.word(data, 0) >> 8
+    return n > 16384 || n + 9 <= data.len
+}
+
+// Consume one complete frame per pass, leaving partial network reads in
+// the peer slot. A slow preface or incomplete frame cannot stop a sibling.
+fn hhRead(conn: u64) -> u64 {
+    raw = slotBlob(conn, 0)
+    if !hhComplete(raw) {
+        packet = bytes(16384)
+        n = hsRead(conn, mut packet)
+        if n == sock.error() - 1 { return 0 }
+        if n == 0 || n > packet.len { return sock.error() }
+        if !slotAppend(conn, 0, packet, 0, n) { return 2 }
+        raw = slotBlob(conn, 0)
+        if !hhComplete(raw) { return 0 }
+    }
+    size = h2.word(raw, 0) >> 8
+    if size > 16384 { return 6 }
+    data = snapshot(raw, 9, size)
+    rest = snapshot(raw, 9 + size, raw.len - 9 - size)
+    if !data.ok || !rest.ok { return 2 }
+    slotSave(conn, 0, rest.value)
+    slotSet(conn, 3, sock.now() + slotGet(slotGet(conn, 1), 9))
+    return hhFrame(conn, raw[3], raw[4], h2.word(raw, 5) & 2147483647, data.value)
+}

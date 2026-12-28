@@ -1,0 +1,222 @@
+// Listener words 0..9 hold the descriptor, port, started flag, streaming
+// flag, body/header/peer limits and read/write/idle intervals. Words 10..16
+// match Metrics. Peers form a list with head 17 and tail 22, and 21 tracks
+// the aggregate size of buffered uploads.
+fn hsListener(key: string) -> u64 {
+    if key.len > 0 && key[0] == '@' { return slotID(key, "@", 1) }
+    return slotID(key, "hs:", 1)
+}
+
+fn hsRequest(key: string) -> u64 {
+    id = slotID(key, "hr:", 2)
+    if id == 0 || slotGet(id, 2) != 1 { return 0 }
+    return id
+}
+
+fn hsExpired() -> string { return "unknown or expired HTTP request" }
+fn hsClosed() -> string { return "unknown or closed HTTP server" }
+
+fn hsCount(id: u64, index: u64) {
+    slotSet(id, index, slotGet(id, index) + 1)
+}
+
+fn hsBind(host: string, number: u64, mut addr: u8[]) -> Result<u64> {
+    if !hsAddress(host, number, mut addr) { return failure("expected an IPv4 or IPv6 listen address") }
+    fd = sock.tcp(addr[0])
+    if fd == sock.error() { return failure("cannot create HTTP socket") }
+    option = bytes(4)
+    option[0] = 1
+    if linuxsys.osSetOption(fd, 1, 2, option) != 0 ||
+        (addr[0] == 10 && linuxsys.osSetOption(fd, 41, 26, option) != 0) ||
+        linuxsys.osBind(fd, addr) != 0 || linuxsys.osListen(fd, 64) != 0 {
+        sock.close(fd)
+        return failure("cannot bind HTTP listener")
+    }
+    return success(fd)
+}
+
+fn listen(host: string, number: u64) -> Result {
+    if number > 65535 { return failure("HTTP port must be in 0..65535") }
+    live = 0
+    for i in 0..4096 {
+        if slotAt(i, 1) != 0 { live = live + 1 }
+    }
+    if live >= 8 { return failure("too many HTTP servers") }
+    size = 16
+    if contains(host, ":") { size = 28 }
+    addr = heap(size)
+    fd = hsBind(host, number, mut addr)?
+    local = bytes(28)
+    if linuxsys.osLocal(fd, mut local) != 0 {
+        sock.close(fd)
+        return failure("cannot read HTTP listen address")
+    }
+    id = slotNew(1)
+    if id == 0 {
+        sock.close(fd)
+        return failure("too many HTTP servers")
+    }
+    slotSet(id, 0, fd)
+    slotSet(id, 1, local[2] * 256 + local[3])
+    slotSet(id, 4, 16777216)
+    slotSet(id, 5, 8192)
+    slotSet(id, 6, 64)
+    for i in 7..10 { slotSet(id, i, 5000) }
+    return success("hs:" + text(id))
+}
+
+fn port(key: string) -> Result {
+    s = hsListener(key)
+    if s == 0 { return failure(hsClosed()) }
+    return success(text(slotGet(s, 1)))
+}
+
+fn configureNative(key: string, option: string, value: string, n: u64) -> Result {
+    s = hsListener(key)
+    if s == 0 && option == "reloadTLS" {
+        req = hsRequest(key)
+        if req != 0 { s = slotGet(req, 1) }
+    }
+    if s == 0 { return failure(hsClosed()) }
+    if option == "reloadTLS" { return hostSetting(s, option, value, n) }
+    if slotGet(s, 2) != 0 { return failure("configure HTTP before accepting requests") }
+    if option == "streaming" {
+        if n == 0 && slotGet(s, 4) > 16777216 { return failure("reduce the body limit before buffering") }
+        slotSet(s, 3, n)
+    } else if option == "maxBody" {
+        if slotGet(s, 3) == 0 && n > 16777216 {
+            return failure("expected 1..16 MiB buffered or up to 1 TiB streamed")
+        }
+        slotSet(s, 4, n)
+    } else if option == "maxHeaders" { slotSet(s, 5, n) }
+    else if option == "maxConnections" {
+        if n > 4096 { return failure("HTTP peer table capacity exceeded") }
+        if linuxsys.osListen(slotGet(s, 0), n) != 0 { return failure("cannot set HTTP listen backlog") }
+        slotSet(s, 6, n)
+    } else if option == "readTimeout" { slotSet(s, 7, n) }
+    else if option == "writeTimeout" { slotSet(s, 8, n) }
+    else if option == "idleTimeout" { slotSet(s, 9, n) }
+    else { return hostSetting(s, option, value, n) }
+    return success("")
+}
+
+fn metricSnapshot(key: string, mut out: u64[]) -> Result {
+    if out.len != 7 { return failure("expected seven HTTP counters") }
+    s = hsListener(key)
+    if s == 0 {
+        id = hsRequest(key)
+        if id == 0 { return failure(hsExpired()) }
+        s = slotGet(id, 1)
+    }
+    for i in 0..7 { out[i] = slotGet(s, 10 + i) }
+    return success("")
+}
+
+// A new generation is allocated for every dispatch, even on keep-alive.
+// Peer words 0..11 hold fd, listener, dispatched, deadline, read-on-first,
+// request count, HTTP/1.1, HEAD, keep, responding and the two list links.
+// The remaining twenty words are direct.vel's wireInput state.
+fn hsAttach(s: u64, id: u64, fd: u64, count: u64, delay: u64, first: u64) {
+    slotSet(id, 0, fd)
+    slotSet(id, 1, s)
+    slotSet(id, 3, sock.now() + delay)
+    slotSet(id, 4, first)
+    slotSet(id, 5, count)
+    slotSet(id, 19, slotGet(s, 5))
+    slotSet(id, 20, slotGet(s, 4))
+    slotSet(id, 21, slotGet(s, 3))
+    last = slotGet(s, 22)
+    if last == 0 { slotSet(s, 17, id) }
+    else { slotSet(last, 11, id) }
+    slotSet(id, 10, last)
+    slotSet(s, 22, id)
+    hsCount(s, 10)
+}
+
+// Move a serviced stream or connection behind its siblings so that a
+// continuously readable peer cannot starve window updates or replies.
+fn hsRotate(s: u64, id: u64) {
+    next = slotGet(id, 11)
+    if next == 0 { return }
+    prev = slotGet(id, 10)
+    if prev == 0 { slotSet(s, 17, next) }
+    else { slotSet(prev, 11, next) }
+    slotSet(next, 10, prev)
+    tail = slotGet(s, 22)
+    slotSet(tail, 11, id)
+    slotSet(id, 10, tail)
+    slotSet(id, 11, 0)
+    slotSet(s, 22, id)
+}
+
+fn hsDrop(id: u64, closeFd: bool) {
+    s = slotGet(id, 1)
+    prev = slotGet(id, 10)
+    next = slotGet(id, 11)
+    if prev == 0 { slotSet(s, 17, next) }
+    else { slotSet(prev, 11, next) }
+    if next == 0 { slotSet(s, 22, prev) }
+    else { slotSet(next, 10, prev) }
+    if hhStream(id) {
+        conn = slotGet(id, 15)
+        slotSet(conn, 8, slotGet(conn, 8) - 1)
+        sock.close(slotGet(id, 17))
+    } else { slotSet(s, 10, slotGet(s, 10) - 1) }
+    if slotGet(id, 2) == 1 || slotGet(id, 2) == 2 { slotSet(s, 13, slotGet(s, 13) - 1) }
+    if slotGet(id, 21) == 0 {
+        payload = slotBlob(id, 2)
+        partial = slotBlob(id, 12)
+        batch = slotBlob(id, 15)
+        slotSet(s, 21, slotGet(s, 21) - payload.len - partial.len - batch.len)
+    }
+    if slotGet(id, 2) == 5 { sock.close(slotGet(id, 4)) }
+    if closeFd { hostReleaseFD(id) }
+    slotFree(id)
+}
+
+fn shutdown(key: string) -> Result {
+    req = hsRequest(key)
+    if req != 0 {
+        owner = slotGet(req, 1)
+        if slotGet(owner, 27) == 0 && slotText(req, 9) != "HTTP/3" { return failure(hsClosed()) }
+        slotSet(owner, 28, slotGet(owner, 28) | 1)
+        slotSet(req, 8, 0)
+        return success("")
+    }
+    s = hsListener(key)
+    if s == 0 { return failure(hsClosed()) }
+    hostQuicClose(s)
+    sock.close(slotGet(s, 0))
+    while slotGet(s, 17) != 0 { hsDrop(slotGet(s, 17), true) }
+    slotFree(s)
+    return success("")
+}
+
+fn hsSend(id: u64, data: u8[], start: u64, n: u64, deadline: u64) -> bool {
+    if n == 0 { return true }
+    now = sock.now()
+    return now < deadline && sock.send(slotGet(id, 0), data, start, n, deadline - now) == n
+}
+
+fn hsRead(id: u64, mut data: u8[]) -> u64 {
+    return sock.kRead(slotGet(id, 0), mut data, 0, data.len)
+}
+
+fn hsControl(id: u64, status: u64) -> bool {
+    out = bytes(160)
+    state = array(1)
+    state[0] = status
+    blank = bytes(1)
+    n = directWrite(blank, mut out, state, 1)
+    return n > 0 && n <= out.len && sock.kWrite(slotGet(id, 0), out, 0, n) == n
+}
+
+fn hsReject(id: u64, status: u64) {
+    s = slotGet(id, 1)
+    if status != 0 && status != sock.error() {
+        hsCount(s, 14)
+        if status == 408 { hsCount(s, 15) }
+        if slotGet(id, 9) == 0 { hsControl(id, status) }
+    }
+    hsDrop(id, true)
+}

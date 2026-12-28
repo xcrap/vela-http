@@ -1,0 +1,55 @@
+// A handed-off WebSocket outlives its request worker. The supervisor keeps
+// the other end of the report channel until shutdown. EOF on that channel
+// ends the callback loop even when the WebSocket is idle.
+fn hwCallbacks(id: u64, control: u64, message: fn(string) -> Result) {
+    // The short-lived request worker exits after transferring the socket.
+    // The report channel now supplies the lifetime of the supervisor.
+    linuxsys.osParentSignal(1, 0, 0, 0, 0)
+    slotSet(id, 28, 0)
+    key = "W" + text(id)
+    while slotKind(id) == 5 {
+        if sock.kWait(control, 0, 0) == 1 { return }
+        ready = wsPollNative(key, 50)
+        if !ready.ok || slotKind(id) != 5 || (slotGet(id, 6) & 6) != 0 { return }
+        if ready.value == "1" {
+            // Callback state is 1 until exactly one complete message has
+            // been read, 2 after that read, and 0 outside the callback.
+            slotSet(id, 29, 1)
+            result = message(key)
+            if !result.ok || slotKind(id) != 5 || slotGet(id, 29) != 2 { return }
+            slotSet(id, 29, 0)
+            deadline = sock.now() + slotGet(id, 2)
+            if (slotGet(id, 6) & 1) != 0 {
+                closed = hSendDrain(id, key, deadline)
+                return
+            }
+            if hSendFlush(id, deadline) != 1 { return }
+        }
+    }
+}
+
+fn wsHandoff(key: string, message: fn(string) -> Result) -> Result {
+    id = hSendSlot(key)
+    if id == 0 { return failure(hSendInvalid()) }
+    s = slotGet(id, 28)
+    if s == 0 || slotGet(s, 27) == 0 || slotGet(s, 31) != 0 ||
+        slotGet(id, 6) != 0 || slotGet(id, 16) != 0 || slotGet(id, 29) != 0 {
+        return failure("handoff requires a fresh concurrent WebSocket upgrade with no queued output")
+    }
+    channel = slotText(s, 15)
+    control = rangeNumber(channel, 0, channel.len)?
+    pid = linuxsys.osFork()
+    if pid == 0 {
+        hwCallbacks(id, control, message)
+        hSendRelease(id)
+        sock.close(control)
+        sock.quit(0)
+        return failure("WebSocket callback process did not exit")
+    }
+    if pid > 2147483647 { return failure("WebSocket handoff unavailable or full") }
+    // The worker retains neither the descriptor nor a usable socket handle.
+    sock.close(slotGet(id, 0))
+    slotFree(id)
+    slotSet(s, 31, 5)
+    return success("")
+}
