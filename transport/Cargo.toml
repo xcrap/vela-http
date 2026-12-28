@@ -8,7 +8,6 @@ publish = false
 crate-type = ["staticlib"]
 
 [dependencies]
-base64 = "0.22"
 bytes = "1"
 http = "1"
 libc = "0.2"

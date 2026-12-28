@@ -89,6 +89,82 @@ fn matchesTag(list: string, tag: string, weak: bool) -> bool {
     return false
 }
 
+// Native fields follow the original validator order: device, inode, size,
+// mtime seconds/nanoseconds, ctime seconds/nanoseconds. They come from one
+// fstat of the open file and keep the original two's-complement bit patterns.
+fn assetSize(file: string) -> Result<u64> {
+    return assetInfo(file, 2)
+}
+
+fn assetTag(file: string) -> Result {
+    out = heap(120) // 7 hexadecimal u64s, 6 hyphens and 2 quotes
+    out[0] = '"'
+    end = 1
+    for field in 0..7 {
+        if field != 0 {
+            out[end] = '-'
+            end = end + 1
+        }
+        n = assetInfo(file, field)?
+        end = wireNumber(mut out, end, n, 16)
+    }
+    out[end] = '"'
+    tag = snapshot(out, 0, end + 1)?
+    return bytesText(tag)
+}
+
+fn monthDays(year: u64, month: u64) -> u64 {
+    if month == 2 {
+        if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { return 29 }
+        return 28
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 { return 30 }
+    return 31
+}
+
+fn datePair(value: u64) -> string {
+    if value < 10 { return "0" + text(value) }
+    return text(value)
+}
+
+fn assetDate(seconds: u64) -> Result {
+    // Wrapping addition rebases signed Unix seconds at Monday, 1 Jan 1601.
+    // The single upper bound also excludes all earlier timestamps.
+    since = seconds + 11_644_473_600
+    if since >= 265_046_774_400 { return failure("asset modification time out of range") }
+    days = since / 86400
+    weekday = ((days + 1) % 7) * 3
+
+    // Gregorian cycles begin just after a leap year. Cap the last century
+    // and the last year so their leap day stays in the current cycle.
+    year = 1601 + days / 146097 * 400
+    days = days % 146097
+    centuries = days / 36524
+    if centuries > 3 { centuries = 3 }
+    days = days - centuries * 36524
+    year = year + centuries * 100 + days / 1461 * 4
+    days = days % 1461
+    years = days / 365
+    if years > 3 { years = 3 }
+    year = year + years
+    days = days - years * 365
+
+    month = 1
+    while days >= monthDays(year, month) {
+        days = days - monthDays(year, month)
+        month = month + 1
+    }
+    i = (month - 1) * 3
+    name = slice("SunMonTueWedThuFriSat", weekday, weekday + 3)?
+    mon = slice("JanFebMarAprMayJunJulAugSepOctNovDec", i, i + 3)?
+    clock = datePair(since / 3600 % 24) + ":" + datePair(since / 60 % 60) + ":" + datePair(since % 60)
+    return success(name + ", " + datePair(days + 1) + " " + mon + " " + text(year) + " " + clock + " GMT")
+}
+
+fn assetModified(file: string) -> Result {
+    return assetDate(assetInfo(file, 3)?)
+}
+
 // Compare validated IMF-fixdates as ordered calendar fields at one-second
 // resolution. Invalid dates have no effect on a conditional request.
 fn dateToken(names: string, value: string) -> u64 {
@@ -113,14 +189,7 @@ fn dateKey(s: string) -> Result<u64> {
     hour = rangeNumber(s, 17, 19)?
     minute = rangeNumber(s, 20, 22)?
     second = rangeNumber(s, 23, 25)?
-    last = 31
-    if month == 2 {
-        last = 28
-        if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { last = 29 }
-    } else if month == 4 || month == 6 || month == 9 || month == 11 {
-        last = 30
-    }
-    if weekday == 0 || year < 1601 || month == 0 || day == 0 || day > last ||
+    if weekday == 0 || year < 1601 || month == 0 || day == 0 || day > monthDays(year, month) ||
         hour > 23 || minute > 59 || second > 60 {
         return failure("invalid HTTP date")
     }

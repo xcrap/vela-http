@@ -1,5 +1,7 @@
 """Verify Vela's file/conditional and encoding selection against independent decoders."""
 from pathlib import Path
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime, formatdate
 import ctypes
 import gzip
 import shutil
@@ -28,6 +30,14 @@ fn main() {
         if path == "/stop" {
             http.respond(req, 204, "", "")?
             running = false
+        } else if path == "/date" {
+            seconds = http.header(req, "Seconds")?
+            value = http.assetDate(http.rangeNumber(seconds, 0, seconds.len)?)
+            if value.ok {
+                http.respond(req, 200, "", value.value)?
+            } else {
+                http.respond(req, 400, "", value.error)?
+            }
         } else if path == "/compressed" {
             http.respondCompressed(req, 200, "Content-Type: text/plain", data)?
         } else if path == "/unsafe" {
@@ -47,7 +57,8 @@ class Content(unittest.TestCase):
         cls.addClassCleanup(temp.cleanup)
         d = Path(temp.name)
         cls.raw = bytes(range(256)) * 8200
-        (d/'asset').write_bytes(cls.raw)
+        cls.asset = d/'asset'
+        cls.asset.write_bytes(cls.raw)
         (d/'link').symlink_to('asset')
         (d/'text').write_bytes(TEXT)
         (d/'server.vel').write_text(SOURCE)
@@ -144,6 +155,34 @@ class Content(unittest.TestCase):
         self.assertEqual(self.get(**{'If-Range':tag, 'Range':'bytes=1-2'})[2],b'\x01\x02')
         self.assertEqual(self.get(method='POST')[0],405)
         self.assertEqual(self.get('/unsafe')[0],404)
+
+    def test_exact_validators(self):
+        stat = self.asset.stat()
+        fields = (stat.st_dev, stat.st_ino, stat.st_size,
+                  *divmod(stat.st_mtime_ns, 10**9), *divmod(stat.st_ctime_ns, 10**9))
+        expected = '"' + '-'.join(f'{n % 2**64:x}' for n in fields) + '"'
+        status, headers, _ = self.get(method='HEAD')
+        self.assertEqual(status, 200)
+        self.assertEqual(headers['ETag'], expected)
+        self.assertEqual(headers['Last-Modified'], formatdate(fields[3], usegmt=True))
+
+    def test_calendar_boundaries(self):
+        # Exercise the full HTTP calendar independently of filesystem date limits.
+        epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+        for year, month, day in [(1601, 1, 1), (1700, 3, 1), (1900, 3, 1),
+                                 (1970, 1, 1), (2000, 2, 29), (2001, 1, 1),
+                                 (2100, 3, 1), (2401, 1, 1), (9999, 12, 31)]:
+            midnight = datetime(year, month, day, tzinfo=timezone.utc)
+            for offset in (-1, 0, 3723, 86399):
+                seconds = (midnight - epoch).days * 86400 + offset
+                with self.subTest(seconds=seconds):
+                    status, _, text = self.get('/date', Seconds=str(seconds % 2**64))
+                    if year == 1601 and offset < 0:
+                        self.assertEqual(status, 400)
+                    else:
+                        value = midnight + timedelta(seconds=offset)
+                        self.assertEqual((status, text.decode()), (200, format_datetime(value, usegmt=True)))
+        self.assertEqual(self.get('/date', Seconds='253402300800')[0], 400)
 
     def test_date_preconditions(self):
         old = 'Sun, 06 Nov 1994 08:49:37 GMT'

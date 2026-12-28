@@ -29,7 +29,7 @@ pub fn config(mut tls: rustls::ServerConfig, limits: Limits) -> Result<ServerCon
     let crypto = QuicServerConfig::try_from(tls).map_err(|e| e.to_string())?;
     let mut transport = TransportConfig::default();
     transport
-        .max_concurrent_bidi_streams(16u32.into())
+        .max_concurrent_bidi_streams(limits.streams.unwrap_or(16).into())
         .max_concurrent_uni_streams(8u32.into())
         .stream_receive_window((256u32 * 1024).into())
         .receive_window((1024u32 * 1024).into())

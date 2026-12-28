@@ -1,0 +1,115 @@
+// Fields are length framed so newlines in values are data, never delimiters.
+// An empty media type denotes text. File descriptors carry the local path,
+// and only its final component will become a quoted filename on the wire.
+fn quotedPartName(s: string, start: u64) -> bool {
+    if start >= s.len { return false }
+    i = start
+    while i < s.len {
+        c = s[i]
+        if c < 32 || c == 127 || c == '"' || c == 92 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn validPartType(media: string) -> bool {
+    slash = false
+    i = 0
+    for c in media {
+        if c == '/' {
+            if slash || i == 0 || i + 1 == media.len { return false }
+            slash = true
+        } else if !tokenByte(c) { return false }
+        i = i + 1
+    }
+    return slash
+}
+
+fn checkFilePart(path: string, media: string) -> Result {
+    if media.len > 255 || !validPartType(media) {
+        return failure("invalid HTTP multipart media type")
+    }
+    if path == "" || path.len >= maxPathBytes() { return failure("invalid HTTP upload path") }
+    i = path.len
+    while i > 0 && path[i - 1] != '/' { i = i - 1 }
+    if !quotedPartName(path, i) { return failure("invalid HTTP upload filename") }
+    return success("")
+}
+
+fn partLine(parts: string, start: u64) -> Result<u64> {
+    i = start
+    while i < parts.len && parts[i] != 10 { i = i + 1 }
+    if i == parts.len { return failure("invalid HTTP multipart description") }
+    return success(i)
+}
+
+// A description can come from an ordinary string. Validate every part before
+// opening any file, or before appending to a possibly truncated description.
+// An empty output requests validation only. For submission, store the part
+// count followed by the name end, media end, data start and end for each part.
+fn checkParts(parts: string, limit: u64, mut spans: u64[]) -> Result {
+    if parts.len > 16777216 { return failure("HTTP multipart description exceeds 16 MiB") }
+    i = 0
+    count = 0
+    while i < parts.len {
+        if count >= limit { return failure("HTTP multipart request exceeds 64 parts") }
+        at = 1 + 4 * count
+        count = count + 1
+        end = partLine(parts, i)?
+        if end - i > 255 || !quotedPartName(slice(parts, i, end)?, 0) {
+            return failure("invalid HTTP multipart name")
+        }
+        nameEnd = end
+        i = end + 1
+        end = partLine(parts, i)?
+        if end - i > 255 { return failure("invalid HTTP multipart media type") }
+        media = slice(parts, i, end)?
+        mediaEnd = end
+        i = end + 1
+        end = partLine(parts, i)?
+        length = rangeNumber(parts, i, end)
+        i = end + 1
+        if !length.ok || length.value > parts.len - i {
+            return failure("invalid HTTP multipart description")
+        }
+        end = i + length.value
+        if end < parts.len && parts[end] >= 128 && parts[end] < 192 {
+            return failure("invalid HTTP multipart description")
+        }
+        if media != "" {
+            if length.value >= maxPathBytes() { return failure("invalid HTTP upload path") }
+            checkFilePart(slice(parts, i, end)?, media)?
+        }
+        if spans.len != 0 {
+            if at + 4 > spans.len { return failure("multipart table too small") }
+            spans[at] = nameEnd
+            spans[at + 1] = mediaEnd
+            spans[at + 2] = i
+            spans[at + 3] = end
+        }
+        i = end
+    }
+    if spans.len != 0 { spans[0] = count }
+    return success("")
+}
+
+fn appendPart(parts: string, name: string, data: string, media: string) -> Result {
+    if name.len > 255 || !quotedPartName(name, 0) { return failure("invalid HTTP multipart name") }
+    if media != "" { checkFilePart(data, media)? }
+    unused = array(0)
+    checkParts(parts, 63, mut unused)?
+    frame = name + "\n" + media + "\n" + text(data.len) + "\n"
+    if data.len > 16777216 || parts.len + frame.len + data.len > 16777216 {
+        return failure("HTTP multipart description or field too large")
+    }
+    return success(parts + frame + data)
+}
+
+fn field(parts: string, name: string, value: string) -> Result {
+    return appendPart(parts, name, value, "")
+}
+
+fn file(parts: string, name: string, path: string, media: string) -> Result {
+    if media == "" { return failure("expected a media type for HTTP file") }
+    return appendPart(parts, name, path, media)
+}

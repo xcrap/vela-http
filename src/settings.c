@@ -1,6 +1,6 @@
 // Configure a direct listener before its first poll. Existing programs keep
 // their original budgets. The transport owns its own settings and counters.
-vx_result vx_http_configure(const char *id, const char *key, const char *value) {
+vx_result vx_http_configure(const char *id, const char *key, const char *value, uint64_t n) {
     if (vx_len(key) > 40) return vx_error("unknown HTTP setting");
 #ifdef VX_service
     if (*id == '@') {
@@ -8,33 +8,30 @@ vx_result vx_http_configure(const char *id, const char *key, const char *value) 
         snprintf(operation, sizeof operation, "set-%s", key);
         return vx_transport_read(id, operation, value);
     }
+#else
+    (void)value;
 #endif
     hs_server *s = hs_find_server(id);
     if (!s) return vx_error(hs_closed);
     if (s->started) return vx_error("configure HTTP before accepting requests");
-    uint64_t n = http_id(value);
     if (!strcmp(key, "streaming")) {
-        if (n != 1 && strcmp(value, "0")) return vx_error("streaming expects 0 or 1");
         if (!n && s->max_body > BODY_LIMIT) return vx_error("reduce the body limit before buffering");
         s->streaming = n != 0;
     } else if (!strcmp(key, "maxBody")) {
-        if (!n || n > (s->streaming ? 1ULL << 40 : BODY_LIMIT))
+        if (!s->streaming && n > BODY_LIMIT)
             return vx_error("expected 1..16 MiB buffered or up to 1 TiB streamed");
         s->max_body = n;
     } else if (!strcmp(key, "maxHeaders")) {
-        if (n < 512 || n > HC_HEADER_LIMIT) return vx_error("expected 512..65536 header bytes");
         s->max_headers = n;
     } else if (!strcmp(key, "maxConnections")) {
-        if (!n || n > HS_PEERS) return vx_error("expected 1..1024 HTTP connections");
+        // Keep the fixed peer table bound local to its native storage too.
+        if (n > HS_PEERS) return vx_error("HTTP peer table capacity exceeded");
         if (listen(s->fd, (int)n)) return vx_error("cannot set HTTP listen backlog");
         s->max_peers = (int)n;
-    } else {
-        if (!n || n > INT_MAX) return vx_error("unsupported HTTP setting or invalid timeout");
-        if (!strcmp(key, "readTimeout")) s->read_ms = n;
-        else if (!strcmp(key, "writeTimeout")) s->write_ms = n;
-        else if (!strcmp(key, "idleTimeout")) s->idle_ms = n;
-        else return vx_error("unsupported direct HTTP setting");
-    }
+    } else if (!strcmp(key, "readTimeout")) s->read_ms = n;
+    else if (!strcmp(key, "writeTimeout")) s->write_ms = n;
+    else if (!strcmp(key, "idleTimeout")) s->idle_ms = n;
+    else return vx_error("unsupported direct HTTP setting");
     return vx_ok("", 0);
 }
 

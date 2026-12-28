@@ -50,8 +50,20 @@ When a text protocol needs Base64, `http.submitBinary(q)?` queues a job for
 use with `http.poll`, `http.cancel` and `http.wait`. Its ordinary wait returns
 the same padded Base64 body as `http.sendBinary(q)?`. Calling `collectBytes`,
 `waitBytes` or `waitInto` instead retrieves the original bytes directly.
+To decode Base64 you already have, `http.decodeBlob(encoded)?` returns
+an owned `Blob`. Use `http.decodeInto(encoded, mut data)?` to reuse a
+buffer. Invalid input or insufficient space leaves that buffer unchanged.
 
-## Read incrementally into a reusable buffer
+## Read a stream as bytes
+
+Use `http.readChunkBytes(id)?` for an owned `Blob` of up to 64 KiB. Each
+chunk stays valid after later reads and after the job closes. An empty
+blob marks the end of the stream. Call `http.wait(id)?` to finish the job.
+If you need Base64, `http.readChunk(id)?` encodes one chunk at a time.
+Decode each chunk separately because each can have its own padding.
+
+All stream reads share a position, so you can switch between chunks and a
+reusable buffer without losing bytes.
 
 `http.readInto(id, mut data)?` returns the number of bytes read as a
 `u64`. A nonempty buffer of any size works. The next read picks up exactly

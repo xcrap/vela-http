@@ -32,6 +32,25 @@ fn main() {
         print(http.responseBody(http.wait(first)?))
         stale = http.waitBytes(first)
         print(!stale.ok)
+    } else if mode == "upload64" {
+        q.kind = "base64"
+        q.method = "POST"
+        q.body = arg(3)
+        if q.body != "" { q.headers = "Content-Type: image/png" }
+        id = http.submitBinary(q)?
+        raw = http.wait(id)?
+        print(http.statusCode(raw))
+        print(http.responseVersion(raw))
+        print(http.responseBody(raw))
+        stale = http.wait(id)
+        print(!stale.ok)
+    } else if mode == "binaryFailure" {
+        q.session = http.session()?
+        id = http.submitBinary(q)?
+        failed = http.wait(id)
+        stale = http.waitBytes(id)
+        print(!failed.ok && !stale.ok)
+        http.closeSession(q.session)?
     } else if mode == "blob" {
         r = http.sendBytes(q)?
         print(r.status)
@@ -92,6 +111,19 @@ fn main() {
             part = http.readChunk(id)?
         }
         http.wait(id)?
+    } else if mode == "rawChunks" {
+        id = http.stream(q)?
+        first = http.readChunkBytes(id)?
+        print(hex.encode(first))
+        part = http.readChunkBytes(id)?
+        while part.len > 0 {
+            print(hex.encode(part))
+            part = http.readChunkBytes(id)?
+        }
+        print(http.statusCode(http.wait(id)?))
+        print(hex.encode(first))
+        stale = http.readChunkBytes(id)
+        print(!stale.ok)
     } else if mode == "empty" {
         data = heap(0)
         print(http.responseBody(http.sendInto(q, mut data)?))
@@ -121,6 +153,44 @@ fn main() {
         print(http.responseBody("299\r\n\r\nlegacy"))
         print(http.responseVersion("299\r\n\r\nlegacy"))
         print(http.statusCode("200 40\r\n\r\ninvalid"))
+    } else if mode == "envelope" {
+        raw = arg(3)
+        r = http.response(raw)
+        print(r.status)
+        print(http.responseVersion(raw))
+        print(r.headers)
+        print(r.body)
+        print(r.status == http.statusCode(raw) && r.headers == http.responseHeaders(raw) &&
+            r.body == http.responseBody(raw))
+    } else if mode == "settings" || mode == "fields" {
+        if mode == "settings" {
+            q.options = arg(3)
+        } else {
+            q.method = "POST"
+            q.headers = arg(3)
+        }
+        id = http.submit(q)
+        if id.ok { http.cancel(id.value)? }
+        data = [1]
+        bytes = http.submitBytes(q, data)
+        if bytes.ok { http.cancel(bytes.value)? }
+        print(id.ok)
+        print(bytes.ok)
+    } else if mode == "redirectBytes" {
+        q.method = "POST"
+        q.options = http.options(2000, 8000, 2, 1, 0)
+        q.headers = http.addHeader("", "Content-Language", "pt")?
+        data = [0, 255, 0, 128]
+        id = http.submitBytes(q, data)?
+        data[1] = 9
+        reply = http.collectBytes(id)?
+        print(reply.status)
+        print(hex.encode(reply.body))
+    } else if mode == "redirectMethod" {
+        q.method = arg(3)
+        if q.method == "POST" { q.body = "discard on GET" }
+        q.options = http.options(2000, 8000, 10, 0, 0)
+        print(http.statusCode(http.send(q)?))
     } else if mode == "proxy" || mode == "tunnel" {
         q.url = "http://127.0.0.1:1/resource"
         q.options = http.version(q.options, "HTTP/1.1")?
@@ -223,6 +293,22 @@ class Peer(socketserver.StreamRequestHandler):
             data = PAYLOAD
         elif path == b"/tls":
             data = b"identified" if self.connection.getpeercert() else b"anonymous"
+        elif path in (b"/preserve", b"/see-other"):
+            if body != b"\x00\xff\x00\x80":
+                code = 400
+            elif path == b"/preserve":
+                code, extra = 307, [b"Location: /see-other"]
+            else:
+                code, extra = 303, [b"Location: /retry-get"]
+        elif path == b"/retry-get":
+            if sum(url == path for _, url, _ in self.server.requests) == 1:
+                code, data = 503, b"busy"
+            else:
+                data = b"\xff\x01"
+        elif path in (b"/301", b"/302", b"/303"):
+            code, extra = int(path[1:]), [b"Location: /resolved"]
+        elif path == b"/loop":
+            code, extra = 308, [b"Location: /loop"]
         elif path == b"/pair":
             try:
                 self.server.barrier.wait(timeout=5)
@@ -238,7 +324,7 @@ class Peer(socketserver.StreamRequestHandler):
             head += field + b"\r\n"
         head += b"Content-Length: %d\r\nConnection: close\r\n\r\n" % (len(data) + (path == b"/short"))
         try:
-            self.wfile.write(head + data)
+            self.wfile.write(head if method == b"HEAD" else head + data)
         except (BrokenPipeError, ConnectionResetError):
             pass
 
@@ -303,6 +389,19 @@ class Peer(socketserver.StreamRequestHandler):
             fields[1] = b"Content-Range: bytes 65539-1073741824/1073741825"
         if path == b"/range/encoded":
             fields.append(b"Content-Encoding: gzip")
+        if path == b"/range/repeated":
+            fields.append(fields[1])
+        if path == b"/range/multipart":
+            fields.append(b"Content-Type: MultiPart/ByteRanges; boundary=b")
+        if path == b"/range/wildcard":
+            fields[1] = fields[1].split(b"/")[0] + b"/*"
+        if path == b"/range/overflow":
+            fields[1] = b"Content-Range: bytes 65539-18446744073709551615/0"
+        if path == b"/range/whole":
+            return 200, fields, data
+        if path == b"/range/mixed-case":
+            fields[1] = fields[1].replace(b"Content-Range: bytes", b"cOnTent-RAngE:\tBYTES") + b" \t"
+            fields.append(b"Content-Encoding: Identity")
         return 206, fields, data
 
 
@@ -332,7 +431,7 @@ class ClientOps(unittest.TestCase):
         self.addCleanup(server.shutdown)
 
     def invoke(self, mode, path="", arg=None, error=False):
-        result = subprocess.run([self.exe, mode, self.base+path, arg or self.dest],
+        result = subprocess.run([self.exe, mode, self.base+path, self.dest if arg is None else arg],
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, int(error), (result.stderr, result.stdout[:200]))
         self.assertEqual(list(self.work.glob('.vela-http-*')), [])
@@ -340,6 +439,36 @@ class ClientOps(unittest.TestCase):
 
     def test_submit_binary_overlap(self):
         self.assertEqual(self.invoke("queued", "/pair"), ["AP8AgA==", "AP8AgA==", "true"])
+
+    def test_base64_compatibility_and_empty_upload(self):
+        for invalid in ("Zh==", "AAA", "AA=A", "AA==AA=="):
+            self.invoke("upload64", "/binary", invalid, error=True)
+        self.assertEqual(self.server.requests, [])
+        self.assertEqual(self.invoke("upload64", "/binary", ""), ["200", "HTTP/1.1", "", "true"])
+        self.assertEqual(self.invoke("upload64", "/binary", "AP8AgA=="),
+                         ["200", "HTTP/1.1", "AP8AgA==", "true"])
+        empty, image = self.server.requests
+        self.assertEqual(empty[2][b"content-type"], b"application/octet-stream")
+        self.assertEqual(empty[2][b"content-length"], b"0")
+        self.assertEqual(image[2][b"content-type"], b"image/png")
+        self.assertEqual(image[2][b"content-length"], b"4")
+        self.assertEqual(self.invoke("binaryFailure", "/short"), ["true"])
+
+    def test_client_policy_is_checked_vela(self):
+        source = self.work / "main.vel"
+        details = json.loads(subprocess.check_output([ROOT / 'vela', 'map', source, '--json']))
+        symbols = {item["name"]: item for item in details["symbols"]}
+        for name in ("field", "file", "statusCode", "responseHeaders", "responseBody",
+                     "responseVersion", "queue", "queueBytes", "wait", "readChunk"):
+            self.assertEqual(symbols["http." + name]["file"], "@std/http.vel")
+        for name in ("http.queue", "http.queueBytes"):
+            self.assertIn("http.transferDecision", symbols[name]["calls"])
+            self.assertIn("http.resumeDecision", symbols[name]["calls"])
+            self.assertIn("http.clientFields", symbols[name]["calls"])
+        self.assertIn("http.decodeBlob", symbols["http.queue"]["calls"])
+        self.assertIn("http.encodeBytes", symbols["http.wait"]["calls"])
+        self.assertIn("http.encodeBytes", symbols["http.readChunk"]["calls"])
+        self.assertEqual(self.server.requests, [])
 
     def test_blobs_and_owned_upload(self):
         self.assertEqual(self.invoke("blob", "/binary"),
@@ -373,11 +502,78 @@ class ClientOps(unittest.TestCase):
         self.assertEqual(first, "00")
         self.assertEqual(b"".join(map(base64.b64decode, rest)), b"\xff\x00\x80")
 
+    def test_owned_stream_chunks(self):
+        rows = self.invoke("rawChunks", "/large")
+        self.assertEqual(rows[-3:], ["200", rows[0], "true"])
+        self.assertEqual(bytes.fromhex("".join(rows[:-3])), PAYLOAD)
+        self.assertTrue(all(0 < len(row) <= 65536 * 2 for row in rows[:-3]))
+        self.assertEqual(self.invoke("rawChunks", "/empty"), ["", "204", "", "true"])
+
     def test_negotiated_version(self):
         self.assertEqual(self.invoke("protocol", "/", "HTTP/1.1"), ["true", "HTTP/1.1", "from origin"])
         self.assertEqual(self.invoke("auto", "/old"), ["HTTP/1.0", "from origin", "299", "legacy", "", "0"])
         self.invoke("protocol", "/old", "HTTP/1.1", error=True)
         self.invoke("protocol", "/", "HTTP/3", error=True)
+
+    def test_envelope_offsets_and_version(self):
+        for suffix, version in (("", ""), (" 10", "HTTP/1.0"), (" 11", "HTTP/1.1"),
+                                (" 20", "HTTP/2"), (" 30", "HTTP/3")):
+            with self.subTest(version=version):
+                raw = "418" + suffix + "\r\nHTTP-Version: bogus\r\nX-Key: São\r\n\r\n🌊\r\n\r\nnext"
+                self.assertEqual(self.invoke("envelope", arg=raw),
+                                 ["418", version, "HTTP-Version: bogus", "X-Key: São", "🌊", "", "next", "true"])
+                self.assertEqual(self.invoke("envelope", arg="204" + suffix + "\r\n\r\n"),
+                                 ["204", version, "", "", "true"])
+        for bad in ("2a0", "099", "600", "200 1", "200 12", "200 21", "200 30 ", "200 11\nX"):
+            self.assertEqual(self.invoke("envelope", arg=bad + "\r\n\r\nbody"), ["0", "", "", "", "true"])
+        self.assertEqual(self.invoke("envelope", arg="200 20\r\nX: truncated"), ["0", "", "", "", "true"])
+        self.assertEqual(self.server.requests, [])
+
+    def test_policy_limits_for_text_and_bytes(self):
+        for settings in ("300000,3600000,10,5,60000", "1,1,0,0,0", "version HTTP/1.1\nproxy \n"):
+            self.assertEqual(self.invoke("settings", arg=settings), ["true", "true"])
+        for settings in (
+            "300001,1,0,0,0", "1,3600001,0,0,0", "1,1,11,0,0", "1,1,0,6,0", "1,1,0,0,60001",
+            "1,0,0,0,0", "0,1,0,0,0", "1,1,0,0", "1,1,0,0,0,", "1,1,0,0,0,0", "1,1,-1,0,0",
+            "18446744073709551616,1,0,0,0", "1,1,,0,0", "stream 1,1,1,0,0", "stream 1,1,0,1,0",
+            "proxy \nproxy \n", "version HTTP/1.1\nversion HTTP/1.1\n", "unknown x\n", "binary stream ",
+        ):
+            with self.subTest(settings=settings):
+                self.assertEqual(self.invoke("settings", arg=settings), ["false", "false"])
+        self.assertEqual(self.server.requests, [])
+
+    def test_request_header_policy_for_text_and_bytes(self):
+        for valid in ("X-Empty:\t\r\n", "X: y\r\n" * 128, "X:" + "a" * 65534):
+            self.assertEqual(self.invoke("fields", arg=valid), ["true", "true"])
+        for key in ("Host", "content-Length", "transfer-encoding", "Connection", "PROXY-AUTHORIZATION",
+                    "proxy-connection", "Trailer", "Upgrade", "tE"):
+            self.assertEqual(self.invoke("fields", arg=key + ": x"), ["false", "false"])
+        for bad in ("X: y\r\n" * 129, "X:" + "a" * 65535, "X: one\nOther: two", "bad name:",
+                    "X: a\r", "X: a\r\n\r\n", "X: a\x7f", "authorization:\r\nAuthorization: x",
+                    "content-Type: a\r\nCONTENT-TYPE: b"):
+            self.assertEqual(self.invoke("fields", arg=bad), ["false", "false"])
+        self.assertEqual(self.server.requests, [])
+
+    def test_redirected_binary_upload_then_retry(self):
+        self.assertEqual(self.invoke("redirectBytes", "/preserve"), ["200", "ff01"])
+        self.assertEqual([request[:2] for request in self.server.requests],
+                         [(b"POST", b"/preserve"), (b"POST", b"/see-other"),
+                          (b"GET", b"/retry-get"), (b"GET", b"/retry-get")])
+        for _, _, headers in self.server.requests[:2]:
+            self.assertEqual(headers[b"content-language"], b"pt")
+            self.assertEqual(headers[b"content-type"], b"application/octet-stream")
+        for _, _, headers in self.server.requests[2:]:
+            self.assertFalse(any(key.startswith(b"content-") for key in headers))
+
+    def test_redirect_methods_and_maximum_hops(self):
+        for route, original, final in (("/301", "POST", b"GET"), ("/302", "POST", b"GET"),
+                                       ("/303", "HEAD", b"HEAD")):
+            with self.subTest(route=route):
+                self.assertEqual(self.invoke("redirectMethod", route, original), ["200"])
+                self.assertEqual(self.server.requests[-1][:2], (final, b"/resolved"))
+                self.assertNotIn(b"content-type", self.server.requests[-1][2])
+        self.assertEqual(self.invoke("redirectMethod", "/loop", "GET"), ["308"])
+        self.assertEqual(sum(r[1] == b"/loop" for r in self.server.requests), 11)
 
     def test_h2_prior_knowledge(self):
         result = subprocess.run([self.exe, "protocol", self.base, "HTTP/2"],
@@ -414,12 +610,16 @@ class ClientOps(unittest.TestCase):
         self.assertEqual(headers[b"range"], b"bytes=65539-")
         self.assertEqual(headers[b"if-range"], b'"v1"')
         self.assertEqual(headers[b"accept-encoding"], b"identity")
+        self.dest.write_bytes(PAYLOAD[:PREFIX])
+        self.assertEqual(self.invoke("resume", "/range/mixed-case"), ["206", '"v1"'])
+        self.assertEqual(self.dest.read_bytes(), PAYLOAD)
         self.assertEqual(self.invoke("resume", "/range/full"), ["200", '"v2"'])
         self.assertEqual(self.dest.read_bytes(), b"updated")
 
     def test_resume_validation(self):
         self.dest.write_bytes(PAYLOAD[:PREFIX])
-        for route in ("tag", "duplicate", "missing", "short", "offset", "partial", "encoded", "large"):
+        for route in ("tag", "duplicate", "missing", "short", "offset", "partial", "encoded", "large",
+                      "repeated", "multipart", "wildcard", "overflow", "whole"):
             with self.subTest(route=route):
                 self.invoke("resume", "/range/"+route, error=True)
                 self.assertEqual(self.dest.read_bytes(), PAYLOAD[:PREFIX])

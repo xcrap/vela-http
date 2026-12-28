@@ -232,6 +232,7 @@ from 1 through 2,147,483,647.
 | Setting | Default | Scope |
 | --- | --- | --- |
 | `http.maxConnections(server, n)` | 64 | 1–4096 combined TCP and QUIC connections |
+| `http.maxStreams(server, n)` | 32 for HTTP/2, 16 for HTTP/3 | 1–16 concurrent request streams per connection, for both protocols |
 | `http.maxHeaders(server, bytes)` | 8192 | 512–65536 bytes per incoming header or trailer section, with protocol-specific accounting |
 | `http.maxBody(server, bytes)` | 16 MiB | 1 byte to 16 MiB buffered or 1 TiB streamed |
 | `http.readTimeout(server, ms)` | 5000 | Handshake, initial protocol reads and whole body, per phase |
@@ -241,14 +242,24 @@ from 1 through 2,147,483,647.
 | `http.drainOnSignal(server, enabled)` | false | Drain on SIGTERM and SIGINT |
 
 Enable streaming before raising the body limit above 16 MiB. Lower it again
-before returning to buffered reads. These bounds also apply independently
-of listener settings.
+before returning to buffered reads.
+
+`http.maxStreams(server, 8)?` advertises eight concurrent streams to HTTP/2
+clients and allows eight bidirectional request streams per QUIC connection.
+It leaves HTTP/1 connections and the shared worker queue unchanged. The
+direct HTTP/1 listener rejects this setting. Omit it to keep the separate
+protocol defaults.
+
+For settings read from a configuration file, use
+`http.configure(server, "maxStreams", "8")?`. It accepts the same names
+and bounds. Numeric values use decimal digits and boolean switches use
+`0` or `1`.
+
+The following bounds apply independently of listener settings.
 
 | Resource | Bound |
 | --- | --- |
 | Concurrent listeners waiting for `run` | 8 |
-| Concurrent HTTP/2 streams per connection | 32 |
-| Concurrent HTTP/3 bidirectional streams per connection | 16 |
 | Requests reading bodies, waiting for a worker or in a handler | Twice the worker count, minimum 4 and maximum 32 |
 | Request fields including trailers, custom response fields | 100 each |
 | Custom response headers | 8192 bytes |
@@ -274,6 +285,10 @@ with Rustls, AWS-LC, Tokio, Hyper, Quinn and h3. The first build needs the
 locked sources from the Cargo cache or registry. The transport is linked
 into the executable. Existing clients, direct HTTP/1 servers, `check`, `map`
 and `asm` do not invoke Cargo. Outgoing requests still use system libcurl.
+
+If you set `VELA_LINUX_HTTP_ARCHIVE` or link a prebuilt archive manually,
+rebuild it from the same checkout as the compiler. The native callback
+interface for HTTP and WebSockets has changed.
 
 On [GNU Linux ARM64](../../docs/linux.md), install Cargo, libcurl and OpenSSL
 development packages. Linux uses system libcrypto for the WebSocket handshake.

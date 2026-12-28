@@ -11,11 +11,31 @@ typedef struct {
     struct stat identity[HC_TLS_FILES];
 } hc_session;
 
+// Only the checked static addresses of the Vela callbacks survive submission.
+// The option strings are borrowed for setup and copied into the job as needed.
+typedef uint64_t (*hc_policy)(const char *, uint64_t, uint64_t, uint64_t, uint64_t);
+typedef vx_count (*hc_resume_policy)(const char *, uint64_t, const char *, uint64_t);
+typedef struct {
+    uint64_t mode;
+    const char *protocol, *proxy;
+    uint64_t proxy_mode;
+    const char *tls[HC_TLS_FILES], *etag;
+    uint64_t connect_ms, timeout_ms, redirects, retries, backoff;
+    hc_policy decide;
+    hc_resume_policy check_resume;
+    const uint64_t *parts;
+    size_t part_words;
+} hc_plan;
+
 typedef struct {
     uint64_t id;
+    hc_policy decide;
+    hc_resume_policy check_resume;
     CURL *easy;
     bool attached, done, binary, stream, paused, drain, head_ready;
-    char *url, *body, *output, *proxy, *etag;
+    char *url, *body, *output, *proxy;
+    uint64_t *parts;
+    const char *etag, *resume_error;
     char *tls[HC_TLS_FILES];
     bool tunnel, range;
     int requested, negotiated;
@@ -107,10 +127,12 @@ static void hc_dispose(hc_job *j) {
     if (j->session) --j->session->users;
     curl_slist_free_all(j->fields);
     free(j->body);
+    free(j->parts);
     free(j->url);
     free(j->output);
     free(j->proxy);
-    free(j->etag);
+    if (j->etag) vx_release(j->etag);
+    if (j->resume_error) vx_release(j->resume_error);
     for (size_t i = 0; i < HC_TLS_FILES; ++i) free(j->tls[i]);
     free(j->data.storage);
     memset(j, 0, sizeof *j);
@@ -151,12 +173,8 @@ uint64_t vx_http_supports_version(const char *version) {
     return hc_supported(hc_version(version, strlen(version)));
 }
 
-static bool hc_proxy_valid(const char *url, bool tunnel) {
-    if (!*url) return !tunnel;
-    if (strncasecmp(url, "http://", 7) && strncasecmp(url, "https://", 8)) return false;
-    const char *authority = strstr(url, "://") + 3;
-    size_t n = strcspn(authority, "/?#@\\");
-    if (!n || (authority[n] && strcmp(authority+n, "/"))) return false;
+static bool hc_parse_proxy(const char *url) {
+    if (!*url) return true;
     CURLU *u = curl_url();
     bool ok = u && !curl_url_set(u, CURLUPART_URL, url, CURLU_DISALLOW_USER);
     if (u) curl_url_cleanup(u);
@@ -187,52 +205,31 @@ static const char *hc_check_tls(hc_job *j) {
     return NULL;
 }
 
-static bool hc_options(hc_job *j, const char *s) {
-    if (!strncmp(s, "binary ", 7)) { j->binary = true; s += 7; }
-    else if (!strncmp(s, "stream ", 7)) { j->stream = true; s += 7; }
-    if (strlen(s) > HC_HEADER_LIMIT) return false;
-    const char *end;
-    while ((end = strchr(s, '\n'))) {
-        size_t n = (size_t)(end - s);
-        if (!hc_value(s, n)) return false;
-        if (!strncmp(s, "version ", 8) && !j->requested) {
-            j->requested = hc_version(s+8, n-8);
-            if (!hc_supported(j->requested)) return false;
-        } else if ((!strncmp(s, "proxy ", 6) || !strncmp(s, "tunnel ", 7)) && !j->proxy) {
-            j->tunnel = *s == 't';
-            const char *url = s + (j->tunnel ? 7 : 6);
-            j->proxy = strndup(url, (size_t)(end-url));
-            if (!j->proxy || !hc_proxy_valid(j->proxy, j->tunnel)) return false;
-        } else if (!strncmp(s, "ca ", 3) || !strncmp(s, "cert ", 5) || !strncmp(s, "key ", 4)) {
-            size_t index = s[0] == 'k' ? HC_KEY : s[1] == 'a' ? HC_CA : HC_CERT;
-            const char *path = strchr(s, ' ') + 1;
-            if (j->tls[index] || path == end || end-path >= PATH_MAX) return false;
-            j->tls[index] = strndup(path, (size_t)(end-path));
-            if (!j->tls[index]) return false;
-        } else if (!strncmp(s, "resume ", 7) && !j->etag) {
-            if (n < 9 || n > 7 + 1024 || s[7] != '"' || end[-1] != '"') return false;
-            for (const char *p = s+8; p < end-1; ++p)
-                if ((unsigned char)*p <= 32 || *p == '"') return false;
-            j->etag = strndup(s+7, n-7);
-            if (!j->etag) return false;
-        } else return false;
-        s = end+1;
+static const char *hc_configure(hc_job *j, const hc_plan *plan) {
+    j->binary = plan->mode == 1;
+    j->stream = plan->mode == 2;
+    j->decide = plan->decide;
+    j->check_resume = plan->check_resume;
+    j->connect_ms = plan->connect_ms;
+    j->timeout_ms = plan->timeout_ms;
+    j->redirects = plan->redirects;
+    j->retries = plan->retries;
+    j->backoff = plan->backoff;
+    if (*plan->protocol) {
+        j->requested = hc_version(plan->protocol, strlen(plan->protocol));
+        if (!hc_supported(j->requested)) return "unsupported HTTP client version";
     }
-    if (!*s) s = "3000,10000,0,0,100";
-    long *items[] = {&j->connect_ms, &j->timeout_ms, &j->redirects, &j->retries, &j->backoff};
-    const long limits[] = {300000, 3600000, 10, 5, 60000};
-    for (int i = 0; i < 5; ++i) {
-        if (*s < '0' || *s > '9') return false;
-        long value = 0;
-        while (*s >= '0' && *s <= '9') {
-            value = value * 10 + *s++ - '0';
-            if (value > limits[i]) return false;
-        }
-        if (*s != (i == 4 ? 0 : ',')) return false;
-        if (i != 4) ++s;
-        *items[i] = value;
+    if (plan->proxy_mode) {
+        j->tunnel = plan->proxy_mode == 2;
+        if (!hc_parse_proxy(plan->proxy)) return "invalid HTTP proxy";
+        j->proxy = strdup(plan->proxy);
+        if (!j->proxy) return "HTTP allocation failed";
     }
-    return j->connect_ms && j->timeout_ms;
+    for (size_t i = 0; i < HC_TLS_FILES; ++i) {
+        if (*plan->tls[i] && !(j->tls[i] = strdup(plan->tls[i]))) return "HTTP allocation failed";
+    }
+    if (*plan->etag) j->etag = vx_copy(plan->etag, strlen(plan->etag));
+    return NULL;
 }
 
 static bool hc_same_origin(const char *from, const char *to) {
@@ -271,28 +268,36 @@ static bool hc_append(hc_job *j, const char *line) {
 }
 
 static const char *hc_fields(hc_job *j, const char *headers) {
+    // The standalone C entry has no Vela policy callbacks. It must check
+    // its own input. Bundled callers already validated every field and may
+    // have appended one default Content-Type to a full caller header block.
+    bool standalone = !j->decide;
     static const char *const managed[] = {"Host", "Content-Length", "Transfer-Encoding",
         "Connection", "Proxy-Authorization", "Proxy-Connection", "Trailer", "Upgrade", "TE", NULL};
     bool typed = false, auth = false;
-    if (strlen(headers) > HC_HEADER_LIMIT) return "HTTP headers exceed 64 KiB";
+    if (standalone && strlen(headers) > HC_HEADER_LIMIT) return "HTTP headers exceed 64 KiB";
     unsigned count = 0;
     for (const char *p = headers; *p;) {
         const char *end = strstr(p, "\r\n");
         size_t n = end ? (size_t)(end-p) : strlen(p), key;
-        if (++count > 128 || !hc_field(p, n, &key)) return "invalid or excessive HTTP headers";
-        for (size_t i = 0; managed[i]; ++i)
-            if (hc_name(p, key, managed[i])) return "HTTP transport controls this header";
+        if (standalone) {
+            if (++count > 128 || !hc_field(p, n, &key)) return "invalid or excessive HTTP headers";
+            for (size_t i = 0; managed[i]; ++i)
+                if (hc_name(p, key, managed[i])) return "HTTP transport controls this header";
+            if (hc_name(p, key, "Content-Type")) {
+                if (typed) return "conflicting HTTP Content-Type";
+                typed = true;
+            }
+            if (hc_name(p, key, "Authorization")) {
+                if (auth) return "duplicate HTTP Authorization";
+                auth = true;
+            }
+        } else {
+            const char *colon = memchr(p, ':', n);
+            if (!colon || colon == p) return "invalid HTTP header";
+            key = (size_t)(colon - p);
+        }
         if (hc_name(p, key, "Range")) j->range = true;
-        if (j->etag && (j->range || hc_name(p, key, "If-Range") || hc_name(p, key, "Accept-Encoding")))
-            return "resuming a download controls Range, If-Range and Accept-Encoding";
-        if (hc_name(p, key, "Content-Type")) {
-            if (typed || !strcmp(j->kind, "multipart")) return "conflicting HTTP Content-Type";
-            typed = true;
-        }
-        if (hc_name(p, key, "Authorization")) {
-            if (auth) return "duplicate HTTP Authorization";
-            auth = true;
-        }
         char *line = strndup(p, n);
         if (!line) return "HTTP allocation failed";
         // An empty value needs libcurl's explicit empty-header syntax.
@@ -313,7 +318,7 @@ static const char *hc_fields(hc_job *j, const char *headers) {
         if (!hc_append(j, range) || !hc_append(j, validator) || !hc_append(j, "Accept-Encoding: identity"))
             return "HTTP allocation failed";
     }
-    if (!typed && strcmp(j->kind, "multipart") &&
+    if (standalone && !typed &&
         (j->size || !strcmp(j->method, "POST") || !strcmp(j->method, "PUT") ||
          !strcmp(j->method, "PATCH") || strcmp(j->kind, "text"))) {
         const char *type = !strcmp(j->kind, "json") ? "Content-Type: application/json" :
@@ -323,6 +328,19 @@ static const char *hc_fields(hc_job *j, const char *headers) {
         if (!hc_append(j, type)) return "HTTP allocation failed";
     }
     return NULL;
+}
+
+static const char *hc_resume_headers(hc_job *j) {
+    const char *fields = vx_copy(j->headers, j->used);
+    vx_count result = j->check_resume(fields, j->status, j->etag, j->original.st_size);
+    vx_release(fields);
+    if (*result.error) {
+        // Keep the Vela diagnostic alive until wait or cancellation owns cleanup.
+        j->resume_error = result.error;
+        return result.error;
+    }
+    vx_release(result.error);
+    return http_resume_position(&j->files, &j->original, result.value);
 }
 
 static size_t hc_header(char *p, size_t width, size_t count, void *ctx) {
@@ -354,10 +372,9 @@ static size_t hc_header(char *p, size_t width, size_t count, void *ctx) {
         if (j->head_ready) {
             if (!j->negotiated || (j->requested && j->requested != j->negotiated))
                 j->failure = "server did not use the requested HTTP version";
-            else if (j->etag && status < 300) {
-                j->headers[j->used] = 0;
-                j->failure = http_resume_headers(&j->files, &j->original, status, j->headers, j->etag);
-            } else if (status == 206 && *j->output && !j->range)
+            else if (j->etag && status < 300)
+                j->failure = hc_resume_headers(j);
+            else if (status == 206 && *j->output && !j->range)
                 j->failure = "unexpected partial HTTP download";
             if (j->failure) return 0;
         }
@@ -476,7 +493,7 @@ static const char *hc_begin(hc_job *j) {
     } else if (!strcmp(j->kind, "upload")) {
         err = http_upload(&j->files, easy, j->body);
     } else if (!strcmp(j->kind, "multipart")) {
-        err = http_multipart(&j->files, easy, j->body);
+        err = http_multipart(&j->files, easy, j->body, j->size, j->parts);
     } else if (j->size || !strcmp(j->method, "POST") || !strcmp(j->method, "PUT") ||
                !strcmp(j->method, "PATCH")) {
         HC_SET(CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)j->size);
@@ -493,21 +510,15 @@ static const char *hc_begin(hc_job *j) {
 }
 
 static const char *hc_prepare(hc_job *j, const char *method, const char *url, const char *headers,
-                              const char *body, const char *kind, const char *options,
+                              const char *body, const char *kind, const hc_plan *plan,
                               const char *session, const char *output, uint64_t byte_count) {
-    if (!token(method) || strlen(method) >= sizeof j->method || !strcasecmp(method, "CONNECT"))
-        return "expected an HTTP method other than CONNECT";
-    if (strlen(url) > HC_HEADER_LIMIT || (strncasecmp(url, "http://", 7) && strncasecmp(url, "https://", 8)))
-        return "expected an http:// or https:// URL";
-    if (!hc_options(j, options)) return "invalid HTTP options, protocol, proxy or timeout";
-    if (j->requested == 30 && (strncasecmp(url, "https://", 8) || (j->proxy && *j->proxy)))
-        return "HTTP/3 requires direct HTTPS";
-    if ((j->stream || j->binary) && *output) return "choose one HTTP response destination";
-    if (j->stream && (j->redirects || j->retries)) return "streams cannot redirect or retry";
-    if (*output && !strcmp(method, "HEAD")) return "cannot download a HEAD response";
+    bool bytes = !kind;
+    if (bytes) kind = "bytes";
+    if (strlen(method) >= sizeof j->method || strlen(kind) >= sizeof j->kind)
+        return "HTTP method or body kind too long";
+    const char *config_error = hc_configure(j, plan);
+    if (config_error) return config_error;
     if (j->etag) {
-        if (strcmp(method, "GET") || !*output || !kind || strcmp(kind, "text") || *body || j->redirects)
-            return "resume requires a GET file download without redirects or request data";
         const char *source_error = http_resume_source(output, &j->original);
         if (source_error) return source_error;
     }
@@ -516,19 +527,8 @@ static const char *hc_prepare(hc_job *j, const char *method, const char *url, co
         if (!j->session) return "invalid HTTP session";
         ++j->session->users;
     }
-    bool bytes = !kind;
-    if (bytes) kind = "bytes";
-    if (!bytes && strcmp(kind, "text") && strcmp(kind, "json") && strcmp(kind, "base64") &&
-        strcmp(kind, "form") && strcmp(kind, "upload") && strcmp(kind, "multipart"))
-        return "unknown HTTP body kind";
-    if (!strcmp(method, "HEAD") && (bytes || *body || strcmp(kind, "text"))) return "HEAD cannot send a body";
-    if ((bytes ? byte_count : vx_len(body)) > (!strcmp(kind, "base64") ? 4 * ((BODY_LIMIT + 2) / 3) : BODY_LIMIT))
+    if ((bytes ? byte_count : vx_len(body)) > BODY_LIMIT)
         return "HTTP request exceeds 16 MiB";
-    if (!strcmp(kind, "json")) {
-        size_t n = vx_len(body);
-        size_t end = vx_json_scan(body, json_space(body, 0, n), 0);
-        if (!end || json_space(body, end, n) != n) return "invalid JSON document";
-    }
     strcpy(j->method, method);
     strcpy(j->kind, kind);
     j->url = strdup(url);
@@ -538,14 +538,21 @@ static const char *hc_prepare(hc_job *j, const char *method, const char *url, co
         j->body = malloc(j->size + 1);
         if (j->body && j->size) memcpy(j->body, body, j->size);
         if (j->body) j->body[j->size] = 0;
-    } else if (!strcmp(kind, "base64")) {
-        j->body = (char *)http_b64_decode(body, &j->size);
-        if (!j->body || j->size > BODY_LIMIT) return "invalid or oversized HTTP base64 body";
     } else {
         j->body = strdup(body);
         j->size = vx_len(body);
     }
     if (!j->url || !j->body || !j->output) return "HTTP allocation failed";
+    if (!strcmp(kind, "multipart")) {
+        // A retry can outlive the caller's span table. Retain offsets only,
+        // relative to the job's own copy of the validated description.
+        if (!plan->part_words || !plan->parts[0] || plan->parts[0] > HTTP_PART_LIMIT ||
+            1 + 4 * plan->parts[0] > plan->part_words) return "invalid HTTP multipart description";
+        size_t bytes_needed = (1 + 4 * plan->parts[0]) * sizeof(uint64_t);
+        j->parts = malloc(bytes_needed);
+        if (!j->parts) return "HTTP allocation failed";
+        memcpy(j->parts, plan->parts, bytes_needed);
+    }
     const char *err = hc_fields(j, headers);
     if (err) return err;
     j->deadline = now_ms() + j->timeout_ms;
@@ -553,7 +560,7 @@ static const char *hc_prepare(hc_job *j, const char *method, const char *url, co
 }
 
 static vx_result hc_queue(const char *method, const char *url, const char *headers,
-                           const char *body, const char *kind, const char *options,
+                           const char *body, const char *kind, const hc_plan *plan,
                            const char *session, const char *output, uint64_t byte_count) {
     if (!hc_pool) {
         hc_pool = curl_multi_init();
@@ -573,7 +580,7 @@ static vx_result hc_queue(const char *method, const char *url, const char *heade
         hc_job *j = hc_jobs + i;
         if (j->id) continue;
         j->id = http_new_id();
-        const char *err = hc_prepare(j, method, url, headers, body, kind, options, session, output, byte_count);
+        const char *err = hc_prepare(j, method, url, headers, body, kind, plan, session, output, byte_count);
         if (!err) return http_number(j->id);
         hc_dispose(j);
         return vx_error(err);
@@ -581,16 +588,50 @@ static vx_result hc_queue(const char *method, const char *url, const char *heade
     return vx_error("too many HTTP transfers, wait or cancel one first");
 }
 
+// The structured C consumer uses the default, buffered transport. Custom
+// settings and multipart descriptions require the Vela policy layer.
 vx_result vx_http_queue(const char *method, const char *url, const char *headers,
                         const char *body, const char *kind, const char *options,
                         const char *session, const char *output) {
-    return hc_queue(method, url, headers, body, kind, options, session, output, 0);
+    if (*options || !token(method) || !strcasecmp(method, "CONNECT") ||
+        (!strcmp(method, "HEAD") && (*body || *output || strcmp(kind, "text"))) ||
+        (strcmp(kind, "text") && strcmp(kind, "json") &&
+         strcmp(kind, "form") && strcmp(kind, "upload")))
+        return vx_error("invalid native HTTP request");
+    if (strlen(url) > HC_HEADER_LIMIT || (strncasecmp(url, "http://", 7) && strncasecmp(url, "https://", 8)))
+        return vx_error("expected an http:// or https:// URL");
+    if (!strcmp(kind, "json")) {
+        size_t n = vx_len(body);
+        if (n > BODY_LIMIT) return vx_error("HTTP request exceeds 16 MiB");
+        size_t end = vx_json_scan(body, json_space(body, 0, n), 0);
+        if (!end || json_space(body, end, n) != n) return vx_error("invalid JSON document");
+    }
+    hc_plan defaults = {0, "", "", 0, {"", "", ""}, "", 3000, 10000, 0, 0, 100, NULL, NULL, NULL, 0};
+    return hc_queue(method, url, headers, body, kind, &defaults, session, output, 0);
 }
 
-vx_result vx_http_queue_bytes(const char *method, const char *url, const char *headers,
-                              const uint8_t *data, uint64_t len, const char *options,
-                              const char *session, const char *output) {
-    return hc_queue(method, url, headers, (const char *)data, NULL, options, session, output, len);
+vx_result vx_http_queue_native(const char *method, const char *url, const char *headers,
+        const char *body, const char *kind, const char *session, const char *output,
+        uint64_t mode, const char *protocol, const char *proxy, uint64_t proxy_mode,
+        const char *ca, const char *cert, const char *key, const char *etag,
+        uint64_t connect_ms, uint64_t timeout_ms, uint64_t redirects, uint64_t retries,
+        uint64_t backoff, const uint64_t *parts, size_t part_words,
+        hc_policy decide, hc_resume_policy check_resume) {
+    hc_plan plan = {mode, protocol, proxy, proxy_mode, {ca, cert, key}, etag,
+                    connect_ms, timeout_ms, redirects, retries, backoff, decide, check_resume,
+                    parts, part_words};
+    return hc_queue(method, url, headers, body, kind, &plan, session, output, 0);
+}
+
+vx_result vx_http_queue_bytes_native(const char *method, const char *url, const char *headers,
+        const uint8_t *data, uint64_t len, const char *session, const char *output,
+        uint64_t mode, const char *protocol, const char *proxy, uint64_t proxy_mode,
+        const char *ca, const char *cert, const char *key, const char *etag,
+        uint64_t connect_ms, uint64_t timeout_ms, uint64_t redirects, uint64_t retries,
+        uint64_t backoff, hc_policy decide, hc_resume_policy check_resume) {
+    hc_plan plan = {mode, protocol, proxy, proxy_mode, {ca, cert, key}, etag,
+                    connect_ms, timeout_ms, redirects, retries, backoff, decide, check_resume, NULL, 0};
+    return hc_queue(method, url, headers, (const char *)data, NULL, &plan, session, output, len);
 }
 
 static void hc_finish(hc_job *j, const char *error) {
@@ -601,12 +642,17 @@ static void hc_finish(hc_job *j, const char *error) {
     j->done = true;
 }
 
-static bool hc_transient(CURLcode code, long status) {
-    if (code != CURLE_OK)
-        return code == CURLE_COULDNT_CONNECT || code == CURLE_COULDNT_RESOLVE_HOST ||
-               code == CURLE_SEND_ERROR || code == CURLE_RECV_ERROR || code == CURLE_GOT_NOTHING;
-    return status == 408 || status == 429 || status == 500 || status == 502 ||
-           status == 503 || status == 504;
+enum { HC_FINISH, HC_RETRY, HC_FOLLOW, HC_GET };
+
+static uint64_t hc_decision(hc_job *j, CURLcode code) {
+    if (!j->decide || (!j->retries && !j->redirects)) return HC_FINISH;
+    bool transient = code == CURLE_COULDNT_CONNECT || code == CURLE_COULDNT_RESOLVE_HOST ||
+                     code == CURLE_SEND_ERROR || code == CURLE_RECV_ERROR || code == CURLE_GOT_NOTHING;
+    const char *method = vx_copy(j->method, strlen(j->method));
+    uint64_t action = j->decide(method, code == CURLE_OK ? j->status : 0, transient,
+                                j->retries, j->redirects);
+    vx_release(method);
+    return action;
 }
 
 // A redirect to a retrieval request must discard both the entity and its
@@ -638,10 +684,8 @@ static void hc_complete(hc_job *j, CURLcode code) {
     if (code == CURLE_OK)
         code = curl_easy_getinfo(j->easy, CURLINFO_RESPONSE_CODE, &status);
     j->status = status;
-    bool safe = !strcmp(j->method, "GET") || !strcmp(j->method, "HEAD");
-    bool idempotent = safe || !strcmp(j->method, "PUT") || !strcmp(j->method, "DELETE") ||
-                      !strcmp(j->method, "OPTIONS");
-    if (j->retries && idempotent && hc_transient(code, status)) {
+    uint64_t action = hc_decision(j, code);
+    if (action == HC_RETRY && j->retries) {
         hc_end_attempt(j);
         --j->retries;
         j->resume = now_ms() + j->backoff;
@@ -659,8 +703,7 @@ static void hc_complete(hc_job *j, CURLcode code) {
         hc_finish(j, "unexpected negotiated HTTP version");
         return;
     }
-    if (j->redirects && (status == 301 || status == 302 || status == 303 ||
-                         status == 307 || status == 308)) {
+    if ((action == HC_FOLLOW || action == HC_GET) && j->redirects) {
         char *next = NULL;
         if (curl_easy_getinfo(j->easy, CURLINFO_REDIRECT_URL, &next) != CURLE_OK) {
             hc_finish(j, "invalid HTTP redirect");
@@ -672,9 +715,7 @@ static void hc_complete(hc_job *j, CURLcode code) {
             char *copy = strdup(next);
             if (!copy) { hc_finish(j, "HTTP allocation failed"); return; }
             hc_end_attempt(j);
-            if (((status == 303 && strcmp(j->method, "HEAD")) ||
-                 ((status == 301 || status == 302) && !strcmp(j->method, "POST"))) &&
-                !hc_redirect_get(j)) {
+            if (action == HC_GET && !hc_redirect_get(j)) {
                 free(copy);
                 hc_finish(j, "HTTP allocation failed");
                 return;
@@ -762,13 +803,13 @@ vx_result vx_http_poll(const char *id, uint64_t timeout) {
     return http_number(hc_reached(j, until));
 }
 
-vx_result vx_http_read_chunk(const char *id) {
+vx_result vx_http_read_chunk_bytes(const char *id) {
     hc_job *j = hc_get(id);
     if (!j || !j->stream) return vx_error("invalid HTTP stream");
     hc_pump(j, HC_CHUNK, j->deadline);
     size_t n = j->data.len - j->consumed;
     vx_result result = j->failure ? vx_error(j->failure) :
-                       http_encoded(n ? response_bytes(&j->data) + j->consumed : NULL, n);
+                       vx_http_blob(n ? response_bytes(&j->data) + j->consumed : NULL, n);
     j->data.len = j->consumed = 0;
     if (*result.error) hc_dispose(j);
     return result;
@@ -803,25 +844,18 @@ static vx_result hc_result(hc_job *j, bool head, const char *count) {
     if (j->failure) return vx_error(j->failure);
     size_t n = head ? 0 : j->data.len;
     const char *body = n ? response_bytes(&j->data) : "";
-    char *encoded = NULL;
     if (count) {
         body = count;
         n = strlen(count);
-    } else if (j->binary && !head) {
-        encoded = http_b64_encode(body, n);
-        if (!encoded) return vx_error("HTTP allocation failed");
-        body = encoded;
-        n = strlen(body);
     } else if (!vx_utf8(body, n)) {
         return vx_error("expected NUL-free UTF-8 response, use http.sendBinary or a file");
     }
-    bool direct = n && !head && !j->binary && j->data.prefix == HC_META + j->used;
+    bool direct = n && !head && j->data.prefix == HC_META + j->used;
     char *raw = direct ? take_response(&j->data) : vx_alloc(HC_META + j->used + n);
     snprintf(raw, HC_META, "%ld %02d\r\n", j->status, j->negotiated);
     memcpy(raw+HC_META-2, j->headers, j->used);
     memcpy(raw+HC_META-2+j->used, "\r\n", 2);
     if (!direct) memcpy(raw+HC_META+j->used, body, n);
-    free(encoded);
     return (vx_result){raw, VX_EMPTY};
 }
 
@@ -870,6 +904,11 @@ vx_result vx_http_wait_into(const char *id, uint8_t *data, uint64_t capacity) {
     if (!*result.error && n) memcpy(data, response_bytes(&j->data), n);
     hc_dispose(j);
     return result;
+}
+
+uint64_t vx_http_binary_job(const char *id) {
+    hc_job *j = hc_get(id);
+    return j && j->binary;
 }
 
 vx_result vx_http_wait(const char *id) {

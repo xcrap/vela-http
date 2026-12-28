@@ -1,0 +1,119 @@
+// The preview accepts one complete, bodyless request per loopback connection.
+// Parse bytes, including opaque header values, without interpreting a path as a file.
+fn previewHost(data: u8[], f: WireField, port: u64) -> bool {
+    if f.value > f.stop || f.stop > data.len { return false }
+    end = f.value + 9
+    if end > f.stop || !(wireMatches(data, f.value, end, "localhost", true) ||
+        wireMatches(data, f.value, end, "127.0.0.1", false)) { return false }
+    return end == f.stop || (data[end] == ':' && wireMatches(data, end + 1, f.stop, text(port), false))
+}
+
+fn previewStatus(data: u8[], port: u64) -> u64 {
+    line = requestLine(data)
+    if line.end == 0 || data[line.methodEnd + 1] != '/' { return 400 }
+    host = false
+    sized = false
+    i = line.end + 2
+    while i < data.len {
+        end = wireLine(data, i)
+        if end == data.len { return 400 }
+        if end == i {
+            if end + 2 != data.len || (line.version11 && !host) { return 400 }
+            if !wireMatches(data, 0, line.methodEnd, "GET", false) &&
+                !wireMatches(data, 0, line.methodEnd, "HEAD", false) { return 405 }
+            path = line.methodEnd + 2
+            if path < line.targetEnd && data[path] != '?' { return 404 }
+            return 200
+        }
+        f = wireField(data, i, end)
+        if f.value == 0 { return 400 }
+        if wireNamed(data, f, "host") {
+            if host || !previewHost(data, f, port) { return 400 }
+            host = true
+        } else if wireNamed(data, f, "content-length") {
+            if sized || !wireMatches(data, f.value, f.stop, "0", false) { return 400 }
+            sized = true
+        } else if wireNamed(data, f, "transfer-encoding") { return 400 }
+        i = end + 2
+    }
+    return 400
+}
+
+fn previewHead(status: u64, length: u64) -> string {
+    line = text(status) + " " + wireReason(status)
+    allow = ""
+    if status == 405 { allow = "Allow: GET, HEAD\r\n" }
+    return "HTTP/1.1 " + line + "\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: " +
+        text(length) + "\r\nConnection: close\r\nCache-Control: no-store\r\n" +
+        "X-Content-Type-Options: nosniff\r\n" + allow + "\r\n"
+}
+
+fn previewWrite(mut peer: Socket, data: u8[], deadline: u64) -> bool {
+    offset = 0
+    while offset < data.len {
+        if net.now() >= deadline { return false }
+        ready = net.wait(mut peer, true, deadline)
+        if !ready.ok { return false }
+        sent = net.write(mut peer, data, offset, data.len - offset)
+        if sent.ok {
+            if sent.value == 0 { return false }
+            offset = offset + sent.value
+        } else if sent.error != "would block" { return false }
+    }
+    return true
+}
+
+fn previewReply(mut peer: Socket, port: u64, page: u8[]) {
+    deadline = net.now() + 5000
+    input = bytes(8192)
+    used = 0
+    status = 431
+    while used < input.len && status == 431 {
+        if net.now() >= deadline { return }
+        ready = net.wait(mut peer, false, deadline)
+        if !ready.ok { return }
+        n = net.read(mut peer, mut input, used, input.len - used)
+        if n.ok {
+            if n.value == 0 { return }
+            i = used
+            used = used + n.value
+            while i < used && status == 431 {
+                if input[i] == 0 { status = 400 }
+                if i >= 3 && input[i - 3] == 13 && input[i - 2] == 10 &&
+                    input[i - 1] == 13 && input[i] == 10 {
+                    block = snapshot(input, 0, used)
+                    if !block.ok { return }
+                    status = previewStatus(block.value, port)
+                }
+                i = i + 1
+            }
+        } else if n.error != "would block" { return }
+    }
+    length = 0
+    if status == 200 { length = page.len }
+    header = previewHead(status, length)
+    out = textBytes(header)
+    if !out.ok || !previewWrite(mut peer, out.value, deadline) { return }
+    if length > 0 && !wireMatches(input, 0, 4, "HEAD", false) {
+        previewWrite(mut peer, page, deadline)
+    }
+}
+
+fn serve(port: u64, html: string, maxRequests: u64) -> Result {
+    if port == 0 || port > 65535 { return failure("HTTP port must be in 1..65535") }
+    if html.len > 16_777_216 { return failure("HTTP page exceeds 16 MiB") }
+    listener = net.socket()
+    net.listenReusable(mut listener, "127.0.0.1", port)?
+    page = textBytes(html)?
+    count = 0
+    while maxRequests == 0 || count < maxRequests {
+        net.wait(mut listener, false, 18_446_744_073_709_551_615)?
+        peer = net.socket()
+        accepted = net.accept(mut listener, mut peer)
+        if accepted.ok {
+            previewReply(mut peer, port, page)
+            count = count + 1
+        } else if accepted.error != "would block" { return failure(accepted.error) }
+    }
+    return success("")
+}

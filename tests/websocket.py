@@ -67,6 +67,28 @@ fn main() {
         http.wsClose(id, 1000, "bye")?
         stale = http.wsSend(id, "")
         if stale.ok { fail("socket still active") }
+    } else if arg(1) == "bounds" {
+        raw = http.textBytes("x")?
+        last = 18446744073709551615
+        if http.wsTrim(raw, 0, last) != raw.len || http.wsUntil(raw, 1, last, ',') != raw.len ||
+            http.wsUpgradeToken(raw, 0, last) || http.wsNonce(raw, 0, 24) ||
+            http.wsDeflateProfile(raw, 0, last, false) || http.wsDeflateOffer(raw, 0, last) {
+            fail("accepted invalid field range")
+        }
+        if http.wsSame(raw, last, raw, 0, 2) || http.wsSame(raw, 0, raw, last, 1) ||
+            !http.wsSame(raw, 1, raw, 1, 0) { fail("invalid comparison bounds") }
+        tiny = heap(1)
+        slots = heap(2048)
+        if http.wsHasProtocol(tiny, last, raw, 0, 1) ||
+            http.wsProtocols(raw, 0, 1, mut tiny, 0) != 17 ||
+            http.wsProtocols(raw, 0, last, mut slots, 0) != 17 ||
+            http.wsProtocols(raw, 0, 1, mut slots, 0) != 1 ||
+            !http.wsHasProtocol(slots, 1, raw, 0, 1) { fail("invalid protocol bounds") }
+        fields = http.textBytes("Sec-WebSocket-Extensions: permessage-deflate")?
+        if http.wsReadFields(fields, raw, 3, true, mut slots, mut tiny) != 17 ||
+            http.wsWriteFields(fields, raw, raw, false, false, mut tiny) != 3 ||
+            http.wsOctets(mut tiny, last, raw) != 2 ||
+            http.wsWireWrite(mut tiny, 1, 0, 0, last, 4) != 0 { fail("short wire buffer") }
     } else if arg(1) == "deadline" {
         id = http.wsConnect(arg(2), "", 300)?
         msg = http.wsRead(id)
@@ -221,8 +243,13 @@ class WebSocket(unittest.TestCase):
             self.assertEqual(receive(stream, masked=True), (8, b"\x03\xe8bye"))
             sock.sendall(frame(8, b"\x03\xe8"))
 
+    def test_wire_helper_bounds(self):
+        with self.program("bounds"):
+            pass
+
     def test_invalid_handshakes(self):
         for key, version, more in [(b"bad", b"13", b""), (KEY, b"12", b""),
+                                   (KEY[:-3] + b"R==", b"13", b""),  # non-zero padding bits
                                    (KEY, b"13", b"Sec-WebSocket-Key: " + KEY + b"\r\n")]:
             with self.subTest(key=key, version=version, more=more), self.server(key, version, valid=False, more=more):
                 pass
@@ -239,6 +266,12 @@ class WebSocket(unittest.TestCase):
             with self.subTest(target=target, fields=fields), self.program("reject", target, fields):
                 pass
             self.assertRegex(self.output, b"invalid|expected")
+
+    def test_handshake_space_includes_generated_fields(self):
+        # The user fields fit on their own, but the client handshake cannot.
+        with self.program("reject", "ws://127.0.0.1:1/", "X-Pad: " + "x" * 16300):
+            pass
+        self.assertIn(b"request headers exceed 16 KiB", self.output)
 
     def test_tls_required(self):
         with self.client("reject", "wss") as (_, stream, _):
@@ -288,11 +321,38 @@ class WebSocket(unittest.TestCase):
             self.assertEqual(receive(stream, masked=False), (8, b"\x03\xe8"))
         self.assertIn(b"peer closed (1000)", self.output)
 
+    def test_opaque_handshake_fields(self):
+        # HTTP field values may contain obs-text. Ignore unrelated octets
+        # without decoding the entire handshake as Vela text.
+        extra = b"X-Opaque: \x80\xff\r\n"
+        with self.server(more=extra) as (sock, stream):
+            sock.sendall(frame(8, b"", masked=True))
+            self.assertEqual(receive(stream, masked=False), (8, b""))
+        with self.client("invalid") as (sock, stream, accept):
+            sock.sendall(switch(accept, extra) + frame(8, b"\x03\xe8"))
+            self.assertEqual(receive(stream, masked=True), (8, b"\x03\xe8"))
+        self.assertIn(b"peer closed (1000)", self.output)
+
+    def test_fragment_count_includes_empty_frames(self):
+        with self.server() as (sock, stream):
+            first = frame(2, b"a", masked=True, final=False)
+            empty = frame(0, b"", masked=True, final=False)
+            last = frame(0, b"b", masked=True)
+            sock.sendall(first + empty * 4094 + last)
+            self.assertEqual(receive(stream, masked=False), (2, b"ab"))
+            sock.sendall(first + empty * 4095 + last)
+            self.assertEqual(receive(stream, masked=False), (8, struct.pack(">H", 1009)))
+
     def test_invalid_frames(self):
         cases = [
             (frame(1, b"x"), 1002),  # server requires masks
             (frame(0, b"", masked=True), 1002),
             (frame(9, b"", masked=True, final=False), 1002),
+            (frame(3, b"", masked=True), 1002),  # reserved data opcode
+            (frame(0x41, b"", masked=True), 1002),  # no negotiated RSV1
+            (b"\x89\xfe", 1002),  # oversized control, no mask needed to reject
+            (b"\x82\xff" + struct.pack(">Q", 1 << 63), 1002),
+            (b"\x82\xff" + struct.pack(">Q", 65535), 1002),
             (b"\x82\xfe\x00\x01", 1002),  # nonminimal length
             (b"\x82\xff" + struct.pack(">Q", 16 * 1024 * 1024 + 1), 1009),
             (frame(1, b"\xff", masked=True), 1007),

@@ -8,6 +8,16 @@
 
 enum { WS_SLOTS = 1024, WS_HEAD = 16384, WS_TIMEOUT = 300000,
        WS_SHARED = 64 * 1024 * 1024, WS_STEP = 64 * 1024 };
+// Named Vela functions have static lifetime. Store only code addresses, never
+// borrowed Vela data, including when a socket moves to the callback thread.
+typedef uint64_t (*ws_handshake_fn)(const uint8_t *, uint64_t, const uint8_t *, uint64_t,
+                                    const uint8_t *, uint64_t, uint8_t *, uint64_t);
+typedef uint64_t (*ws_parse_fn)(const uint8_t *, uint64_t, uint64_t *, uint64_t,
+                                uint64_t, uint64_t, uint64_t);
+typedef uint64_t (*ws_write_fn)(uint8_t *, uint64_t, uint64_t, uint64_t,
+                                uint64_t, uint64_t, uint64_t);
+enum { WS_CLIENT = 1, WS_COMPRESSED = 2, WS_CONTINUE = 4, WS_MASK = 4, WS_CLOSE = 8 };
+
 typedef struct {
     unsigned char *data;
     size_t len, cap;
@@ -17,7 +27,8 @@ typedef struct {
     bool active, final;
     unsigned opcode;
     size_t len, offset;
-    unsigned char mask[4], control[125];
+    uint64_t mask;
+    unsigned char control[125];
 } ws_frame;
 
 // Allocate state only for connected slots. Keep an incomplete header or frame
@@ -31,6 +42,8 @@ typedef struct {
     bool compressed, inflate_message, complete, closing, peer_closed, probe;
     bool can_handoff;
     ws_handler handler;
+    ws_parse_fn parse;
+    ws_write_fn write;
     int64_t close_by;
     char protocol[128], error[80];
 } ws_live;
@@ -75,12 +88,14 @@ static ws_socket *ws_get(const char *handle) {
     return id ? ws_find(id) : NULL;
 }
 
-static ws_socket *ws_new(uint64_t timeout) {
+static ws_socket *ws_new(uint64_t timeout, ws_parse_fn parse, ws_write_fn write) {
     ws_socket *s = ws_find(0);
     if (!s) return NULL;
     ws_live *io = calloc(1, sizeof *io);
     if (!io) return NULL;
     io->probe = true;
+    io->parse = parse;
+    io->write = write;
     *s = (ws_socket){ .fd = -1, .timeout = (int)timeout, .id = http_new_id(), .io = io };
     return s;
 }
@@ -260,161 +275,87 @@ static bool ws_deflate(ws_buffer *out, const void *data, size_t n) {
 static unsigned ws_inflate(ws_buffer *message) { (void)message; return 1011; }
 #endif
 
-static bool ws_connection(const char *value) {
-    bool upgrade = false;
-    for (;;) {
-        value += strspn(value, " \t");
-        size_t n = strspn(value, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+-.^_`|~");
-        if (!n || (n == 5 && !strncasecmp(value, "close", n))) return false;
-        if (n == 7 && !strncasecmp(value, "upgrade", n)) upgrade = true;
-        value += n;
-        value += strspn(value, " \t");
-        if (!*value) return upgrade;
-        if (*value++ != ',') return false;
-    }
-}
-
+// The direct listener calls this guard before detaching its descriptor.
+// The Vela handshake has already validated the entire
+// field list, including duplicate fields, Connection tokens and nonce padding.
 static bool ws_accept_request(const char *upgrade, const char *connection,
                               const char *version, const char *key) {
-    if (strcasecmp(upgrade, "websocket") || !ws_connection(connection)
-        || strcmp(version, "13") || strlen(key) != 24) return false;
-    size_t n = 0;
-    unsigned char *decoded = http_b64_decode(key, &n);
-    bool ok = decoded && n == 16;
-    free(decoded);
-    return ok;
+    return !strcasecmp(upgrade, "websocket") && *connection &&
+           !strcmp(version, "13") && strlen(key) == 24;
 }
 
-// The protocol fixes both the GUID and the digest for this handshake.
-static char *ws_accept_key(const char *key) {
+// The platform supplies raw entropy and the required handshake digest.
+// Encode both through Vela's common Base64 implementation.
+enum { WS_BUILD_REQUEST, WS_BUILD_REPLY, WS_READ_REPLY, WS_READ_REQUEST, WS_BASE64 };
+static bool ws_encode(ws_handshake_fn handshake, const uint8_t *input, size_t n,
+                      char *out, size_t capacity) {
+    out[0] = WS_BASE64;
+    out[1] = 0;
+    size_t written = handshake(input, n, (const uint8_t *)"", 0, (const uint8_t *)"", 0,
+                               (uint8_t *)out, capacity);
+    if (written != capacity - 1) return false;
+    out[written] = 0;
+    return true;
+}
+
+static bool ws_accept_key(ws_handshake_fn handshake, const char *key, char accept[29]) {
     char input[61];
     unsigned char digest[20];
     int n = snprintf(input, sizeof input, "%s258EAFA5-E914-47DA-95CA-C5AB0DC85B11", key);
-    if (n != 60) return NULL;
+    if (n != 60) return false;
 #ifdef __linux__
-    if (!SHA1((const unsigned char *)input, 60, digest)) return NULL;
+    if (!SHA1((const unsigned char *)input, 60, digest)) return false;
 #else
-    if (!CC_SHA1(input, 60, digest)) return NULL;
+    if (!CC_SHA1(input, 60, digest)) return false;
 #endif
-    return http_b64_encode(digest, sizeof digest);
+    return ws_encode(handshake, digest, sizeof digest, accept, 29);
 }
 
-typedef struct {
-    size_t count;
-    char values[16][128];
-} ws_protocols;
-
-static bool ws_contains(const ws_protocols *list, const char *name) {
-    for (size_t i = 0; i < list->count; ++i)
-        if (!strcmp(list->values[i], name)) return true;
-    return false;
-}
-
-static void ws_trim(const char **begin, const char **end) {
-    while (*begin < *end && (**begin == ' ' || **begin == '\t')) ++*begin;
-    while (*begin < *end && ((*end)[-1] == ' ' || (*end)[-1] == '\t')) --*end;
-}
-
-// The protocol tokens are case-sensitive. Repeated request fields are one
-// list. A selection in the response must be exactly one of those tokens.
-static bool ws_parse_protocols(ws_protocols *list, const char *p, const char *end) {
-    for (;;) {
-        const char *comma = memchr(p, ',', end - p);
-        const char *last = comma ? comma : end;
-        ws_trim(&p, &last);
-        size_t n = last - p;
-        if (list->count == 16 || !n || n >= 128) return false;
-        char *name = list->values[list->count];
-        memcpy(name, p, n);
-        name[n] = 0;
-        if (!token(name) || ws_contains(list, name)) return false;
-        ++list->count;
-        if (!comma) return true;
-        p = comma + 1;
+// Handshake metadata uses two bytes followed by a selected token or wire
+// output. Only validated ASCII tokens pass from Vela to the native transport.
+static const char *ws_select(ws_handshake_fn handshake, ws_live *io, const char *fields,
+                             size_t n, const char *protocols, const char *expected, bool compression) {
+    bool client = *expected != 0;
+    uint8_t out[2 + sizeof io->protocol] = {client ? WS_READ_REPLY : WS_READ_REQUEST, compression};
+    uint64_t rc = handshake((const uint8_t *)fields, n, (const uint8_t *)protocols, strlen(protocols),
+                            (const uint8_t *)expected, strlen(expected), out, sizeof out);
+    if (rc != 4 || out[0] >= sizeof io->protocol) {
+        if (client) return "invalid WebSocket handshake";
+        if (rc == 1) return "invalid WebSocket protocols";
+        if (rc == 2) return "no matching WebSocket protocol";
+        return "invalid WebSocket upgrade request";
     }
-}
-
-static const char ws_extension[] = "Sec-WebSocket-Extensions: permessage-deflate; "
-    "server_no_context_takeover; client_no_context_takeover\r\n";
-
-// Only negotiate the stateless, full-window profile. A client's optional
-// window hint need not be echoed. Unsupported offers are declined.
-static bool ws_deflate_profile(const char *p, const char *end, bool response) {
-    unsigned seen = 0;
-    for (;;) {
-        const char *semi = memchr(p, ';', end - p);
-        const char *last = semi ? semi : end;
-        ws_trim(&p, &last);
-        size_t n = last - p;
-        unsigned bit;
-        if (!seen && hc_name(p, n, "permessage-deflate")) bit = 1;
-        else if (!seen) return false;
-        else if (hc_name(p, n, "server_no_context_takeover")) bit = 2;
-        else if (hc_name(p, n, "client_no_context_takeover")) bit = 4;
-        else if (!response && hc_name(p, n, "client_max_window_bits")) bit = 8;
-        else return false;
-        if (seen & bit) return false;
-        seen |= bit;
-        if (!semi) return !response || (seen & 2);
-        p = semi + 1;
-    }
-}
-
-static bool ws_deflate_offer(const char *p, const char *end) {
-    if (memchr(p, '"', end - p)) return false;
-    for (;;) {
-        const char *comma = memchr(p, ',', end - p);
-        if (ws_deflate_profile(p, comma ? comma : end, false)) return true;
-        if (!comma) return false;
-        p = comma + 1;
-    }
-}
-
-static const char *ws_negotiate(ws_live *io, const char *headers,
-                                const ws_protocols *wanted, bool compression) {
-    ws_protocols offered = {0};
-    for (const char *p = headers; *p; ) {
-        const char *line = strstr(p, "\r\n");
-        const char *end = line ? line : p + strlen(p);
-        size_t key;
-        if (!hc_field(p, end - p, &key)) return "invalid WebSocket request headers";
-        if (hc_name(p, key, "Sec-WebSocket-Protocol")
-            && !ws_parse_protocols(&offered, p + key + 1, end))
-            return "invalid WebSocket protocol offer";
-        if (compression && hc_name(p, key, "Sec-WebSocket-Extensions")
-            && ws_deflate_offer(p + key + 1, end)) io->compressed = true;
-        if (!line) break;
-        p = line + 2;
-    }
-    for (size_t i = 0; i < wanted->count; ++i) {
-        if (ws_contains(&offered, wanted->values[i])) {
-            strcpy(io->protocol, wanted->values[i]);
-            return NULL;
-        }
-    }
-    return wanted->count ? "no matching WebSocket protocol" : NULL;
+    memcpy(io->protocol, out + 2, out[0]);
+    io->protocol[out[0]] = 0;
+    io->compressed = out[1] != 0;
+    return NULL;
 }
 
 vx_result vx_http_ws_accept(const char *request, uint64_t timeout,
-                            const char *protocols, uint64_t compression) {
+                            const char *protocols, uint64_t compression,
+                            ws_handshake_fn handshake, ws_parse_fn parse, ws_write_fn write) {
     if (ws_active) return vx_error("cannot upgrade inside a WebSocket callback");
     if (!timeout || timeout > WS_TIMEOUT) return vx_error("WebSocket timeout must be 1..300000 ms");
-    ws_protocols wanted = {0};
-    if (*protocols && !ws_parse_protocols(&wanted, protocols, protocols + strlen(protocols)))
-        return vx_error("invalid WebSocket protocols");
     if (compression && !ws_has_deflate()) return vx_error("WebSocket compression unavailable");
-    ws_socket *s = ws_new(timeout);
+    ws_socket *s = ws_new(timeout, parse, write);
     if (!s) return vx_error("WebSocket limit reached");
     ws_live *io = s->io;
-    vx_result fields = vx_http_headers(request);
+    vx_result fields = hs_raw_headers(request);
     if (*fields.error) { ws_drop(s); return fields; }
-    const char *error = ws_negotiate(io, fields.value, &wanted, compression);
+    const char *error = ws_select(handshake, io, fields.value, vx_len(fields.value), protocols, "", compression);
     vx_release(fields.value);
     vx_release(fields.error);
     if (error) return ws_fail(s, error);
+    char accept[29];
 #ifdef VX_service
     if (*request == '@') {
-        s->fd = vx_transport_upgrade(request, io->protocol, io->compressed);
+        vx_result nonce = vx_http_header(request, "sec-websocket-key");
+        if (*nonce.error) { ws_drop(s); return nonce; }
+        bool ok = ws_accept_key(handshake, nonce.value, accept);
+        vx_release(nonce.value);
+        vx_release(nonce.error);
+        if (!ok) return ws_fail(s, "cannot create WebSocket handshake");
+        s->fd = vx_transport_upgrade(request, io->protocol, io->compressed, accept);
         if (s->fd < 0) return ws_fail(s, "invalid WebSocket upgrade request");
         if (!hs_setup(s->fd)) return ws_fail(s, "WebSocket setup failed");
         io->can_handoff = true;
@@ -424,78 +365,14 @@ vx_result vx_http_ws_accept(const char *request, uint64_t timeout,
     char key[25];
     s->fd = hs_upgrade(request, &error, key);
     if (s->fd < 0) return ws_fail(s, error);
-    char *accept = ws_accept_key(key);
-    if (!accept) return ws_fail(s, "cannot create WebSocket handshake");
-    char reply[640];
-    int n = snprintf(reply, sizeof reply, "HTTP/1.1 101 Switching Protocols\r\n"
-                     "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n"
-                     "%s%s%s%s\r\n", accept, *io->protocol ? "Sec-WebSocket-Protocol: " : "",
-                     io->protocol, *io->protocol ? "\r\n" : "", io->compressed ? ws_extension : "");
-    free(accept);
+    if (!ws_accept_key(handshake, key, accept)) return ws_fail(s, "cannot create WebSocket handshake");
+    uint8_t reply[640] = {WS_BUILD_REPLY, io->compressed};
+    size_t n = handshake((const uint8_t *)"", 0, (const uint8_t *)io->protocol, strlen(io->protocol),
+                         (const uint8_t *)accept, strlen(accept), reply, sizeof reply);
+    if (n <= 4 || n > sizeof reply - 2) return ws_fail(s, "cannot create WebSocket handshake");
     int64_t deadline = now_ms() + s->timeout;
-    if (n < 0 || (size_t)n >= sizeof reply || !ws_write(s, reply, (size_t)n, deadline))
-        return ws_io_failure(s, deadline);
+    if (!ws_write(s, (const char *)reply + 2, n, deadline)) return ws_io_failure(s, deadline);
     return http_number(s->id);
-}
-
-vx_result vx_http_ws_upgrade(const char *request, uint64_t timeout) {
-    return vx_http_ws_accept(request, timeout, "", 0);
-}
-
-static bool ws_headers(const char *headers) {
-    if (strlen(headers) >= WS_HEAD) return false;
-    for (const char *line = headers; *line; ) {
-        const char *end = strstr(line, "\r\n");
-        size_t n = end ? (size_t)(end - line) : strlen(line), key;
-        if (!hc_field(line, n, &key) || !strncasecmp(line, "Sec-WebSocket-", 14)
-            || !strncasecmp(line, "Proxy-", 6) || hc_name(line, key, "Host")
-            || hc_name(line, key, "Connection") || hc_name(line, key, "Upgrade")
-            || hc_name(line, key, "Content-Length") || hc_name(line, key, "Transfer-Encoding")
-            || hc_name(line, key, "Expect") || hc_name(line, key, "Trailer")
-            || hc_name(line, key, "TE")) return false;
-        if (!end) break;
-        line = end + 2;
-    }
-    return true;
-}
-
-static bool ws_accepted(char *response, const char *expected, ws_live *io,
-                        const ws_protocols *offered, bool compression) {
-    if (strncmp(response, "HTTP/1.1 101 ", 13)) return false;
-    char *end = strstr(response, "\r\n");
-    if (!end || !hc_value(response, (size_t)(end - response))) return false;
-    bool upgraded = false, connection = false, accepted = false;
-    for (;;) {
-        char *name = end + 2;
-        end = strstr(name, "\r\n");
-        if (!end) return false;
-        if (end == name) return upgraded && connection && accepted && (!offered->count || *io->protocol);
-        size_t key;
-        if (!hc_field(name, (size_t)(end - name), &key)) return false;
-        name[key] = *end = 0;
-        char *value = name + key + 1;
-        value += strspn(value, " \t");
-        char *last = end;
-        while (last > value && (last[-1] == ' ' || last[-1] == '\t')) *--last = 0;
-        if (!strcasecmp(name, "Upgrade")) {
-            if (upgraded || strcasecmp(value, "websocket")) return false;
-            upgraded = true;
-        } else if (!strcasecmp(name, "Connection")) {
-            if (connection || !ws_connection(value)) return false;
-            connection = true;
-        } else if (!strcasecmp(name, "Sec-WebSocket-Accept")) {
-            if (accepted || strcmp(value, expected)) return false;
-            accepted = true;
-        } else if (!strcasecmp(name, "Sec-WebSocket-Protocol")) {
-            if (*io->protocol || !ws_contains(offered, value)) return false;
-            strcpy(io->protocol, value);
-        } else if (!strcasecmp(name, "Sec-WebSocket-Extensions")) {
-            if (io->compressed || !compression || !ws_deflate_profile(value, last, true)) return false;
-            io->compressed = true;
-        } else if (!strcasecmp(name, "Content-Length") || !strcasecmp(name, "Transfer-Encoding")) {
-            return false;
-        }
-    }
 }
 
 static const char *ws_dial(ws_socket *s, const char *url) {
@@ -530,7 +407,7 @@ static const char *ws_dial(ws_socket *s, const char *url) {
 // CONNECT_ONLY gives us a verified TLS channel for wss even when the system
 // libcurl lacks its own WebSocket engine.
 static const char *ws_open(ws_socket *s, const char *url, const char *headers,
-                           const char *protocols, const ws_protocols *offered, bool compression) {
+                           const char *protocols, ws_handshake_fn handshake, bool compression) {
     bool secure = !strncasecmp(url, "wss://", 6);
     if (!secure && strncasecmp(url, "ws://", 5)) return "expected a ws:// or wss:// URL";
     const char *authority = url + (secure ? 6 : 5);
@@ -538,12 +415,12 @@ static const char *ws_open(ws_socket *s, const char *url, const char *headers,
         return "invalid WebSocket URL";
     for (const unsigned char *p = (const unsigned char *)url; *p; ++p)
         if (*p <= 32 || *p >= 127) return "expected a percent-encoded WebSocket URL";
-    if (!ws_headers(headers)) return "invalid or reserved WebSocket request header";
+    if (strlen(headers) >= WS_HEAD) return "invalid or reserved WebSocket request header";
     char target[8196], head[WS_HEAD + 1];
     snprintf(target, sizeof target, "%s://%s", secure ? "https" : "http", authority);
     CURLU *parsed = curl_url();
     char *host = NULL, *port = NULL, *path = NULL, *query = NULL;
-    char *key = NULL, *expected = NULL;
+    char key[25], expected[29];
     const char *error = "invalid WebSocket URL";
     if (!parsed || curl_url_set(parsed, CURLUPART_URL, target, CURLU_DISALLOW_USER)
         || curl_url_get(parsed, CURLUPART_HOST, &host, 0)
@@ -555,21 +432,24 @@ static const char *ws_open(ws_socket *s, const char *url, const char *headers,
     if (host[strspn(host, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-.[]:_")]) goto done;
     unsigned char nonce[16];
     arc4random_buf(nonce, sizeof nonce);
-    key = http_b64_encode(nonce, sizeof nonce);
-    expected = key ? ws_accept_key(key) : NULL;
     error = "cannot create WebSocket handshake";
-    if (!expected) goto done;
-    size_t len = strlen(headers);
-    bool terminated = !len || (len >= 2 && !strcmp(headers + len - 2, "\r\n"));
-    int n = snprintf(head, sizeof head, "GET %s%s%s HTTP/1.1\r\nHost: %s%s%s\r\n"
-                     "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
-                     "Sec-WebSocket-Key: %s\r\n%s%s%s%s%s%s\r\n", path, query ? "?" : "", query ? query : "",
-                     host, port ? ":" : "", port ? port : "", key,
-                     *protocols ? "Sec-WebSocket-Protocol: " : "", protocols,
-                     *protocols ? "\r\n" : "", compression ? ws_extension : "",
-                     headers, terminated ? "" : "\r\n");
+    if (!ws_encode(handshake, nonce, sizeof nonce, key, sizeof key)
+        || !ws_accept_key(handshake, key, expected)) goto done;
+    // Keep host/target normalization identical to libcurl. Vela owns the
+    // opening handshake fields and validates user headers before any I/O.
+    int prefix = snprintf(head, sizeof head, "GET %s%s%s HTTP/1.1\r\nHost: %s%s%s\r\n",
+                          path, query ? "?" : "", query ? query : "",
+                          host, port ? ":" : "", port ? port : "");
+    uint8_t tail[WS_HEAD + 2] = {WS_BUILD_REQUEST, compression};
+    size_t n = handshake((const uint8_t *)headers, strlen(headers),
+                         (const uint8_t *)protocols, strlen(protocols),
+                         (const uint8_t *)key, strlen(key), tail, sizeof tail);
+    if (n == 1) { error = "invalid WebSocket protocols"; goto done; }
+    if (!n) { error = "invalid or reserved WebSocket request header"; goto done; }
     error = "WebSocket request headers exceed 16 KiB";
-    if (n < 0 || (size_t)n >= sizeof head) goto done;
+    if (prefix < 0 || (size_t)prefix >= sizeof head || n <= 4 || n > WS_HEAD - (size_t)prefix) goto done;
+    memcpy(head + prefix, tail + 2, n);
+    n += (size_t)prefix;
 
     int64_t deadline = now_ms() + s->timeout;
     error = ws_dial(s, target);
@@ -580,8 +460,7 @@ static const char *ws_open(ws_socket *s, const char *url, const char *headers,
         if (!ws_getchar(s, head + i, deadline)) goto done;
         if (!head[i]) { error = "invalid WebSocket handshake"; goto done; }
         if (i >= 3 && !memcmp(head + i - 3, "\r\n\r\n", 4)) {
-            head[i + 1] = 0;
-            error = ws_accepted(head, expected, s->io, offered, compression) ? NULL : "invalid WebSocket handshake";
+            error = ws_select(handshake, s->io, head, i + 1, protocols, expected, compression);
             goto done;
         }
     }
@@ -592,27 +471,19 @@ done:
     curl_free(port);
     curl_free(path);
     curl_free(query);
-    free(key);
-    free(expected);
     return error;
 }
 
 vx_result vx_http_ws_open(const char *url, const char *headers, uint64_t timeout,
-                          const char *protocols, uint64_t compression) {
+                          const char *protocols, uint64_t compression,
+                          ws_handshake_fn handshake, ws_parse_fn parse, ws_write_fn write) {
     if (ws_active) return vx_error("cannot connect inside a WebSocket callback");
     if (!timeout || timeout > WS_TIMEOUT) return vx_error("WebSocket timeout must be 1..300000 ms");
-    ws_protocols offered = {0};
-    if (*protocols && !ws_parse_protocols(&offered, protocols, protocols + strlen(protocols)))
-        return vx_error("invalid WebSocket protocols");
     if (compression && !ws_has_deflate()) return vx_error("WebSocket compression unavailable");
-    ws_socket *s = ws_new(timeout);
+    ws_socket *s = ws_new(timeout, parse, write);
     if (!s) return vx_error("WebSocket limit reached");
-    const char *error = ws_open(s, url, headers, protocols, &offered, compression);
+    const char *error = ws_open(s, url, headers, protocols, handshake, compression);
     return error ? ws_fail(s, error) : http_number(s->id);
-}
-
-vx_result vx_http_ws_connect(const char *url, const char *headers, uint64_t timeout) {
-    return vx_http_ws_open(url, headers, timeout, "", 0);
 }
 
 vx_result vx_http_ws_protocol(const char *id) {
@@ -625,26 +496,17 @@ vx_result vx_http_ws_compressed(const char *id) {
     return s ? http_number(s->io->compressed) : vx_error(ws_invalid);
 }
 
-static bool ws_code(uint64_t code, bool from_client) {
-    return (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014
-           && (code != 1010 || from_client)) || (code >= 3000 && code <= 4999);
-}
-
-// Build one complete frame in owned storage. Compression may have produced
-// the payload in the same allocation at offset 14, hence memmove.
+// The packet always owns its payload. The codec writes up to 14 header
+// bytes, then applies the same mask transform used for partial receives.
 static size_t ws_packet(ws_socket *s, unsigned char *dst, unsigned opcode,
                         const void *buf, size_t n, bool compressed) {
-    dst[0] = 0x80 | (compressed ? 0x40 : 0) | opcode;
-    int extra = n < 126 ? 0 : n < 65536 ? 2 : 8;
-    dst[1] = (s->client ? 0x80 : 0) | (extra == 8 ? 127 : extra == 2 ? 126 : n);
-    for (int i = 0; i < extra; i++) dst[2 + i] = (unsigned char)(n >> (8 * (extra - i - 1)));
-    size_t header = 2 + extra + (s->client ? 4 : 0);
+    uint32_t mask = 0;
+    if (s->client) arc4random_buf(&mask, sizeof mask);
+    unsigned flags = (s->client ? WS_CLIENT : 0) | (compressed ? WS_COMPRESSED : 0);
+    size_t header = s->io->write(dst, 14, opcode, n, mask, 0, flags);
+    if (header < 2 || header > 14 || (opcode >= 8 && header > 6)) return 0;
     if (n) memmove(dst + header, buf, n);
-    if (s->client) {
-        unsigned char *mask = dst + 2 + extra;
-        arc4random_buf(mask, 4);
-        for (size_t i = 0; i < n; ++i) dst[header + i] ^= mask[i % 4];
-    }
+    if (s->client) s->io->write(dst + header, n, 0, 0, mask, 0, WS_MASK);
     return header + n;
 }
 
@@ -747,16 +609,6 @@ vx_result vx_http_ws_ping(const char *id, const char *text) {
     return ws_send(ws_get(id), 9, text, vx_len(text), false);
 }
 
-vx_result vx_http_ws_send_binary(const char *id, const char *base64) {
-    if (vx_len(base64) > 4 * ((BODY_LIMIT + 2) / 3)) return vx_error("WebSocket message exceeds 16 MiB");
-    size_t n;
-    unsigned char *data = http_b64_decode(base64, &n);
-    if (!data) return vx_error("invalid WebSocket base64");
-    vx_result result = ws_send(ws_get(id), 2, data, n, false);
-    free(data);
-    return result;
-}
-
 vx_result vx_http_ws_binary(const char *id) {
     ws_socket *s = ws_get(id);
     if (!s) return vx_error(ws_invalid);
@@ -781,8 +633,9 @@ static void ws_stop(ws_socket *s, unsigned code, const char *why) {
     ws_live *io = s->io;
     snprintf(io->error, sizeof io->error, "%s", why);
     if (!io->closing && code && !io->sent) {
-        unsigned char data[2] = { code >> 8, code & 255 };
-        ws_reply(s, 8, data, 2);
+        unsigned char data[2];
+        if (io->write(data, 2, code, 0, 0, 0, WS_CLOSE | (s->client ? WS_CLIENT : 0)))
+            ws_reply(s, 8, data, 2);
     }
     if (!io->sent && io->reply_len) {
         size_t quota = io->reply_len;
@@ -796,9 +649,10 @@ static void ws_end_frame(ws_socket *s) {
     f->active = false;
     if (f->opcode == 8) {
         unsigned char *data = f->control;
-        if (f->len == 1) goto protocol;
-        unsigned code = f->len ? ((unsigned)data[0] << 8) | data[1] : 0;
-        if (f->len && !ws_code(code, !s->client)) goto protocol;
+        uint64_t close[5] = {0};
+        unsigned flags = WS_CLOSE | (s->client ? WS_CLIENT : 0);
+        if (io->parse(data, f->len, close, 5, flags, 0, 0)) goto protocol;
+        unsigned code = (unsigned)close[0];
         if (f->len && !vx_validate_utf8(data + 2, f->len - 2, 0)) goto utf8;
         io->peer_closed = true;
         if (!io->closing) {
@@ -838,50 +692,37 @@ utf8:
     ws_stop(s, 1007, "invalid WebSocket UTF-8");
 }
 
-// Leave a partial header intact. Validate the declared size before waiting
-// for the masking key, then allocate payload memory only for bytes received.
+// Vela validates the header and fragmentation rules before the runtime
+// allocates any payload. A partial header remains in the input buffer.
 static bool ws_start_frame(ws_socket *s) {
     ws_live *io = s->io;
     size_t available = io->end - io->pos;
-    if (available < 2) return false;
-    const unsigned char *h = io->input + io->pos;
-    unsigned opcode = h[0] & 15;
-    bool final = h[0] & 128, rsv1 = h[0] & 64, masked = h[1] & 128;
-    uint64_t n = h[1] & 127;
-    size_t extra = n == 126 ? 2 : n == 127 ? 8 : 0;
-    if ((h[0] & 48) || masked == (s->client != NULL)
-        || (rsv1 && (!io->compressed || opcode == 0 || opcode >= 8))) goto protocol;
-    if (opcode >= 8) {
-        if (opcode > 10 || !final || n > 125) goto protocol;
-    } else {
-        if (opcode > 2 || (opcode == 0) != (io->opcode != 0)) goto protocol;
-        if (extra) {
-            if (available < 2 + extra) return false;
-            n = 0;
-            for (size_t i = 0; i < extra; ++i) n = (n << 8) | h[i + 2];
-            if (n < 126 || (extra == 8 && (n < 65536 || (h[2] & 128)))) goto protocol;
-        }
-        if (n > BODY_LIMIT - io->message.len || io->fragments == 4096) {
-            ws_stop(s, 1009, "WebSocket message limit exceeded");
-            return false;
-        }
+    uint64_t fields[5] = {0};
+    unsigned flags = (s->client ? WS_CLIENT : 0) | (io->compressed ? WS_COMPRESSED : 0)
+                   | (io->opcode ? WS_CONTINUE : 0);
+    size_t header = io->parse(io->input + io->pos, available, fields, 5, flags,
+                              io->message.len, io->fragments);
+    if (!header) return false;
+    if (header == 1009) {
+        ws_stop(s, 1009, "WebSocket message limit exceeded");
+        return false;
     }
-    size_t header = 2 + extra + (masked ? 4 : 0);
-    if (available < header) return false;
+    if (header > 14 || header > available || fields[2] > BODY_LIMIT ||
+        (fields[0] >= 8 && fields[2] > sizeof io->frame.control)) {
+        ws_stop(s, 1002, "invalid WebSocket frame");
+        return false;
+    }
     io->pos += header;
-    io->frame = (ws_frame){ .active = true, .opcode = opcode, .len = n, .final = final };
-    if (masked) memcpy(io->frame.mask, h + 2 + extra, 4);
-    if (opcode < 8) {
+    io->frame = (ws_frame){ .active = true, .opcode = fields[0], .final = fields[1],
+                            .len = fields[2], .mask = fields[4] };
+    if (io->frame.opcode < 8) {
         ++io->fragments;
-        if (opcode) {
-            io->opcode = opcode;
-            io->inflate_message = rsv1;
+        if (io->frame.opcode) {
+            io->opcode = io->frame.opcode;
+            io->inflate_message = fields[3];
         }
     }
     return true;
-protocol:
-    ws_stop(s, 1002, "invalid WebSocket frame");
-    return false;
 }
 
 // Return false only when more bytes are needed or the socket failed.
@@ -907,8 +748,8 @@ static bool ws_parse_frame(ws_socket *s) {
         m->len += take;
     }
     const unsigned char *src = io->input + io->pos;
-    if (s->client) memcpy(dst, src, take);
-    else for (size_t i = 0; i < take; ++i) dst[i] = src[i] ^ f->mask[(f->offset + i) % 4];
+    memcpy(dst, src, take);
+    if (!s->client) io->write(dst, take, 0, 0, f->mask, f->offset, WS_MASK);
     io->pos += take;
     f->offset += take;
     if (f->offset == f->len) ws_end_frame(s);
@@ -1019,7 +860,7 @@ vx_result vx_http_ws_wait_any(uint64_t ms) {
     return vx_ok("", 0);
 }
 
-static vx_result ws_receive(const char *id, bool blob) {
+vx_result vx_http_ws_read_blob(const char *id) {
     ws_socket *s = ws_get(id);
     if (!s) return vx_error(ws_invalid);
     ws_live *io = s->io;
@@ -1028,15 +869,10 @@ static vx_result ws_receive(const char *id, bool blob) {
     if (*io->error) return ws_fail(s, io->error);
     ws_buffer *m = &io->message;
     io->last = io->opcode;
-    vx_result result = blob ? vx_http_blob(m->data, m->len)
-                     : io->last == 2 ? http_encoded(m->data, m->len)
-                     : vx_ok((const char *)m->data, m->len);
+    vx_result result = vx_http_blob(m->data, m->len);
     ws_consume(io);
     return result;
 }
-
-vx_result vx_http_ws_read(const char *id) { return ws_receive(id, false); }
-vx_result vx_http_ws_read_blob(const char *id) { return ws_receive(id, true); }
 
 vx_result vx_http_ws_abort(const char *id) {
     ws_socket *s = ws_get(id);
@@ -1132,12 +968,13 @@ void vx_http_ws_stop(void) {
 vx_result vx_http_ws_close(const char *id, uint64_t code, const char *reason) {
     ws_socket *s = ws_get(id);
     if (!s) return vx_error(ws_invalid);
-    if (!ws_code(code, s->client != NULL)) return vx_error("invalid WebSocket close code");
+    unsigned char data[125];
+    if (!s->io->write(data, sizeof data, code, 0, 0, 0, WS_CLOSE | (s->client ? WS_CLIENT : 0)))
+        return vx_error("invalid WebSocket close code");
     size_t n = vx_len(reason);
     if (n > 123) return vx_error("WebSocket close reason exceeds 123 bytes");
     ws_live *io = s->io;
     if (*io->error) return ws_fail(s, io->error);
-    unsigned char data[125] = { code >> 8, code & 255 };
     memcpy(data + 2, reason, n);
     int64_t deadline = now_ms() + s->timeout;
     if (ws_active) {

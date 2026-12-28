@@ -5,7 +5,7 @@ use crate::{
     inbound::{Inbound, Source},
     Reply, State,
 };
-use http::{header, request::Parts, HeaderMap, HeaderValue, Method, StatusCode, Version};
+use http::{header, request::Parts, HeaderMap, HeaderValue, StatusCode, Version};
 use hyper::body::Body;
 use std::sync::{atomic::Ordering, Arc};
 use tokio::sync::{oneshot, OwnedSemaphorePermit};
@@ -23,30 +23,64 @@ impl Reply {
     }
 }
 
-pub(super) fn framing(name: &str) -> bool {
-    matches!(
-        name,
-        "connection"
-            | "keep-alive"
-            | "content-length"
-            | "transfer-encoding"
-            | "trailer"
-            | "te"
-            | "upgrade"
-            | "proxy-connection"
-    )
+// A static, compiler-checked Vela callback. The three borrows stay on this
+// stack for one synchronous call. No Vela object crosses executor threads.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub struct Policy(
+    pub extern "C" fn(*const u8, usize, *const u8, usize, *mut u64, usize, u64) -> u64,
+);
+
+impl Policy {
+    pub fn check(self, op: u64, first: &[u8], second: &[u8], state: &mut [u64; 9]) -> u64 {
+        (self.0)(
+            first.as_ptr(),
+            first.len(),
+            second.as_ptr(),
+            second.len(),
+            state.as_mut_ptr(),
+            state.len(),
+            op,
+        )
+    }
+
+    fn incoming(
+        self,
+        op: u64,
+        first: &[u8],
+        second: &[u8],
+        state: &mut [u64; 9],
+    ) -> Result<(), StatusCode> {
+        match self.check(op, first, second, state) {
+            0 => Ok(()),
+            413 => Err(StatusCode::PAYLOAD_TOO_LARGE),
+            431 => Err(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE),
+            _ => Err(StatusCode::BAD_REQUEST),
+        }
+    }
+
+    pub fn trailers(
+        self,
+        trailers: &HeaderMap,
+        count: usize,
+        limit: usize,
+    ) -> Result<(), StatusCode> {
+        let mut state = [0; 9];
+        state[2] = limit as u64;
+        state[3] = count as u64;
+        for (name, value) in trailers {
+            self.incoming(3, name.as_str().as_bytes(), value.as_bytes(), &mut state)?;
+        }
+        Ok(())
+    }
 }
 
-fn fields_size(fields: &HeaderMap) -> usize {
-    fields
-        .iter()
-        .map(|(k, v)| k.as_str().len() + v.as_bytes().len() + 4)
-        .sum()
-}
-
-fn validate(parts: &mut Parts, limits: crate::Limits) -> Result<Option<usize>, StatusCode> {
+fn validate(
+    parts: &mut Parts,
+    limits: crate::Limits,
+    policy: Policy,
+) -> Result<Option<usize>, StatusCode> {
     let bad = StatusCode::BAD_REQUEST;
-    let mut expected = None;
     let h = &mut parts.headers;
     let authority = parts.uri.authority().map(|a| a.as_str());
     if let Some(authority) = authority {
@@ -64,12 +98,6 @@ fn validate(parts: &mut Parts, limits: crate::Limits) -> Result<Option<usize>, S
             );
         }
     }
-    if h.get_all(header::HOST).iter().count() > 1
-        || h.get_all(header::CONTENT_LENGTH).iter().count() > 1
-        || h.get_all(header::EXPECT).iter().count() > 1
-    {
-        return Err(bad);
-    }
     if let Some(host) = h.get(header::HOST) {
         let text = host.to_str().map_err(|_| bad)?;
         let host = text.parse::<http::uri::Authority>().map_err(|_| bad)?;
@@ -80,70 +108,37 @@ fn validate(parts: &mut Parts, limits: crate::Limits) -> Result<Option<usize>, S
         {
             return Err(bad);
         }
-    } else if parts.version != Version::HTTP_10 {
-        return Err(bad);
     }
-    if let Some(length) = h.get(header::CONTENT_LENGTH) {
-        let text = length.to_str().map_err(|_| bad)?;
-        if h.contains_key(header::TRANSFER_ENCODING) || !text.bytes().all(|c| c.is_ascii_digit()) {
-            return Err(bad);
-        }
-        let len = text.parse::<usize>().map_err(|_| bad)?;
-        if len > limits.body {
-            return Err(StatusCode::PAYLOAD_TOO_LARGE);
-        }
-        expected = Some(len);
-    }
-    if matches!(parts.version, Version::HTTP_2 | Version::HTTP_3) {
-        for name in [
-            "connection",
-            "keep-alive",
-            "proxy-connection",
-            "transfer-encoding",
-            "upgrade",
-        ] {
-            if h.contains_key(name) {
-                return Err(bad);
-            }
-        }
-        if h.get_all(header::TE)
-            .iter()
-            .any(|v| !v.as_bytes().eq_ignore_ascii_case(b"trailers"))
-        {
-            return Err(bad);
-        }
-    }
+    let version = match parts.version {
+        Version::HTTP_10 => 10,
+        Version::HTTP_11 => 11,
+        Version::HTTP_2 => 20,
+        Version::HTTP_3 => 30,
+        _ => return Err(bad),
+    };
     let target = parts.uri.path_and_query().map_or("/", |v| v.as_str());
-    if !(target.starts_with('/') || (target == "*" && parts.method == Method::OPTIONS)) {
-        return Err(bad);
+    let mut state = [
+        version,
+        limits.body as u64,
+        limits.headers as u64,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ];
+    policy.incoming(
+        0,
+        parts.method.as_str().as_bytes(),
+        target.as_bytes(),
+        &mut state,
+    )?;
+    for (name, value) in h.iter() {
+        policy.incoming(1, name.as_str().as_bytes(), value.as_bytes(), &mut state)?;
     }
-    if h.len() > 100 || fields_size(h) + target.len() + parts.method.as_str().len() > limits.headers
-    {
-        return Err(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
-    }
-    Ok(expected)
-}
-
-pub fn validate_trailers(
-    trailers: &HeaderMap,
-    fields: usize,
-    limit: usize,
-) -> Result<(), StatusCode> {
-    let bad = StatusCode::BAD_REQUEST;
-    if trailers.keys().any(|name| {
-        framing(name.as_str())
-            || name.as_str().starts_with("content-")
-            || matches!(
-                name.as_str(),
-                "host" | "expect" | "authorization" | "proxy-authorization" | "cookie"
-            )
-    }) {
-        return Err(bad);
-    }
-    if fields + trailers.len() > 100 || fields_size(trailers) > limit {
-        return Err(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
-    }
-    Ok(())
+    policy.incoming(2, &[], &[], &mut state)?;
+    Ok((state[5] != 0).then_some(state[6] as usize))
 }
 
 impl State {
@@ -166,14 +161,20 @@ impl State {
         peer: crate::Peer,
     ) -> Reply {
         let version = parts.version;
-        let expected = match validate(&mut parts, self.limits) {
+        let expected = match validate(&mut parts, self.limits, self.policy) {
             Ok(n) => n,
             Err(status) => return self.reject(status, version),
         };
         // Preserve HTTP/1 keep-alive and bodyless upgrades even when a
         // streaming handler replies without explicitly reading an empty body.
         let empty = matches!(&source, Source::Tcp(body) if body.is_end_stream());
-        let mut body = Inbound::new(source, self.limits, expected, parts.headers.len());
+        let mut body = Inbound::new(
+            source,
+            self.limits,
+            expected,
+            parts.headers.len(),
+            self.policy,
+        );
         if !self.limits.streaming || empty {
             match tokio::time::timeout_at(body.deadline, body.collect()).await {
                 Ok(Ok(())) => (),

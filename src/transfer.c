@@ -4,6 +4,8 @@
 
 enum { HTTP_FILE_LIMIT = 1024 * 1024 * 1024, HTTP_PART_LIMIT = 64 };
 
+uint64_t vx_http_max_path_bytes(void) { return PATH_MAX; }
+
 typedef struct http_input {
     struct http_input *next;
     FILE *stream;
@@ -92,57 +94,27 @@ static const char *http_upload(http_transfer *t, CURL *curl, const char *path) {
     return NULL;
 }
 
-// A description is a sequence of name, media type and decimal byte length
-// lines followed by exactly that many bytes. An empty media type denotes a
-// text field. Length framing keeps any newlines in field *values* as data.
-static bool http_quoted_name(const char *s) {
-    if (!*s) return false;
-    for (; *s; ++s) {
-        if ((unsigned char)*s < 32 || *s == 127 || *s == '"' || *s == '\\') return false;
-    }
-    return true;
-}
-
-static const char *http_parts(http_transfer *t, const char *parts, size_t limit) {
-    size_t n = strlen(parts);
-    if (n > BODY_LIMIT) return "HTTP multipart description exceeds 16 MiB";
-    const char *end = parts + n;
+// Vela has already parsed each description. Check the borrowed spans before
+// copying into the fixed buffers required by libcurl's NUL-terminated API.
+static const char *http_multipart(http_transfer *t, CURL *curl, const char *parts,
+                                  size_t n, const uint64_t *spans) {
+    t->mime = curl_mime_init(curl);
+    if (!t->mime) return "cannot initialize HTTP multipart form";
     const char *invalid = "invalid HTTP multipart description";
-    while (parts < end) {
-        if (!limit) return "HTTP multipart request exceeds 64 parts";
-        --limit;
+    size_t start = 0;
+    for (size_t i = 0; i < spans[0]; ++i) {
+        const uint64_t *span = spans + 1 + 4*i;
+        size_t key = span[0], media = span[1], first = span[2], end = span[3];
         char name[256], type[256];
-        const char *line = strchr(parts, '\n');
-        if (!line || line - parts >= (ptrdiff_t)sizeof name) return invalid;
-        memcpy(name, parts, line - parts);
-        name[line - parts] = 0;
-        if (!http_quoted_name(name)) return "invalid HTTP multipart name";
-        parts = line + 1;
-        line = strchr(parts, '\n');
-        if (!line || line - parts >= (ptrdiff_t)sizeof type) return invalid;
-        memcpy(type, parts, line - parts);
-        type[line - parts] = 0;
-        if (*type) {
-            char *slash = strchr(type, '/');
-            if (!slash) return invalid;
-            *slash = 0;
-            if (!token(type) || !token(slash + 1)) return "invalid HTTP multipart media type";
-            *slash = '/';
-        }
-        parts = line + 1;
-        size_t length = 0;
-        if (*parts < '0' || *parts > '9') return invalid;
-        while (*parts >= '0' && *parts <= '9') {
-            length = length * 10 + (*parts++ - '0');
-            if (length > BODY_LIMIT) return invalid;
-        }
-        if (*parts != '\n') return invalid;
-        ++parts;
-        if (length > (size_t)(end - parts)) return invalid;
-        const char *data = parts;
-        parts += length;
-        // An arbitrary string might supply a length splitting a UTF-8 code point.
-        if (((unsigned char)*parts & 0xc0) == 0x80) return invalid;
+        if (key <= start || key >= media || media >= first || first > end || end > n ||
+            key - start >= sizeof name || media - key - 1 >= sizeof type) return invalid;
+        memcpy(name, parts + start, key - start);
+        name[key - start] = 0;
+        memcpy(type, parts + key + 1, media - key - 1);
+        type[media - key - 1] = 0;
+        const char *data = parts + first;
+        size_t length = end - first;
+        start = end;
         char path[PATH_MAX];
         const char *filename = NULL;
         if (*type) {
@@ -151,9 +123,7 @@ static const char *http_parts(http_transfer *t, const char *parts, size_t limit)
             path[length] = 0;
             const char *slash = strrchr(path, '/');
             filename = slash ? slash + 1 : path;
-            if (!http_quoted_name(filename)) return "invalid HTTP upload filename";
         }
-        if (!t) continue;
         curl_mimepart *part = curl_mime_addpart(t->mime);
         if (!part || curl_mime_name(part, name)) return "cannot create HTTP multipart field";
         if (!*type) {
@@ -167,51 +137,7 @@ static const char *http_parts(http_transfer *t, const char *parts, size_t limit)
                 return "cannot configure HTTP multipart file";
         }
     }
-    return NULL;
-}
-
-static vx_result http_append_part(const char *parts, const char *name,
-                                  const char *data, const char *type) {
-    // Check builder inputs independently so a malformed prefix cannot consume
-    // the next field, and a field name cannot supply a different media type.
-    if (!http_quoted_name(name) || strchr(type, '\n') || strlen(name) > 255 || strlen(type) > 255)
-        return vx_error("invalid HTTP multipart name or media type");
-    const char *err = http_parts(NULL, parts, HTTP_PART_LIMIT - 1);
-    if (err) return vx_error(err);
-    char prefix[544];
-    size_t start = strlen(parts), size = strlen(data);
-    int h = snprintf(prefix, sizeof prefix, "%s\n%s\n%zu\n", name, type, size);
-    if (h < 0 || (size_t)h >= sizeof prefix || start + h + size > BODY_LIMIT)
-        return vx_error("HTTP multipart description or field too large");
-    char *out = vx_alloc(start + h + size);
-    memcpy(out, parts, start);
-    memcpy(out + start, prefix, h);
-    memcpy(out + start + h, data, size);
-    err = http_parts(NULL, out + start, 1);
-    if (err) {
-        vx_release(out);
-        return vx_error(err);
-    }
-    return (vx_result){ out, VX_EMPTY };
-}
-
-vx_result vx_http_field(const char *parts, const char *name, const char *value) {
-    return http_append_part(parts, name, value, "");
-}
-
-vx_result vx_http_file(const char *parts, const char *name, const char *path, const char *type) {
-    if (!*type) return vx_error("expected a media type for HTTP file");
-    return http_append_part(parts, name, path, type);
-}
-
-static const char *http_multipart(http_transfer *t, CURL *curl, const char *parts) {
-    if (!*parts) return "expected at least one HTTP multipart field";
-    const char *err = http_parts(NULL, parts, HTTP_PART_LIMIT);
-    if (err) return err;
-    t->mime = curl_mime_init(curl);
-    if (!t->mime) return "cannot initialize HTTP multipart form";
-    err = http_parts(t, parts, HTTP_PART_LIMIT);
-    if (err) return err;
+    if (start != n) return invalid;
     if (curl_easy_setopt(curl, CURLOPT_MIMEPOST, t->mime))
         return "cannot configure HTTP multipart form";
     return NULL;
@@ -282,62 +208,14 @@ static const char *http_resume_source(const char *path, struct stat *original) {
     return NULL;
 }
 
-static bool http_range_number(const char **at, char separator, size_t *value) {
-    const char *p = *at;
-    size_t n = 0;
-    if (*p < '0' || *p > '9') return false;
-    while (*p >= '0' && *p <= '9') {
-        n = n * 10 + (*p++ - '0');
-        if (n > HTTP_FILE_LIMIT) return false;
-    }
-    if (*p != separator) return false;
-    *value = n;
-    *at = p+1;
-    return true;
-}
-
-static const char *http_resume_headers(http_transfer *t, const struct stat *original,
-                                        long status, const char *headers, const char *etag) {
-    if (status != 200 && status != 206) return "unexpected status for HTTP resume";
-    bool found_range = false, found_tag = false;
-    for (const char *p = headers; *p;) {
-        const char *end = strstr(p, "\r\n");
-        size_t key;
-        if (!end || !hc_field(p, (size_t)(end-p), &key)) return "invalid HTTP resume header";
-        const char *v = p+key+1, *last = end;
-        while (v < last && (*v == ' ' || *v == '\t')) ++v;
-        while (last > v && (last[-1] == ' ' || last[-1] == '\t')) --last;
-        size_t n = (size_t)(last-v);
-        if (hc_name(p, key, "Content-Encoding") && (n != 8 || strncasecmp(v, "identity", 8)))
-            return "encoded HTTP response cannot be resumed";
-        if (hc_name(p, key, "Content-Type") && n >= 20 && !strncasecmp(v, "multipart/byteranges", 20))
-            return "multiple HTTP ranges cannot be resumed";
-        if (status == 206 && hc_name(p, key, "ETag")) {
-            if (found_tag || n != strlen(etag) || memcmp(v, etag, n))
-                return "mismatched HTTP resume ETag";
-            found_tag = true;
-        }
-        if (hc_name(p, key, "Content-Range")) {
-            if (status != 206 || found_range || n < 6 || n >= 64 || strncasecmp(v, "bytes ", 6))
-                return "unexpected HTTP Content-Range";
-            char text[64];
-            memcpy(text, v+6, n-6);
-            text[n-6] = 0;
-            const char *pos = text;
-            size_t start, finish, total;
-            if (!http_range_number(&pos, '-', &start) || !http_range_number(&pos, '/', &finish) ||
-                !http_range_number(&pos, 0, &total) || start != (size_t)original->st_size ||
-                finish < start || finish+1 != total) return "invalid HTTP resume range";
-            found_range = true;
-            t->expected = total;
-        }
-        p = end+2;
-    }
-    // A changed entity or a server ignoring Range yields a new whole file.
-    if (status == 200) return NULL;
-    if (!found_tag || !found_range) return "missing HTTP resume ETag or Content-Range";
+static const char *http_resume_position(http_transfer *t, const struct stat *original,
+                                        uint64_t expected) {
+    if (!expected) return NULL;
+    if (expected > HTTP_FILE_LIMIT || expected <= (uint64_t)original->st_size)
+        return "invalid HTTP resume size";
     if (fseeko(t->output, original->st_size, SEEK_SET)) return "cannot position HTTP download";
     t->written = (size_t)original->st_size;
+    t->expected = expected;
     return NULL;
 }
 

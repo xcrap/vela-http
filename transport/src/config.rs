@@ -8,6 +8,7 @@ pub struct Limits {
     pub streaming: bool,
     pub signals: bool,
     pub connections: usize,
+    pub streams: Option<u32>,
     pub headers: usize,
     pub body: usize,
     pub read: Duration,
@@ -22,6 +23,7 @@ impl Default for Limits {
             streaming: false,
             signals: false,
             connections: 64,
+            streams: None,
             headers: HEADER_LIMIT,
             body: BODY_LIMIT,
             read: Duration::from_secs(5),
@@ -35,39 +37,33 @@ impl Default for Limits {
 impl Listener {
     pub fn configure(&mut self, key: &str, value: &str) -> Result<String, String> {
         let l = &mut self.limits;
-        let number = |min, max| {
-            value
-                .parse::<usize>()
-                .ok()
-                .filter(|n| (min..=max).contains(n) && value.bytes().all(|b| b.is_ascii_digit()))
-                .ok_or_else(|| format!("HTTP {key} must be in {min}..{max}"))
-        };
-        let duration = || number(1, i32::MAX as usize).map(|ms| Duration::from_millis(ms as u64));
+        // concurrent.vel supplies canonical, range-checked decimal values.
+        // Check only constraints that depend on the listener's current mode.
+        let number = || value.parse::<usize>().map_err(|_| "invalid HTTP setting");
+        let duration = || number().map(|ms| Duration::from_millis(ms as u64));
         match key {
             "streaming" => {
-                let enabled = number(0, 1)? == 1;
+                let enabled = number()? != 0;
                 if !enabled && l.body > BODY_LIMIT {
                     return Err("buffered HTTP requests cannot exceed 16 MiB".into());
                 }
                 l.streaming = enabled;
             }
             "maxBody" => {
-                l.body = number(
-                    1,
-                    if l.streaming {
-                        1usize << 40
-                    } else {
-                        BODY_LIMIT
-                    },
-                )?
+                let size = number()?;
+                if !l.streaming && size > BODY_LIMIT {
+                    return Err(format!("HTTP maxBody must be in 1..{BODY_LIMIT}"));
+                }
+                l.body = size;
             }
-            "maxHeaders" => l.headers = number(512, 65536)?,
-            "maxConnections" => l.connections = number(1, 4096)?,
+            "maxHeaders" => l.headers = number()?,
+            "maxConnections" => l.connections = number()?,
+            "maxStreams" => l.streams = Some(number()? as u32),
             "readTimeout" => l.read = duration()?,
             "writeTimeout" => l.write = duration()?,
             "idleTimeout" => l.idle = duration()?,
             "drainTimeout" => l.grace = duration()?,
-            "drainOnSignal" => l.signals = number(0, 1)? == 1,
+            "drainOnSignal" => l.signals = number()? != 0,
             "clientCA" => {
                 let files = self.files.as_mut().ok_or("clientCA needs a TLS listener")?;
                 let mut candidate = files.clone();

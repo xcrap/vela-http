@@ -4,12 +4,20 @@
 
 `import http` provides a native HTTP client, HTTP/1, HTTP/2 and HTTP/3
 servers, TLS and WebSockets on Apple Silicon and [Linux ARM64](../../docs/linux.md).
-The [public module](src/http.vel) uses Vela for the API, field validation,
-form encoding, content negotiation, file and cache policy, event formatting
-and access logs. The native runtime handles sockets and file descriptors.
-Outgoing requests use libcurl. Concurrent servers link the
-[optional Rust transport](CONCURRENT.md#building-the-native-transport) for
-TLS, HTTP/2, HTTP/3 and dispatch. Direct HTTP/1 programs omit this archive.
+
+The [preview server](src/preview.vel) uses Vela sockets. Vela also
+[parses direct HTTP/1 requests and writes replies](src/direct.vel),
+[checks concurrent requests and responses](src/streams.vel) and
+[handles WebSocket handshakes and frames](src/websocket.vel).
+The [client](src/client.vel) validates requests and decides when to retry,
+redirect or resume a transfer. [Multipart encoding](src/multipart.vel)
+and [Base64](src/base64.vel) are written in Vela.
+
+The native runtime manages sockets, open files, transfer lifetimes,
+compression and platform cryptography. Outgoing requests use libcurl.
+Concurrent servers link the [Rust transport](CONCURRENT.md#building-the-native-transport)
+for dispatch, TLS with Rustls, HTTP/2 with Hyper and HTTP/3 with h3 and Quinn.
+Direct HTTP/1 and preview servers run without that archive.
 
 - [File transfers and forms](TRANSFERS.md) covers raw bytes, resumable
   downloads, multipart uploads, proxies, TLS identities and protocol selection.
@@ -105,8 +113,11 @@ request and response bodies each allow 16 MiB. Text must be NUL-free UTF-8.
 Use [`http.sendBytes(q)?`](TRANSFERS.md#send-and-receive-bytes) for
 a response with a raw `Blob` body, or queue `http.submitBytes(q, data)?`
 to send a buffer and `http.collectBytes(id)?` to collect the response.
-For a text representation, `http.sendBinary(q)` returns padded base64. Use `http.encodeBytes(buffer)?` with `q.kind = "base64"` to send
-binary data. `http.decodeInto(encoded, mut buffer)?` returns the number of
+For a text representation, `http.responseBody(http.sendBinary(q)?)` gives
+you the response body as padded Base64. Use `http.encodeBytes(buffer)?`
+with `q.kind = "base64"` to send
+binary data. `http.decodeBlob(encoded)?` returns an owned `Blob`, including
+any embedded zero bytes. `http.decodeInto(encoded, mut buffer)?` returns the number of
 bytes written as decimal text. An invalid encoding or a short buffer leaves
 the destination unchanged. `http.encode(text)?` and `http.decode(encoded)?`
 work with text. See [file transfers](TRANSFERS.md) for bodies up to 1 GiB.
@@ -185,7 +196,9 @@ fn main() {
 ```
 
 Only the first `count` bytes belong to each read. Zero indicates EOF.
-The alternative `http.readChunk(id)?` returns independently encoded base64
+Use `http.readChunkBytes(id)?` to keep an owned `Blob` of up to 64 KiB.
+An empty blob indicates EOF. You can switch between this and `readInto`
+without losing your position. `http.readChunk(id)?` returns independently encoded base64
 chunks. Decode each before combining bytes. A UTF-8 character may span chunks. A stream preserves content encoding,
 allows up to 1 GiB of data and stages up to 64 KiB in the Vela adapter.
 libcurl and the operating system may buffer more. Streams require no file
@@ -246,7 +259,24 @@ deadline for headers and response. Headers may occupy up to 8192 bytes.
 Paths other than root return 404. Unsupported methods return 405.
 Request bodies and transfer encoding are unsupported.
 
+## Native integration
+
+Use `import http` for the supported package interface. Rebuild any custom
+transport archive with this checkout because the HTTP and WebSocket
+callback signatures changed. The standalone C entry `vx_http_queue`
+accepts default settings and the text, JSON, form and upload body kinds.
+For custom options, multipart or Base64, submit the request from Vela.
+The [C example](../../apps/vela-httpbench/structured/main.c#L28-L53)
+uses `vx_ok` to create length-prefixed Vela strings for every argument,
+including empty strings. It releases both fields of each result with
+`vx_release`.
+
 ## Verification
+
+All 12 HTTP suites ran on Debian 13 ARM64 with the compiler built inside
+the guest and a matching cross-built transport archive. The loopback tests
+covered TLS, HTTP/1.1, HTTP/2, HTTP/3 and WebSockets with curl 8.14.1.
+For the Linux setup, see [Linux ARM64](../../docs/linux.md).
 
 Run `./vela test` from the repository root for the integrated suite. For
 just this package use the following loopback checks.

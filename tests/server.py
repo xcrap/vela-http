@@ -59,6 +59,12 @@ fn main() {
             http.finish(req)?
         } else if target == "/empty" {
             http.respond(req, 205, "", "")?
+        } else if target == "/length" {
+            http.headLength(req, 200, "X-Length: full", 18_446_744_073_709_551_615)?
+        } else if target == "/wire" {
+            http.start(req, 201, "X-Mode: raw\r\n")?
+            http.chunk(req, "abcdefghijklmnopqrstuvwxyz")?
+            http.finish(req)?
         } else if target == "/trailers" {
             if http.header(req, "X-End")? != "" { fail("trailer in headers") }
             http.respond(req, 200, "", http.body(req)? + "-" + http.trailers(req)?)?
@@ -88,6 +94,16 @@ fn main() {
             badBody = http.respond(req, 204, "", "wrong")
             badChunk = http.chunk(req, "wrong")
             if bad.ok || split.ok || badStatus.ok || badBody.ok || badChunk.ok { fail("invalid output") }
+            transfer = http.respond(req, 200, "X: a\r\ntRaNsFeR-eNcOdInG: chunked", "")
+            reserved = http.respond(req, 200, "Proxy-Connection: keep-alive", "")
+            trailers = http.start(req, 200, "Trailer: X-Reply")
+            reset = http.respond(req, 205, "", "wrong")
+            cached = http.start(req, 304, "")
+            if transfer.ok || reserved.ok || trailers.ok || reset.ok || cached.ok { fail("framing") }
+            if http.protocol(req)? == "HTTP/1.0" || http.method(req)? == "HEAD" {
+                noStream = http.start(req, 200, "")
+                if noStream.ok { fail("stream not allowed") }
+            }
             http.respond(req, 422, "", "corrected")?
         } else {
             if http.header(req, "missing")? != "" { fail("unexpected field") }
@@ -261,6 +277,75 @@ class Server(unittest.TestCase):
                          b"Content-Length: 76800\r\n\r\n" + data)
             self.assertEqual(reply(stream)[2], data)
 
+    def test_exact_response_frames(self):
+        for request, expected in [
+            (b"GET /invalid HTTP/1.0\r\n\r\n",
+             b"HTTP/1.0 422 Unprocessable Content\r\nContent-Length: 9\r\n"
+             b"Connection: close\r\n\r\ncorrected"),
+            (b"HEAD /length HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+             b"HTTP/1.1 200 OK\r\nX-Length: full\r\nContent-Length: 18446744073709551615\r\n"
+             b"Connection: close\r\n\r\n"),
+            (b"POST /wire HTTP/1.1\r\nHost: x\r\nConnection: close\r\n"
+             b"Content-Length: 1\r\nExpect: 100-continue\r\n\r\nx",
+             b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 201 Created\r\nX-Mode: raw\r\n"
+             b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+             b"1a\r\nabcdefghijklmnopqrstuvwxyz\r\n0\r\n\r\n"),
+            (b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 16777217\r\n\r\n",
+             b"HTTP/1.1 413 Content Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"),
+        ]:
+            with self.subTest(request=request), self.connect() as conn, conn.makefile("rb") as stream:
+                conn.sendall(request)
+                self.assertEqual(stream.read(), expected)
+
+    def test_wire_sections(self):
+        # Opaque field octets are legal on the wire, including inside quoted
+        # extensions. Reading an unrelated field must still return its text.
+        with self.connect() as conn, conn.makefile("rb") as stream:
+            conn.sendall(b"POST / HTTP/1.1\r\nhOsT: [2001:db8::1]:65535\r\n"
+                         b"X-Ignored: \xff\r\nX-Test:\t  \tvalue \t\r\n"
+                         b"Transfer-Encoding: CHUNKED\r\n\r\n"
+                         b'000000000000000A ;quoted = "a;\x80" ;flag; id=42\r\n'
+                         b"0123456789\r\n0\r\nX-Trail: \xfe\r\n\r\n"
+                         b"HEAD /invalid HTTP/1.1\r\nHost: x\r\n\r\n"
+                         b"GET /invalid HTTP/1.1\r\nHost: x\r\n"
+                         b"Connection: other,\tClOsE \t,keep-alive\r\n\r\n")
+            self.assertEqual(reply(stream)[2], b"POST / value 0123456789")
+            status, headers, body = reply(stream, head=True)
+            self.assertEqual((status, headers[b"content-length"], body), (422, b"9", b""))
+            status, headers, body = reply(stream)
+            self.assertEqual((status, headers[b"connection"], body), (422, b"close", b"corrected"))
+            self.assertEqual(stream.read(), b"")
+
+    def test_request_line_and_authority(self):
+        for line, code in [
+            (b"GET * HTTP/1.1", 400),
+            (b"GET /#fragment HTTP/1.1", 400),
+            (b"GET /\xff HTTP/1.1", 400),
+            (b"GET / HTTP/2", 400),
+            (b"G(ET / HTTP/1.1", 400),
+            (b"CONNECT local:80 HTTP/1.1", 501),
+        ]:
+            with self.subTest(line=line):
+                self.assertEqual(self.fetch(line + b"\r\n" + self.host + b"\r\n")[0], code)
+        for host in (b"", b"[]", b"[::g]", b"[::1]port", b"[::1]:", b"a:65536",
+                     b"invalid:name", b"a@b", b"a" * 255):
+            with self.subTest(host=host):
+                self.assertEqual(self.fetch(b"GET / HTTP/1.1\r\nHost: " + host + b"\r\n\r\n")[0], 400)
+        self.assertEqual(self.fetch(b"GET / HTTP/1.1\r\n\r\n")[0], 400)
+
+    def test_field_and_keepalive_limits(self):
+        head = b"POST / HTTP/1.1\r\n" + self.host + b"Transfer-Encoding: chunked\r\n"
+        tail = b"\r\n0\r\nX: ok\r\n\r\n"
+        self.assertEqual(self.fetch(head + b"F:\r\n" * 97 + tail)[0], 200)
+        self.assertEqual(self.fetch(head + b"F:\r\n" * 98 + tail)[0], 431)
+        self.assertEqual(self.fetch(head + b"F:\r\n" * 99 + b"\r\n")[0], 431)
+        with self.connect() as conn, conn.makefile("rb") as stream:
+            conn.sendall((b"GET / HTTP/1.1\r\n" + self.host + b"\r\n") * 100)
+            for _ in range(99):
+                self.assertEqual(reply(stream)[1][b"connection"], b"keep-alive")
+            self.assertEqual(reply(stream)[1][b"connection"], b"close")
+            self.assertEqual(stream.read(), b"")
+
     def test_invalid_framing(self):
         start = b"POST / HTTP/1.1\r\n" + self.host
         for fields, code in [
@@ -274,6 +359,15 @@ class Server(unittest.TestCase):
             (b"Content-Length: 16777217\r\n", 413),
             (b"Transfer-Encoding: chunked\r\n\r\n1000001", 413),
             (b"Expect: other\r\n", 417),
+            (b"Expect: 100-continue\r\nExpect: 100-continue\r\n", 417),
+            (b"Transfer-Encoding: chunked\r\n\r\n0\r\nCoNtEnT-Encoding: gzip\r\n", 400),
+            (b"Transfer-Encoding: chunked\r\n\r\n0\r\nCookie: x\r\n", 400),
+            (b"Transfer-Encoding: chunked\r\n\r\n1\r\naX\r\n", 400),
+            (b"Transfer-Encoding: chunked\r\n\r\n00000000000000000", 400),
+            (b"Transfer-Encoding: chunked\r\n\r\nFFFFFFFFFFFFFFFF", 413),
+            (b"Transfer-Encoding: chunked\r\n\r\n1;bad=", 400),
+            (b'Transfer-Encoding: chunked\r\n\r\n1;bad="\\\x7f"', 400),
+            (b"Transfer-Encoding: chunked\r\n\r\n1;bad ", 400),
             (b"X-Test: a\nb\r\n", 400),
             (b"X-Test: \0\r\n", 400),
             (b"X-Test: " + b"a" * 8200 + b"\r\n", 431),

@@ -28,15 +28,4 @@ void vx_http_leave_handler(void) {
         if (ws_sockets[i].id) ws_drop(&ws_sockets[i]);
     http_in_handler = false;
 }
-
-// Reuse the same handshake validation and platform digest as HTTP/1.
-int vx_http_upgrade_key(const char *upgrade, const char *connection, const char *version,
-                        const char *key, char output[29]) {
-    if (!ws_accept_request(upgrade, connection, version, key)) return 0;
-    char *value = ws_accept_key(key);
-    if (!value) return 0;
-    memcpy(output, value, 29);
-    free(value);
-    return 1;
-}
 #endif

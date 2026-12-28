@@ -6,7 +6,7 @@ typedef vx_result (*ws_handler)(const char *id);
 static HTTP_LOCAL bool http_in_handler;
 extern vx_result vx_transport_read(const char *, const char *, const char *);
 extern vx_result vx_transport_write(const char *, const char *, uint64_t, const char *, const void *, size_t);
-extern int vx_transport_upgrade(const char *, const char *, uint64_t);
+extern int vx_transport_upgrade(const char *, const char *, uint64_t, const char *);
 extern int vx_transport_handoff(void *, ws_handler);
 static void http_thread_clean(void);
 #define HTTP_READ(key, op, arg) do { if ((key)[0] == '@') \

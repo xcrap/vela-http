@@ -80,12 +80,6 @@ uint64_t vx_http_status_code(const char *s) {
     return hc_boundary(s, NULL) ? (s[0]-'0')*100 + (s[1]-'0')*10 + s[2]-'0' : 0;
 }
 
-const char *vx_http_response_version(const char *s) {
-    if (!hc_boundary(s, NULL) || s[3] != ' ') return VX_EMPTY;
-    if (s[4] == '1') return vx_copy(s[5] == '0' ? "HTTP/1.0" : "HTTP/1.1", 8);
-    return vx_copy(s[4] == '2' ? "HTTP/2" : "HTTP/3", 6);
-}
-
 const char *vx_http_response_headers(const char *s) {
     size_t offset;
     const char *end = hc_boundary(s, &offset);

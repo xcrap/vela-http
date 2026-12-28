@@ -145,7 +145,7 @@ async fn run<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             service_fn(move |request| handle(request, shared.clone(), peer.clone(), None));
         let connection = http2::Builder::new(TokioExecutor::new())
             .timer(TokioTimer::new())
-            .max_concurrent_streams(32)
+            .max_concurrent_streams(state.limits.streams.unwrap_or(32))
             .max_header_list_size(state.limits.headers as u32)
             .max_send_buf_size(64 * 1024)
             .max_pending_accept_reset_streams(32)

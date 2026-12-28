@@ -2,10 +2,8 @@
 // borrowed, NUL-terminated Vela string or an ASCII constant from handlers.h.
 // Only Vela runtime helpers allocate values returned to the caller.
 use crate::{
-    dispatch::framing, inbound::Inbound, next_id, BodyPart, Reply, State, BODY_LIMIT, HEADER_LIMIT,
-    LISTENERS,
+    inbound::Inbound, next_id, BodyPart, Reply, State, BODY_LIMIT, HEADER_LIMIT, LISTENERS,
 };
-use base64::{engine::general_purpose::STANDARD, Engine};
 use bytes::Bytes;
 use http::{
     header, request::Parts, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version,
@@ -33,13 +31,6 @@ extern "C" {
     fn vx_release(value: *const c_char);
     pub(crate) fn vx_http_enter_handler();
     pub(crate) fn vx_http_leave_handler();
-    fn vx_http_upgrade_key(
-        upgrade: *const c_char,
-        connection: *const c_char,
-        version: *const c_char,
-        key: *const c_char,
-        output: *mut c_char,
-    ) -> i32;
 }
 
 pub unsafe fn input<'a>(s: *const c_char) -> &'a str {
@@ -123,7 +114,7 @@ pub fn handle(
     }
 }
 
-fn fields(h: &HeaderMap) -> VxResult {
+fn field_bytes(h: &HeaderMap) -> Vec<u8> {
     let mut buffer = Vec::new();
     for (name, value) in h {
         if !buffer.is_empty() {
@@ -133,7 +124,7 @@ fn fields(h: &HeaderMap) -> VxResult {
         buffer.extend_from_slice(b": ");
         buffer.extend_from_slice(value.as_bytes());
     }
-    ok(&buffer)
+    buffer
 }
 
 #[no_mangle]
@@ -212,15 +203,18 @@ pub unsafe extern "C" fn vx_transport_read(
                     .map_or(b"".as_slice(), HeaderValue::as_bytes)),
                 Err(_) => error("invalid HTTP header name"),
             },
-            "headers" => fields(&c.parts.headers),
-            "trailers" if c.body.done() => fields(&c.body.trailers),
+            "headers" => ok(&field_bytes(&c.parts.headers)),
+            "rawHeaders" => {
+                let bytes = field_bytes(&c.parts.headers);
+                vx_http_blob(bytes.as_ptr(), bytes.len())
+            }
+            "trailers" if c.body.done() => ok(&field_bytes(&c.body.trailers)),
             "trailers" => error("read the HTTP body to EOF before accessing trailers"),
-            "body" | "body64" | "bodyChunk" | "bodyBytes" => {
+            "body" | "bodyChunk" | "bodyBytes" => {
                 let prior = c.body.failure;
                 match c.body.take(op == "bodyChunk") {
                     Ok(bytes) => match op {
                         "body" => ok(&bytes),
-                        "body64" => ok(STANDARD.encode(&bytes).as_bytes()),
                         _ => vx_http_blob(bytes.as_ptr(), bytes.len()),
                     },
                     Err(e) => {
@@ -248,9 +242,6 @@ fn output_fields(raw: &str) -> Result<HeaderMap, &'static str> {
     for line in raw.split_terminator("\r\n") {
         let (key, value) = line.split_once(':').ok_or(bad)?;
         let name = HeaderName::from_bytes(key.as_bytes()).map_err(|_| bad)?;
-        if framing(name.as_str()) || fields.len() >= 100 {
-            return Err("reserved or excessive HTTP response headers");
-        }
         let value =
             HeaderValue::from_bytes(value.trim_matches([' ', '\t']).as_bytes()).map_err(|_| bad)?;
         fields.append(name, value);
@@ -258,32 +249,48 @@ fn output_fields(raw: &str) -> Result<HeaderMap, &'static str> {
     Ok(fields)
 }
 
+enum Output {
+    Buffered(usize),
+    HeadLength(usize),
+    Stream,
+}
+
 impl Context {
-    fn begin(
-        &mut self,
-        code: u64,
-        raw: &str,
-        stream: bool,
-        len: usize,
-    ) -> Result<(), &'static str> {
-        if !(200..=599).contains(&code) {
-            return Err("expected final HTTP status in 200..599");
+    fn begin(&mut self, code: u64, raw: &str, output: Output) -> Result<(), &'static str> {
+        let (len, stream, length_only) = match output {
+            Output::Buffered(n) => (n, false, false),
+            Output::HeadLength(n) => (n, false, true),
+            Output::Stream => (0, true, false),
+        };
+        let mut state = [
+            code,
+            len as u64,
+            stream as u64,
+            (self.parts.method == Method::HEAD) as u64,
+            (self.parts.version != Version::HTTP_10) as u64,
+            length_only as u64,
+            1,
+            self.body.done() as u64,
+            0,
+        ];
+        match self.state.policy.check(4, raw.as_bytes(), &[], &mut state) {
+            0 => (),
+            2 => return Err("expected final HTTP status in 200..599"),
+            3 if raw.len() > HEADER_LIMIT => return Err("HTTP response headers exceed 8192 bytes"),
+            3 => return Err("invalid or reserved HTTP response header"),
+            6 => return Err("this status requires an empty body"),
+            7 => return Err("cannot stream this response"),
+            _ => return Err("invalid HTTP response"),
         }
         let status = StatusCode::from_u16(code as u16).map_err(|_| "invalid HTTP status")?;
-        if matches!(code, 204 | 205 | 304) && (len != 0 || stream) {
-            return Err("this status requires an empty body");
-        }
-        if stream && (self.parts.method == Method::HEAD || self.parts.version == Version::HTTP_10) {
-            return Err("cannot stream this response");
-        }
         if self.body.failure.is_some() && code < 400 {
             return Err("cannot send a successful response after a body read error");
         }
         let mut headers = output_fields(raw)?;
-        if !self.body.done() && matches!(self.parts.version, Version::HTTP_10 | Version::HTTP_11) {
+        if state[6] == 0 && matches!(self.parts.version, Version::HTTP_10 | Version::HTTP_11) {
             headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
         }
-        if !stream && !matches!(code, 204 | 304) {
+        if state[0] == 1 {
             headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
         }
         let tx = self
@@ -368,7 +375,7 @@ impl Context {
     ) -> Result<(), &'static str> {
         match op {
             "respond" => {
-                self.begin(code, headers, false, data.len())?;
+                self.begin(code, headers, Output::Buffered(data.len()))?;
                 if self.chunks.is_some() {
                     self.send(data, true)?;
                 }
@@ -381,9 +388,9 @@ impl Context {
                     .ok()
                     .and_then(|s| s.parse().ok())
                     .ok_or("invalid HEAD content length")?;
-                self.begin(code, headers, false, length)?;
+                self.begin(code, headers, Output::HeadLength(length))?;
             }
-            "start" => self.begin(code, headers, true, 0)?,
+            "start" => self.begin(code, headers, Output::Stream)?,
             "chunk" => self.send(data, false)?,
             "finish" => self.finish()?,
             _ => return Err("unknown HTTP response operation"),
@@ -421,7 +428,7 @@ pub unsafe extern "C" fn vx_transport_write(
     })
 }
 
-fn upgrade(c: &mut Context, protocol: &str, deflate: u64) -> Option<i32> {
+fn upgrade(c: &mut Context, protocol: &str, deflate: u64, accept: &str) -> Option<i32> {
     if c.parts.version != Version::HTTP_11 || c.parts.method != Method::GET || !c.body.empty() {
         return None;
     }
@@ -429,26 +436,19 @@ fn upgrade(c: &mut Context, protocol: &str, deflate: u64) -> Option<i32> {
     if headers.contains_key(header::TRANSFER_ENCODING) {
         return None;
     }
-    let field = |name: &str| {
-        let mut values = headers.get_all(name).iter();
-        let val = CString::new(values.next()?.as_bytes()).ok()?;
-        values.next().is_none().then_some(val)
-    };
-    let upgrade = field("upgrade")?;
-    let conn = field("connection")?;
-    let version = field("sec-websocket-version")?;
-    let key = field("sec-websocket-key")?;
-    let mut accept = [0u8; 29];
-    if unsafe {
-        vx_http_upgrade_key(
-            upgrade.as_ptr(),
-            conn.as_ptr(),
-            version.as_ptr(),
-            key.as_ptr(),
-            accept.as_mut_ptr().cast(),
-        )
-    } == 0
-    {
+    // Vela validates the complete header list before computing the accept
+    // value. Require one copy of each mandatory field here before takeover.
+    for name in [
+        header::UPGRADE,
+        header::CONNECTION,
+        header::SEC_WEBSOCKET_VERSION,
+        header::SEC_WEBSOCKET_KEY,
+    ] {
+        if headers.get_all(name).iter().count() != 1 {
+            return None;
+        }
+    }
+    if accept.len() != 28 {
         return None;
     }
     let mut headers = HeaderMap::new();
@@ -456,7 +456,7 @@ fn upgrade(c: &mut Context, protocol: &str, deflate: u64) -> Option<i32> {
     headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
     headers.insert(
         header::SEC_WEBSOCKET_ACCEPT,
-        HeaderValue::from_bytes(&accept[..28]).ok()?,
+        HeaderValue::from_str(accept).ok()?,
     );
     if !protocol.is_empty() {
         headers.insert(
@@ -495,12 +495,13 @@ pub unsafe extern "C" fn vx_transport_upgrade(
     key: *const c_char,
     protocol: *const c_char,
     deflate: u64,
+    accept: *const c_char,
 ) -> i32 {
     CURRENT.with(|cell| {
         cell.borrow_mut()
             .as_mut()
             .filter(|c| c.id == input(key))
-            .and_then(|c| upgrade(c, input(protocol), deflate))
+            .and_then(|c| upgrade(c, input(protocol), deflate, input(accept)))
             .unwrap_or(-1)
     })
 }

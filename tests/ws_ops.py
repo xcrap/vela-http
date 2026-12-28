@@ -222,7 +222,8 @@ class WebSocketOperations(unittest.TestCase):
             openssl = next(helpers["tools"]("openssl"), None)
             if not self.transport or not openssl:
                 self.skipTest("TLS test needs the optional transport and openssl")
-            helpers["certificates"](openssl, self.work)
+            if not (self.work / "server.pem").exists():
+                helpers["certificates"](openssl, self.work)
             args = [self.work / "server.pem", self.work / "server.key"]
         with self.program(mode, marker, *args) as proc:
             deadline = time.monotonic() + 5
@@ -235,7 +236,7 @@ class WebSocketOperations(unittest.TestCase):
             yield
 
     @contextmanager
-    def connection(self, offer=OFFER, status=101):
+    def connection(self, offer=OFFER, status=101, replace=None):
         with ExitStack() as stack:
             sock = stack.enter_context(socket.create_connection(("127.0.0.1", self.port), timeout=5))
             if self.tls:
@@ -243,9 +244,13 @@ class WebSocketOperations(unittest.TestCase):
                 context.set_alpn_protocols(["http/1.1"])
                 sock = stack.enter_context(context.wrap_socket(sock, server_hostname="localhost"))
             stream = stack.enter_context(sock.makefile("rb"))
-            sock.sendall(b"GET /ws HTTP/1.1\r\nHost: localhost:" + str(self.port).encode() +
-                         b"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: "
-                         + WIRE["KEY"] + b"\r\nSec-WebSocket-Version: 13\r\n" + offer + b"\r\n")
+            request = (b"GET /ws HTTP/1.1\r\nHost: localhost:" + str(self.port).encode() +
+                       b"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: "
+                       + WIRE["KEY"] + b"\r\nSec-WebSocket-Version: 13\r\n" + offer + b"\r\n")
+            if replace is not None:
+                self.assertIn(replace[0], request)
+                request = request.replace(*replace, 1)
+            sock.sendall(request)
             first, fields = headers(stream)
             self.assertEqual(first.split()[1], str(status).encode())
             if status == 101:
@@ -290,7 +295,8 @@ class WebSocketOperations(unittest.TestCase):
 
     def test_servers(self):
         for mode in ("direct", "tls"):
-            with self.subTest(mode=mode), self.listener(mode), self.connection() as (sock, stream, fields):
+            offer = b"X-Opaque: \x80\xff\r\n" + OFFER
+            with self.subTest(mode=mode), self.listener(mode), self.connection(offer) as (sock, stream, fields):
                 self.assertEqual(fields[b"sec-websocket-protocol"], b"chat.v2")
                 self.assertEqual(fields.get(b"sec-websocket-extensions"), EXTENSION if self.compression else None)
                 self.exchange(sock, stream, True)
@@ -335,6 +341,24 @@ class WebSocketOperations(unittest.TestCase):
             ext = b"Sec-WebSocket-Extensions: " + EXTENSION + b"\r\n" if self.compression else b""
             sock.sendall(WIRE["switch"](digest, SELECT + ext))
             self.exchange(sock, stream, False)
+
+    def test_upgrade_guards(self):
+        # A failed takeover must leave the HTTP request available for a 400.
+        cases = [
+            (b"GET ", b"POST "),
+            (b"HTTP/1.1", b"HTTP/1.0"),
+            (b"Upgrade: websocket", b"Upgrade: web\xffsocket"),
+            (b"Connection: Upgrade", b"Connection: close, Upgrade"),
+            (b"Sec-WebSocket-Version: 13\r\n", b""),
+            (WIRE["KEY"], WIRE["KEY"][:-3] + b"R=="),
+            (WIRE["KEY"], WIRE["KEY"] + b"\r\nSec-WebSocket-Key: " + WIRE["KEY"]),
+            (b"\r\n\r\n", b"\r\nContent-Length: 1\r\n\r\nx"),
+        ]
+        for mode in ("direct", "tls"):
+            for before, after in cases:
+                with self.subTest(mode=mode, header=before, value=after):
+                    with self.listener(mode), self.connection(status=400, replace=(before, after)):
+                        pass
 
     def test_bad_negotiation(self):
         for selection in (b"", b"Sec-WebSocket-Protocol: Chat.v2\r\n", SELECT + SELECT,

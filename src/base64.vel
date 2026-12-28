@@ -1,0 +1,131 @@
+// Canonical RFC 4648 base64 for text, binary values and HTTP bodies.
+// Never expose a partial decode through a caller's output buffer.
+fn encodeBytes(input: u8[]) -> Result {
+    if input.len > 16_777_216 { return failure("HTTP data exceeds 16 MiB") }
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    output = heap((input.len + 2) / 3 * 4)
+    i = 0
+    j = 0
+    while i < input.len {
+        bits = input[i] << 16
+        if input.len - i > 1 { bits = bits | (input[i + 1] << 8) }
+        if input.len - i > 2 { bits = bits | input[i + 2] }
+        output[j] = alphabet[bits >> 18]
+        output[j + 1] = alphabet[(bits >> 12) & 63]
+        output[j + 2] = '='
+        output[j + 3] = '='
+        if input.len - i > 1 { output[j + 2] = alphabet[(bits >> 6) & 63] }
+        if input.len - i > 2 { output[j + 3] = alphabet[bits & 63] }
+        i = i + 3
+        j = j + 4
+    }
+    return bytesText(output)
+}
+
+fn encode(value: string) -> Result {
+    data = textBytes(value)?
+    return encodeBytes(data)
+}
+
+fn base64Digit(c: u64) -> u64 {
+    if c >= 'A' && c <= 'Z' { return c - 'A' }
+    if c >= 'a' && c <= 'z' { return c - 'a' + 26 }
+    if c >= '0' && c <= '9' { return c - '0' + 52 }
+    if c == '+' { return 62 }
+    if c == '/' { return 63 }
+    return 64
+}
+
+fn decodedSize(value: string) -> Result<u64> {
+    if value.len > (16_777_216 + 2) / 3 * 4 { return failure("HTTP data exceeds 16 MiB") }
+    if value.len % 4 != 0 { return failure("invalid base64") }
+    n = value.len / 4 * 3
+    if n > 0 && value[value.len - 1] == '=' {
+        n = n - 1
+        if value[value.len - 2] == '=' { n = n - 1 }
+    }
+    if n > 16_777_216 { return failure("HTTP data exceeds 16 MiB") }
+    return success(n)
+}
+
+// For caller-owned destinations, validate once before writing any bytes.
+// For a fresh, private allocation, validate and fill in the same pass.
+fn decodeQuads(value: string, mut output: u8[], write: bool) -> bool {
+    size = decodedSize(value)
+    if !size.ok || (write && output.len < size.value) { return false }
+    i = 0
+    j = 0
+    while i < value.len {
+        a = base64Digit(value[i])
+        b = base64Digit(value[i + 1])
+        c = base64Digit(value[i + 2])
+        d = base64Digit(value[i + 3])
+        pad2 = value[i + 2] == '='
+        pad3 = value[i + 3] == '='
+        if pad2 { c = 0 }
+        if pad3 { d = 0 }
+        if (a | b | c | d) >= 64 || ((pad2 || pad3) && i + 4 != value.len) ||
+            (pad2 && (!pad3 || (b & 15) != 0)) || (pad3 && (c & 3) != 0) {
+            return false
+        }
+        if write {
+            output[j] = (a << 2) | (b >> 4)
+            j = j + 1
+            if !pad2 {
+                output[j] = ((b & 15) << 4) | (c >> 2)
+                j = j + 1
+            }
+            if !pad3 {
+                output[j] = ((c & 3) << 6) | d
+                j = j + 1
+            }
+        }
+        i = i + 4
+    }
+    return true
+}
+
+fn decodeBlob(value: string) -> Result<Blob> {
+    n = decodedSize(value)?
+    data = heap(n)
+    if !decodeQuads(value, mut data, true) { return failure("invalid base64") }
+    return success(freeze(data))
+}
+
+fn decode(value: string) -> Result {
+    n = decodedSize(value)?
+    data = heap(n)
+    if !decodeQuads(value, mut data, true) { return failure("invalid base64") }
+    return bytesText(data)
+}
+
+fn decodeInto(value: string, mut dest: u8[]) -> Result {
+    n = decodedSize(value)?
+    if !decodeQuads(value, mut dest, false) { return failure("invalid base64") }
+    if n > dest.len { return failure("destination buffer too small") }
+    if !decodeQuads(value, mut dest, true) { return failure("invalid base64") }
+    return success(text(n))
+}
+
+fn body64(req: string) -> Result {
+    data = bodyBytes(req)?
+    return encodeBytes(data)
+}
+
+fn respond64(req: string, status: u64, fields: string, value: string) -> Result {
+    data = decodeBlob(value)
+    if !data.ok {
+        if data.error == "invalid base64" { return failure("invalid base64 HTTP response") }
+        return failure("HTTP response exceeds 16 MiB")
+    }
+    return respondBytes(req, status, fields, data.value)
+}
+
+fn chunk64(req: string, value: string) -> Result {
+    data = decodeBlob(value)
+    if !data.ok {
+        if data.error == "invalid base64" { return failure("invalid base64 HTTP chunk") }
+        return failure("HTTP chunk exceeds 16 MiB")
+    }
+    return chunkBytes(req, data.value)
+}

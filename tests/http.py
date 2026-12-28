@@ -1,5 +1,6 @@
 """Loopback-only integration of Vela HTTP client, preview server and Result."""
 from pathlib import Path
+import base64
 import socket
 import socketserver
 import subprocess
@@ -31,6 +32,9 @@ class Fixture(socketserver.StreamRequestHandler):
         elif path == b"/empty":
             body = b""
         elif path == b"/invalid":
+            body = b"\xff"
+        elif path == b"/invalid-status":
+            status = 404
             body = b"\xff"
         elif path == b"/nul":
             body = b"hello\0world"
@@ -65,6 +69,18 @@ class Http(unittest.TestCase):
                        stdout=subprocess.PIPE, timeout=30)
         return binary
 
+    def test_assembly_keeps_external_callers_and_prunes_unused_http(self):
+        source = self.work / "main.vel"
+        source.write_text('''import http
+fn external() -> Result { return http.get("invalid") }
+fn main() { print(42) }
+''')
+        asm = subprocess.check_output([VELA, "asm", source], text=True, timeout=30)
+        self.assertIn("external:", asm)
+        self.assertIn("http.get:", asm)
+        self.assertNotIn("http.serve:", asm)
+        self.assertNotIn("http.queue:", asm)
+
     def test_client(self):
         exe = self.build("""
             fn main() {
@@ -75,6 +91,8 @@ class Http(unittest.TestCase):
                 print(empty.ok && empty.value == "")
                 bad = http.get(base + "/missing")
                 print(bad.error)
+                binaryError = http.get(base + "/invalid-status")
+                if binaryError.error != bad.error { fail("lost HTTP status") }
                 redirect = http.get(base + "/redirect")
                 print(redirect.error)
                 invalid = http.get(base + "/invalid")
@@ -96,6 +114,78 @@ class Http(unittest.TestCase):
                 thread.join(5)
         self.assertEqual(actual, "São Miguel 🌊\ntext/plain; charset=utf-8\nPico ✨\ntrue\n"
                          "HTTP status 404\nHTTP status 302\ntrue\nHTTP response exceeds 16 MiB\n")
+
+    def test_binary_codecs(self):
+        exe = self.build(r"""
+            fn roundTrip(n: u64) -> Result {
+                input = heap(n)
+                for i in 0..n { input[i] = (i * 197 + 13) & 255 }
+                encoded = http.encodeBytes(input)?
+                data = http.decodeBlob(encoded)?
+                if data != freeze(input) { return failure("blob mismatch") }
+                dest = heap(n + 1)
+                dest[n] = 123
+                if http.decodeInto(encoded, mut dest)? != text(n) || dest[n] != 123 {
+                    return failure("invalid destination length")
+                }
+                for i in 0..n {
+                    if input[i] != dest[i] { return failure("buffer mismatch") }
+                }
+                return success(encoded)
+            }
+            fn main() {
+                for n in 0..65 { print(roundTrip(n)?) }
+                print(roundTrip(1048576)?)
+                large = heap(16777217)
+                oversized = http.encodeBytes(large)
+                if oversized.ok { fail("oversized input") }
+                binary = http.decode("AP8=")
+                if binary.ok { fail("binary as text") }
+                dest = [1, 2, 3, 4]
+                initial = freeze(dest)
+                i = 1
+                while arg(i) != "" {
+                    result = http.decodeInto(arg(i), mut dest)
+                    if result.ok || initial != freeze(dest) { fail("changed destination") }
+                    i = i + 1
+                }
+            }
+        """)
+        bad = ["Zh==", "Zm9=", "Zg", "Zg=", "Z===", "====", "=AAA", "Zg==Zg==",
+               "Zg=A", "Zm9v\n", "Zm9-", "Zm8_", "QUJDZh==", "QUJDREU="]
+        output = subprocess.check_output([exe, *bad], timeout=30).splitlines()
+        data = bytes((i * 197 + 13) & 255 for i in range(256)) * 4096
+        self.assertEqual(len(output), 66)
+        for encoded, n in zip(output, [*range(65), len(data)]):
+            self.assertEqual(encoded, base64.b64encode(data[:n]))
+
+    def test_preview_rebind_and_early_rejection(self):
+        with socket.socket() as probe:
+            probe.bind((LOCAL, 0))
+            port = probe.getsockname()[1]
+        exe = self.build(f'fn main() {{ http.serve({port}, "Pico", 1)? }}')
+        for raw, status in [(b"GET / HTTP/1.0\r\n\r\n", b"200"),
+                            (b"GET / HTTP/1.1\r\nX-Test: \0", b"400")]:
+            with subprocess.Popen([exe], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                try:
+                    deadline = time.monotonic() + 5
+                    while True:
+                        try:
+                            connection = socket.create_connection((LOCAL, port), timeout=2)
+                            break
+                        except ConnectionRefusedError:
+                            if proc.poll() is not None or time.monotonic() >= deadline:
+                                raise
+                            time.sleep(0.01)
+                    with connection, connection.makefile("rb") as stream:
+                        connection.sendall(raw)
+                        self.assertEqual(stream.readline().split()[1], status)
+                        stream.read()
+                    self.assertEqual(proc.communicate(timeout=5), (b"", b""))
+                    self.assertEqual(proc.returncode, 0)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
 
     def test_listen_errors(self):
         with socket.socket() as claimed:

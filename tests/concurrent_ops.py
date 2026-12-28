@@ -110,7 +110,17 @@ fn main() {
     tooMany = http.maxConnections(server, 4097)
     invalid = http.maxBody(server, 16777217)
     if small.ok || timeout.ok || tooMany.ok || invalid.ok { fail("ignored invalid limits") }
-    if arg(2) == "tls" { http.clientCA(server, arg(5))? }
+    if arg(2) == "streams" { http.maxStreams(server, 1)? }
+    if arg(2) == "decimal" { http.configure(server, "maxStreams", "00016")? }
+    noStreams = http.maxStreams(server, 0)
+    tooManyStreams = http.maxStreams(server, 17)
+    malformed = http.configure(server, "maxStreams", "+1")
+    overflow = http.configure(server, "readTimeout", "18446744073709551617")
+    if noStreams.ok || tooManyStreams.ok || malformed.ok || overflow.ok { fail("listener settings") }
+    if arg(2) == "tls" {
+        http.maxStreams(server, 1)?
+        http.clientCA(server, arg(5))?
+    }
     http.drainOnSignal(server, true)?
     http.drainTimeout(server, 10000)?
     http.writeTimeout(server, 5000)?
@@ -443,6 +453,25 @@ class ServerOps(unittest.TestCase):
             with self.assertRaises(http.client.IncompleteRead):
                 reply.read()
             sock.close()
+
+    def test_http2_advertised_stream_limit(self):
+        # The first SETTINGS frame on the network must advertise the actual
+        # per-connection limit, including after rejected configuration calls.
+        preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + b"\x00\x00\x00\x04" + bytes(5)
+        for mode, expected in (("stream", 32), ("streams", 1), ("decimal", 16)):
+            with self.subTest(mode=mode), self.server(mode), self.raw(preface) as sock:
+                with sock.makefile("rb") as reader:
+                    header = reader.read(9)
+                    self.assertEqual(header[3:], b"\x04" + bytes(5))
+                    size = int.from_bytes(header[:3], "big")
+                    payload = reader.read(size)
+                    self.assertEqual(len(payload), size)
+                    self.assertEqual(size % 6, 0)
+                    settings = {int.from_bytes(payload[i:i+2], "big"):
+                                int.from_bytes(payload[i+2:i+6], "big")
+                                for i in range(0, size, 6)}
+                    self.assertEqual(settings[3], expected)
+                    sock.sendall(b"\x00\x00\x00\x04\x01" + bytes(4))
 
     def test_streaming_http2_before_eof(self):
         # A minimal, uncompressed HPACK block uses indexed :method POST and

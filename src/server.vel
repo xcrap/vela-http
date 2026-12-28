@@ -1,3 +1,5 @@
+fn clockMillis() -> u64 { return net.now() }
+
 // Capture metadata while the request is live. A log entry can outlive
 // the request. Omit query strings, cookies, credentials and request bodies.
 struct Access {

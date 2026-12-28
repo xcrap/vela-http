@@ -1,7 +1,7 @@
 // The worker owns the receive half of a stream. Polling only when Vela asks
 // for more bytes keeps transport flow control coupled to the reader. A request
 // can instead take the buffered path, which validates EOF before dispatch.
-use crate::{config::Limits, dispatch::validate_trailers, BODY_LIMIT};
+use crate::{config::Limits, dispatch::Policy, BODY_LIMIT};
 use bytes::{Buf, Bytes, BytesMut};
 use http::{HeaderMap, StatusCode};
 use http_body_util::BodyExt;
@@ -22,6 +22,7 @@ pub struct Inbound {
     pub deadline: Instant,
     expected: Option<usize>,
     fields: usize,
+    policy: Policy,
     received: usize,
     pending: Bytes,
     pub trailers: HeaderMap,
@@ -31,13 +32,20 @@ pub struct Inbound {
 }
 
 impl Inbound {
-    pub fn new(source: Source, limit: Limits, expected: Option<usize>, fields: usize) -> Self {
+    pub fn new(
+        source: Source,
+        limit: Limits,
+        expected: Option<usize>,
+        fields: usize,
+        policy: Policy,
+    ) -> Self {
         Self {
             source,
             deadline: Instant::now() + limit.read,
             limit,
             expected,
             fields,
+            policy,
             received: 0,
             pending: Bytes::new(),
             trailers: HeaderMap::new(),
@@ -100,7 +108,8 @@ impl Inbound {
                 if self.expected.is_some_and(|n| n != self.received) {
                     return Err(bad);
                 }
-                validate_trailers(&self.trailers, self.fields, self.limit.headers)?;
+                self.policy
+                    .trailers(&self.trailers, self.fields, self.limit.headers)?;
                 self.source = Source::End;
                 return Ok(None);
             };

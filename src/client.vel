@@ -21,7 +21,8 @@ fn submitBytes(q: Request, data: u8[]) -> Result {
 fn collectBytes(id: string) -> Result<ByteResponse> {
     head = jobHead(id)?
     data = waitBytes(id)?
-    return success(ByteResponse(statusCode(head), responseVersion(head), responseHeaders(head), data))
+    layout = responseLayout(head)
+    return success(ByteResponse(layout.status, layout.version, envelopeHeaders(head, layout), data))
 }
 
 fn sendBytes(q: Request) -> Result<ByteResponse> {
@@ -32,8 +33,22 @@ fn sendInto(q: Request, mut data: u8[]) -> Result {
     return waitInto(submitBinary(q)?, mut data)
 }
 
+// Keep raw bytes inside the transport. Only the text compatibility paths
+// encode them, after the final response or the next chunk is available.
+fn wait(id: string) -> Result {
+    if !binaryJob(id) { return waitNative(id) }
+    head = jobHead(id)?
+    data = waitBytes(id)?
+    return success(head + encodeBytes(data)?)
+}
+
+fn readChunk(id: string) -> Result {
+    data = readChunkBytes(id)?
+    return encodeBytes(data)
+}
+
 // Transport settings compose with the existing timeout string. Each value is
-// one line. The native boundary rechecks every field before opening a socket.
+// one line. clientSettings checks the combined options before submission.
 fn version(settings: string, protocol: string) -> Result {
     if !supportsVersion(protocol) { return failure("unsupported HTTP client version") }
     return success("version " + protocol + "\n" + settings)
@@ -63,9 +78,426 @@ fn identity(settings: string, certificate: string, key: string) -> Result {
 }
 
 fn resume(settings: string, etag: string) -> Result {
-    if etag.len < 2 || etag[0] != 34 || etag[etag.len - 1] != 34 ||
-        contains(etag, "\r") || contains(etag, "\n") {
-        return failure("expected a strong quoted ETag")
-    }
+    if !strongValidator(etag) { return failure("expected a strong quoted ETag") }
     return success("resume " + etag + "\n" + settings)
+}
+
+// Response metadata is on the status line so origin headers cannot spoof the
+// negotiated protocol. Older envelopes have only a three-digit status code.
+struct ResponseLayout {
+    status: u64
+    version: string
+    first: u64
+    stop: u64
+}
+
+fn responseLayout(raw: string) -> ResponseLayout {
+    invalid = ResponseLayout(0, "", 0, 0)
+    if raw.len < 7 || raw[0] < '1' || raw[0] > '5' || raw[1] < '0' ||
+        raw[1] > '9' || raw[2] < '0' || raw[2] > '9' { return invalid }
+    status = (raw[0] - '0') * 100 + (raw[1] - '0') * 10 + raw[2] - '0'
+    end = 3
+    protocol = ""
+    if raw[3] == ' ' {
+        if raw.len < 10 { return invalid }
+        if raw[4] == '1' && raw[5] == '0' { protocol = "HTTP/1.0" }
+        if raw[4] == '1' && raw[5] == '1' { protocol = "HTTP/1.1" }
+        if raw[4] == '2' && raw[5] == '0' { protocol = "HTTP/2" }
+        if raw[4] == '3' && raw[5] == '0' { protocol = "HTTP/3" }
+        if protocol == "" { return invalid }
+        end = 6
+    }
+    if raw[end] != 13 || raw[end + 1] != 10 { return invalid }
+    i = end
+    while i + 4 <= raw.len {
+        if raw[i] == 13 && raw[i + 1] == 10 && raw[i + 2] == 13 && raw[i + 3] == 10 {
+            return ResponseLayout(status, protocol, end + 2, i)
+        }
+        i = i + 1
+    }
+    return invalid
+}
+
+fn envelopeHeaders(raw: string, layout: ResponseLayout) -> string {
+    if layout.first >= layout.stop { return "" }
+    fields = slice(raw, layout.first, layout.stop)
+    return fields.value
+}
+
+fn envelopeBody(raw: string, layout: ResponseLayout) -> string {
+    if layout.status == 0 { return "" }
+    data = slice(raw, layout.stop + 4, raw.len)
+    return data.value
+}
+
+fn unpackResponse(raw: string) -> Response {
+    layout = responseLayout(raw)
+    return Response(layout.status, envelopeHeaders(raw, layout), envelopeBody(raw, layout))
+}
+
+fn statusCode(raw: string) -> u64 {
+    layout = responseLayout(raw)
+    return layout.status
+}
+
+fn responseVersion(raw: string) -> string {
+    layout = responseLayout(raw)
+    return layout.version
+}
+
+fn responseHeaders(raw: string) -> string {
+    return envelopeHeaders(raw, responseLayout(raw))
+}
+
+fn responseBody(raw: string) -> string {
+    return envelopeBody(raw, responseLayout(raw))
+}
+
+// Keep the public options string composable. Decode it once, before creating
+// a native job. No network activity or file opens happen during validation.
+struct ClientSettings {
+    mode: u64
+    protocol: string
+    proxy: string
+    proxyMode: u64
+    ca: string
+    cert: string
+    key: string
+    etag: string
+}
+
+struct ClientBudget {
+    connectMs: u64
+    timeoutMs: u64
+    redirects: u64
+    retries: u64
+    backoff: u64
+}
+
+fn strongValidator(tag: string) -> bool {
+    if tag.len < 2 || tag.len > 1024 || tag[0] != '"' || tag[tag.len - 1] != '"' { return false }
+    i = 1
+    while i + 1 < tag.len {
+        if tag[i] <= 32 || tag[i] == '"' || tag[i] == 127 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// Only an HTTP authority is permitted. An empty explicit proxy disables
+// the environment proxy. libcurl still parses the host and port itself.
+fn proxyAddress(url: string) -> bool {
+    if url == "" { return true }
+    start = 7
+    if clientNamed(url, 0, 8, "https://") {
+        start = 8
+    } else if !clientNamed(url, 0, 7, "http://") { return false }
+    i = start
+    while i < url.len {
+        c = url[i]
+        if c == '/' { return i > start && i + 1 == url.len }
+        if c == '?' || c == '#' || c == '@' || c == 92 || c <= 32 || c == 127 { return false }
+        i = i + 1
+    }
+    return i > start
+}
+
+fn clientSettings(s: string) -> Result<ClientSettings> {
+    invalid = "invalid HTTP options, protocol, proxy or timeout"
+    plan = ClientSettings(0, "", "", 0, "", "", "", "")
+    i = 0
+    if s.len >= 7 && s[6] == ' ' {
+        prefix = slice(s, 0, 7)?
+        if prefix == "binary " { plan.mode = 1 }
+        if prefix == "stream " { plan.mode = 2 }
+        if plan.mode != 0 { i = 7 }
+    }
+    if s.len - i > 65536 { return failure(invalid) }
+    start = i
+    while i < s.len {
+        c = s[i]
+        if (c < 32 && c != 9 && c != 10) || c == 127 { return failure(invalid) }
+        if c == 10 {
+            split = start
+            while split < i && s[split] != ' ' { split = split + 1 }
+            if split == i { return failure(invalid) }
+            name = slice(s, start, split)?
+            value = slice(s, split + 1, i)?
+            if name == "version" && plan.protocol == "" && supportsVersion(value) {
+                plan.protocol = value
+            } else if (name == "proxy" || name == "tunnel") && plan.proxyMode == 0 {
+                if !proxyAddress(value) { return failure("invalid HTTP proxy") }
+                plan.proxyMode = 1
+                plan.proxy = value
+                if name == "tunnel" {
+                    if value == "" { return failure(invalid) }
+                    plan.proxyMode = 2
+                }
+            } else if name == "resume" && plan.etag == "" && strongValidator(value) {
+                plan.etag = value
+            } else if value != "" && value.len < maxPathBytes() {
+                if name == "ca" && plan.ca == "" {
+                    plan.ca = value
+                } else if name == "cert" && plan.cert == "" {
+                    plan.cert = value
+                } else if name == "key" && plan.key == "" {
+                    plan.key = value
+                } else { return failure(invalid) }
+            } else { return failure(invalid) }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if (plan.cert == "") != (plan.key == "") { return failure("expected a client certificate and key") }
+    return success(plan)
+}
+
+fn clientBudget(s: string, plan: ClientSettings) -> Result<ClientBudget> {
+    invalid = "invalid HTTP options, protocol, proxy or timeout"
+    budget = ClientBudget(3000, 10000, 0, 0, 100)
+    start = s.len
+    while start > 0 && s[start - 1] != 10 { start = start - 1 }
+    if start == 0 && plan.mode != 0 { start = 7 }
+    if start == s.len { return success(budget) }
+    i = start
+    for part in 0..5 {
+        while i < s.len && s[i] != ',' { i = i + 1 }
+        number = rangeNumber(s, start, i)
+        if !number.ok || (i == s.len) != (part == 4) { return failure(invalid) }
+        if part == 0 { budget.connectMs = number.value }
+        if part == 1 { budget.timeoutMs = number.value }
+        if part == 2 { budget.redirects = number.value }
+        if part == 3 { budget.retries = number.value }
+        if part == 4 { budget.backoff = number.value }
+        i = i + 1
+        start = i
+    }
+    if budget.connectMs == 0 || budget.connectMs > 300000 || budget.timeoutMs == 0 ||
+        budget.timeoutMs > 3600000 || budget.redirects > 10 || budget.retries > 5 || budget.backoff > 60000 {
+        return failure(invalid)
+    }
+    if plan.mode == 2 && (budget.redirects > 0 || budget.retries > 0) {
+        return failure("streams cannot redirect or retry")
+    }
+    if plan.etag != "" && budget.redirects > 0 {
+        return failure("resume requires a GET file download without redirects or request data")
+    }
+    return success(budget)
+}
+
+fn clientPlan(q: Request, byteBody: bool) -> Result<ClientSettings> {
+    method = q.method
+    if method.len > 32 || !validName(method) || fieldEquals(method, "connect") {
+        return failure("expected an HTTP method other than CONNECT")
+    }
+    if !byteBody && q.kind != "text" && q.kind != "json" &&
+        q.kind != "form" && q.kind != "upload" && q.kind != "multipart" {
+        return failure("unknown HTTP body kind")
+    }
+    if q.method == "HEAD" {
+        if q.output != "" { return failure("cannot download a HEAD response") }
+        if byteBody || q.body != "" || q.kind != "text" { return failure("HEAD cannot send a body") }
+    }
+    plan = clientSettings(q.options)?
+    url = q.url
+    secure = clientNamed(url, 0, 8, "https://")
+    if url.len > 65536 || (!secure && !clientNamed(url, 0, 7, "http://")) {
+        return failure("expected an http:// or https:// URL")
+    }
+    if plan.protocol == "HTTP/3" && (!secure || plan.proxy != "") {
+        return failure("HTTP/3 requires direct HTTPS")
+    }
+    if !secure && (plan.ca != "" || plan.cert != "") { return failure("TLS settings require HTTPS") }
+    body = q.body
+    if body.len > 16_777_216 { return failure("HTTP request exceeds 16 MiB") }
+    if q.kind == "json" { json.parse(body)? }
+    if plan.mode != 0 && q.output != "" { return failure("choose one HTTP response destination") }
+    if plan.etag != "" && (q.method != "GET" || q.output == "" || byteBody ||
+        q.kind != "text" || q.body != "") {
+        return failure("resume requires a GET file download without redirects or request data")
+    }
+    return success(plan)
+}
+
+// The transport only supplies failures which libcurl identifies as transient.
+// The callback decides based on the current method, including after a redirect.
+// 0 finishes, 1 retries, 2 follows unchanged, 3 follows with a fresh GET.
+fn transferDecision(method: string, status: u64, transient: u64, retries: u64, redirects: u64) -> u64 {
+    if retries > 0 && (transient != 0 || status == 408 || status == 429 || status == 500 ||
+        status == 502 || status == 503 || status == 504) {
+        if method == "GET" || method == "HEAD" || method == "PUT" ||
+            method == "DELETE" || method == "OPTIONS" { return 1 }
+    }
+    if redirects > 0 {
+        if (status == 303 && method != "HEAD") ||
+            ((status == 301 || status == 302) && method == "POST") { return 3 }
+        if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 { return 2 }
+    }
+    return 0
+}
+
+// Compare the name in place. Header values can be long and a request can
+// contain 128 fields, so policy checks never allocate a string per field.
+fn clientNamed(s: string, first: u64, stop: u64, lower: string) -> bool {
+    if stop < first || stop > s.len || stop - first != lower.len { return false }
+    i = first
+    while i < stop {
+        if lowerByte(s[i]) != lower[i - first] { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn clientManaged(s: string, a: u64, b: u64) -> bool {
+    return clientNamed(s, a, b, "host") || clientNamed(s, a, b, "content-length") ||
+        clientNamed(s, a, b, "transfer-encoding") || clientNamed(s, a, b, "connection") ||
+        clientNamed(s, a, b, "proxy-authorization") || clientNamed(s, a, b, "proxy-connection") ||
+        clientNamed(s, a, b, "trailer") || clientNamed(s, a, b, "upgrade") || clientNamed(s, a, b, "te")
+}
+
+fn clientFields(s: string, method: string, kind: string, nonempty: bool, resuming: bool) -> Result {
+    if s.len > 65536 { return failure("HTTP headers exceed 64 KiB") }
+    invalid = "invalid or excessive HTTP headers"
+    auth = false
+    typed = false
+    count = 0
+    i = 0
+    while i < s.len {
+        count = count + 1
+        if count > 128 { return failure(invalid) }
+        first = i
+        while i < s.len && s[i] != ':' {
+            if !tokenByte(s[i]) { return failure(invalid) }
+            i = i + 1
+        }
+        if i == first || i == s.len { return failure(invalid) }
+        if clientManaged(s, first, i) { return failure("HTTP transport controls this header") }
+        if resuming && (clientNamed(s, first, i, "range") || clientNamed(s, first, i, "if-range") ||
+            clientNamed(s, first, i, "accept-encoding")) {
+            return failure("resuming a download controls Range, If-Range and Accept-Encoding")
+        }
+        if clientNamed(s, first, i, "content-type") {
+            if typed || kind == "multipart" { return failure("conflicting HTTP Content-Type") }
+            typed = true
+        }
+        if clientNamed(s, first, i, "authorization") {
+            if auth { return failure("duplicate HTTP Authorization") }
+            auth = true
+        }
+        i = i + 1
+        while i < s.len && s[i] != 13 {
+            if (s[i] < 32 && s[i] != 9) || s[i] == 127 { return failure(invalid) }
+            i = i + 1
+        }
+        if i < s.len {
+            if i + 1 >= s.len || s[i + 1] != 10 { return failure(invalid) }
+            i = i + 2
+        }
+    }
+    if typed || kind == "multipart" || (kind == "text" && !nonempty &&
+        method != "POST" && method != "PUT" && method != "PATCH") { return success(s) }
+    media = "Content-Type: application/octet-stream"
+    if kind == "json" { media = "Content-Type: application/json" }
+    if kind == "form" { media = "Content-Type: application/x-www-form-urlencoded" }
+    if kind == "text" { media = "Content-Type: text/plain; charset=utf-8" }
+    if s.len == 0 { return success(media) }
+    if s[s.len - 1] == 10 { return success(s + media) }
+    return success(s + "\r\n" + media)
+}
+
+fn queue(method: string, url: string, headers: string, body: string, kind: string,
+    opts: string, session: string, output: string) -> Result {
+    if kind == "base64" {
+        decoded = decodeBlob(body)
+        if !decoded.ok { return failure("invalid or oversized HTTP base64 body") }
+        data = decoded.value
+        return queueBytes(method, url, headers, data, opts, session, output)
+    }
+    plan = clientPlan(Request(method, url, headers, body, kind, opts, session, output), false)?
+    words = 0
+    if kind == "multipart" {
+        if body == "" { return failure("expected at least one HTTP multipart field") }
+        words = 1 + 4 * 64
+    }
+    spans = array(words)
+    if words != 0 { checkParts(body, 64, mut spans)? }
+    budget = clientBudget(opts, plan)?
+    fields = clientFields(headers, method, kind, body != "", plan.etag != "")?
+    return queueNative(method, url, fields, body, kind, session, output, plan.mode,
+        plan.protocol, plan.proxy, plan.proxyMode, plan.ca, plan.cert, plan.key, plan.etag,
+        budget.connectMs, budget.timeoutMs, budget.redirects, budget.retries, budget.backoff, spans)
+}
+
+fn queueBytes(method: string, url: string, headers: string, data: u8[], opts: string,
+    session: string, output: string) -> Result {
+    plan = clientPlan(Request(method, url, headers, "", "text", opts, session, output), true)?
+    budget = clientBudget(opts, plan)?
+    fields = clientFields(headers, method, "bytes", data.len != 0, false)?
+    return queueBytesNative(method, url, fields, data, session, output, plan.mode,
+        plan.protocol, plan.proxy, plan.proxyMode, plan.ca, plan.cert, plan.key, plan.etag,
+        budget.connectMs, budget.timeoutMs, budget.redirects, budget.retries, budget.backoff)
+}
+
+// A suffix must run from our unchanged local prefix through the last byte
+// of one bounded representation. A wildcard total cannot establish this.
+fn resumeRangeLength(field: string, prefix: u64) -> Result<u64> {
+    invalid = "invalid HTTP resume range"
+    if field.len < 11 || field.len >= 64 { return failure(invalid) }
+    unit = slice(field, 0, 6)
+    if !unit.ok || !fieldEquals(unit.value, "bytes ") { return failure(invalid) }
+    dash = 6
+    while dash < field.len && field[dash] != '-' { dash = dash + 1 }
+    slash = dash + 1
+    while slash < field.len && field[slash] != '/' { slash = slash + 1 }
+    if slash >= field.len { return failure(invalid) }
+    start = rangeNumber(field, 6, dash)
+    finish = rangeNumber(field, dash + 1, slash)
+    total = rangeNumber(field, slash + 1, field.len)
+    if !start.ok || !finish.ok || !total.ok || start.value != prefix ||
+        total.value <= prefix || total.value > 1073741824 || finish.value != total.value - 1 {
+        return failure(invalid)
+    }
+    return success(total.value)
+}
+
+// Called after the transport has checked each header's syntax and before it
+// writes any bytes of the response. A zero result means full replacement.
+fn resumeDecision(fields: string, status: u64, etag: string, prefix: u64) -> Result<u64> {
+    if status != 200 && status != 206 { return failure("unexpected status for HTTP resume") }
+    foundTag = false
+    total = 0
+    i = 0
+    while i < fields.len {
+        begin = i
+        while i < fields.len && fields[i] != ':' && fields[i] != 13 { i = i + 1 }
+        if i == begin || i == fields.len || fields[i] != ':' { return failure("invalid HTTP resume header") }
+        name = slice(fields, begin, i)?
+        i = i + 1
+        begin = i
+        while i < fields.len && fields[i] != 13 { i = i + 1 }
+        if i + 1 >= fields.len || fields[i + 1] != 10 { return failure("invalid HTTP resume header") }
+        value = trimField(fields, begin, i)?
+        if fieldEquals(name, "content-encoding") && !fieldEquals(value, "identity") {
+            return failure("encoded HTTP response cannot be resumed")
+        }
+        if fieldEquals(name, "content-type") && value.len >= 20 {
+            media = slice(value, 0, 20)
+            if media.ok && fieldEquals(media.value, "multipart/byteranges") {
+                return failure("multiple HTTP ranges cannot be resumed")
+            }
+        }
+        if status == 206 && fieldEquals(name, "etag") {
+            if foundTag || value != etag { return failure("mismatched HTTP resume ETag") }
+            foundTag = true
+        }
+        if fieldEquals(name, "content-range") {
+            if status != 206 || total != 0 { return failure("unexpected HTTP Content-Range") }
+            total = resumeRangeLength(value, prefix)?
+        }
+        i = i + 2
+    }
+    if status == 206 && (!foundTag || total == 0) {
+        return failure("missing HTTP resume ETag or Content-Range")
+    }
+    return success(total)
 }

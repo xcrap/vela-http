@@ -156,6 +156,31 @@ os.execv(sys.argv[1], sys.argv[1:])
         finally:
             c.close()
 
+    def test_direct_listener_settings(self):
+        source = self.root / 'settings.vel'
+        source.write_text(r'''
+import http
+fn main() {
+    server = http.listen("", 0)?
+    http.configure(server, "maxHeaders", "65536")?
+    http.configure(server, "readTimeout", "2147483647")?
+    streams = http.maxStreams(server, 1)
+    count = http.maxConnections(server, 1025)
+    padded = http.configure(server, "maxBody", "01")
+    timeout = http.configure(server, "readTimeout", "2147483648")
+    overflow = http.configure(server, "readTimeout", "18446744073709551617")
+    flag = http.configure(server, "streaming", "2")
+    if streams.ok || count.ok || padded.ok || timeout.ok || overflow.ok || flag.ok { fail("settings") }
+    http.streaming(server, true)?
+    http.maxBody(server, 1099511627776)?
+    tooBig = http.maxBody(server, 1099511627777)
+    unsafe = http.streaming(server, false)
+    if tooBig.ok || unsafe.ok { fail("stream limits") }
+    http.shutdown(server)?
+}
+''')
+        subprocess.run([ROOT / 'vela', 'run', source], check=True, timeout=60)
+
     def test_sparse_listener_under_low_descriptor_limit(self):
         with self.serve('sparse'), self.connect() as partial:
             partial.sendall(b'GET / HTTP/1.1\r\n')

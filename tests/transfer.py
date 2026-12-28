@@ -25,11 +25,38 @@ fn main() {
         parts = http.field("", "title", "Pico 🌊\r\ninside")?
         parts = http.file(parts, "data", path, "application/octet-stream")?
         q.body = http.field(parts, "title", "")?
+    } else if mode == "retryParts" {
+        q.kind = "multipart"
+        q.method = "PUT"
+        q.options = http.options(1000, 10000, 0, 1, 1)
+        parts = ""
+        for i in 0..63 {
+            parts = http.field(parts, "key", text(i) + "\n🌊")?
+        }
+        q.body = http.file(parts, "last", path, "application/octet-stream")?
     } else if mode == "upload" {
         q.kind = "upload"
         q.method = "PUT"
         q.body = path
         q.options = http.options(1000, 10000, 0, 1, 1)
+    } else if mode == "checkParts" {
+        q.kind = "multipart"
+        q.body = arg(4)
+        next = http.field(q.body, "extra", "text")
+        queued = http.submit(q)
+        print(!next.ok && !queued.ok)
+        return
+    } else if mode == "builders" {
+        part = http.field("", "São", "🌊\n")?
+        print(part == "São\n\n5\n🌊\n")
+        entry = http.file(part, "archive", "a/b", "application/x-test+zip")?
+        print(entry == part + "archive\napplication/x-test+zip\n3\na/b")
+        empty = http.file("", "a", path, "")
+        quoted = http.file("", "a", "bad\"name", "text/plain")
+        trailing = http.file("", "a", "folder/", "text/plain")
+        media = http.file("", "a", path, "text/plain/extra")
+        print(!empty.ok && !quoted.ok && !trailing.ok && !media.ok)
+        return
     } else if mode == "invalid" {
         name = http.field("", "a\r\n", "x")
         media = http.file("", "a", path, "text/plain\r\nX: y")
@@ -129,9 +156,10 @@ class Transfer(unittest.TestCase):
         self.addCleanup(thread.join, 5)
         self.addCleanup(self.server.shutdown)
 
-    def invoke(self, mode, route="/", error=False):
+    def invoke(self, mode, route="/", error=False, description=""):
         url = "http://%s:%d" % self.server.server_address + route
-        result = subprocess.run([self.binary, mode, url, self.file], capture_output=True, timeout=20)
+        result = subprocess.run([self.binary, mode, url, self.file, description],
+                                capture_output=True, timeout=20)
         self.assertEqual(result.returncode, int(error), result.stderr)
         self.assertEqual(list(self.file.parent.glob(".vela-http-*")), [])
         return result.stdout
@@ -158,6 +186,32 @@ class Transfer(unittest.TestCase):
         self.assertEqual(data.get_content_type(), "application/octet-stream")
         self.assertEqual(data.get_payload(decode=True), self.server.payload)
         self.assertEqual(empty.get_payload(decode=True), b"")
+
+    def test_builders_and_untrusted_descriptions(self):
+        self.assertEqual(self.invoke("builders"), b"true\n" * 3)
+        for description in (
+            "a\n\n1\n🌊", "a\n\n1\nxtruncated", "a\n\n-1\n", "a\n\n18446744073709551616\n",
+            "a\n\n\n", "\n\n0\n", "a" * 256 + "\n\n1\nx", 'a"\n\n0\n', "a\\b\n\n0\n",
+            "a\ntext/plain parameters\n1\nx", "a\ntext/\n1\nx", "a\ntext/plain\n0\n",
+            'a\ntext/plain\n3\na"b', "a\ntext/plain\n2\nx/", "a\n\n0\n" * 65,
+        ):
+            with self.subTest(description=description[:40]):
+                self.assertEqual(self.invoke("checkParts", description=description), b"true\n")
+        self.assertEqual(self.server.requests, [])
+
+    def test_retry_retains_all_multipart_spans(self):
+        self.file.write_bytes(self.server.payload)
+        self.assertEqual(self.invoke("retryParts", "/retry-upload"), b"200\nreceived\n")
+        self.assertEqual(len(self.server.requests), 2)
+        for method, _, headers, body in self.server.requests:
+            self.assertEqual(method, b"PUT")
+            message = b"Content-Type: " + headers[b"content-type"] + b"\r\n\r\n" + body
+            parts = list(BytesParser(policy=policy.default).parsebytes(message).iter_parts())
+            self.assertEqual(len(parts), 64)
+            for i, part in enumerate(parts[:-1]):
+                self.assertEqual(part.get_payload(decode=True), f"{i}\n🌊".encode())
+            self.assertEqual(parts[-1].get_filename(), self.file.name)
+            self.assertEqual(parts[-1].get_payload(decode=True), self.server.payload)
 
     def test_large_and_empty_files(self):
         # Exceed the in-memory text ceiling with an unaligned binary payload.

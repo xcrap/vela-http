@@ -1,3 +1,27 @@
+import net
+import json
+
+// Keep the small one-shot client independent of sessions and transfer jobs.
+// The native adapter owns libcurl and the response allocation. Status takes
+// precedence over text decoding for an unsuccessful response.
+fn textRequest(url: string, data: string, postBody: bool) -> Result {
+    if !clientNamed(url, 0, 7, "http://") && !clientNamed(url, 0, 8, "https://") {
+        return failure("expected an http:// or https:// URL")
+    }
+    if data.len > 16_777_216 { return failure("HTTP request exceeds 16 MiB") }
+    media = ""
+    if postBody { media = "Content-Type: text/plain; charset=utf-8" }
+    code = array(1)
+    reply = fetchNative(url, data, media, 3000, 10000, mut code)
+    if code[0] != 0 && (code[0] < 200 || code[0] >= 300) {
+        return failure("HTTP status " + text(code[0]))
+    }
+    return reply
+}
+
+fn get(url: string) -> Result { return textRequest(url, "", false) }
+fn post(url: string, body: string) -> Result { return textRequest(url, body, true) }
+
 // Request is a value. Preparing one, including copying and editing it,
 // performs no I/O. Only submit, send or stream starts a transfer.
 struct Request {
@@ -53,7 +77,7 @@ fn stream(q: Request) -> Result {
 }
 
 fn response(raw: string) -> Response {
-    return Response(statusCode(raw), responseHeaders(raw), responseBody(raw))
+    return unpackResponse(raw)
 }
 
 fn postJson(url: string, document: string) -> Result {

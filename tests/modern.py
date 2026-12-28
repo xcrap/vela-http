@@ -193,6 +193,42 @@ class HandlerChecks(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.source = Path(temp.name) / "main.vel"
 
+    def test_protocol_policy(self):
+        # Exercise the callback directly, including fields that a particular
+        # transport might reject before delivering them to the application.
+        self.source.write_text("""
+import http
+fn checkField(name: string, value: string, version: u64, trailer: bool) -> Result<u64> {
+    state = array(9)
+    state[0] = version
+    state[1] = 100
+    state[2] = 8192
+    key = http.textBytes(name)?
+    data = http.textBytes(value)?
+    return success(http.streamField(key, data, mut state, trailer))
+}
+fn main() {
+    small = array(1)
+    name = http.textBytes("localhost")?
+    print(http.streamField(name, name, mut small, false))
+    print(http.previewHost(name, http.WireField(0, 0, 0, 10), 80))
+    for n in 2..4 {
+        version = n * 10
+        print(checkField("te", "Trailers", version, false)?)
+        print(checkField("te", "gzip", version, false)?)
+        print(checkField("connection", "close", version, false)?)
+        print(checkField("content-length", "100", version, false)?)
+        print(checkField("content-length", "101", version, false)?)
+        print(checkField("content-length", "18446744073709551616", version, false)?)
+        print(checkField("Content-Range", "bytes 0-1/2", version, true)?)
+        print(checkField("X-End", "yes", version, true)?)
+    }
+}
+""")
+        out = subprocess.check_output([ROOT / "vela", "run", self.source], text=True, timeout=60)
+        self.assertEqual(out.splitlines(), ["400", "false"] +
+                         ["0", "400", "400", "0", "413", "400", "400", "0"] * 2)
+
     def test_handler_map(self):
         self.source.with_name("routes.vel").write_text("""
 import http
@@ -210,7 +246,8 @@ fn main() { http.run("", 4, 1, routes.handle)? }
         self.assertEqual(symbols["routes.handle"]["callers"], ["main", "routes.serve"])
         for owner in ("main", "routes.serve"):
             self.assertIn("http.run", symbols[owner]["builtins"])
-            self.assertEqual(symbols[owner]["calls"], ["routes.handle"])
+            # Both callbacks are reachable from the call to http.run.
+            self.assertEqual(symbols[owner]["calls"], ["http.streamPolicy", "routes.handle"])
 
         messages = [
             {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
@@ -348,8 +385,9 @@ class Modern(unittest.TestCase):
                 fields = headers.read_bytes().lower().splitlines()
                 self.assertIn(f"x-protocol: http/{version}".encode(), fields)
                 if self.tls and version != "3":
-                    alt = f'alt-svc: h3=":{self.port}"'.encode()
-                    self.assertTrue(any(line.startswith(alt) for line in fields), fields)
+                    self.assertIn(f'alt-svc: h3=":{self.port}"; ma=300'.encode(), fields)
+                else:
+                    self.assertFalse(any(line.startswith(b"alt-svc:") for line in fields), fields)
             return body
 
     def test_bad_credentials(self):

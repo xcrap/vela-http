@@ -41,43 +41,24 @@ vx_result vx_http_close_asset(const char *key) {
     return close(a->fd) ? vx_error("HTTP asset close failed") : vx_ok("", 0);
 }
 
-vx_count vx_http_asset_size(const char *key) {
+// Supply the seven raw fstat fields in validator order. The Vela caller
+// handles formatting and the HTTP calendar, including pre-epoch timestamps.
+vx_count vx_http_asset_info(const char *key, uint64_t field) {
     http_asset *a = hs_asset(key);
     if (!a) return (vx_count){0, vx_error("unknown HTTP asset").error};
-    return (vx_count){(uint64_t)a->info.st_size, VX_EMPTY};
-}
-
-vx_result vx_http_asset_tag(const char *key) {
-    http_asset *a = hs_asset(key);
-    if (!a) return vx_error("unknown HTTP asset");
     const struct stat *info = &a->info;
 #ifdef __APPLE__
     struct timespec modified = info->st_mtimespec, changed = info->st_ctimespec;
 #else
     struct timespec modified = info->st_mtim, changed = info->st_ctim;
 #endif
-    char tag[160];
-    int n = snprintf(tag, sizeof tag, "\"%llx-%llx-%llx-%llx-%lx-%llx-%lx\"",
-        (unsigned long long)info->st_dev, (unsigned long long)info->st_ino,
-        (unsigned long long)info->st_size, (unsigned long long)modified.tv_sec,
-        (unsigned long)modified.tv_nsec, (unsigned long long)changed.tv_sec,
-        (unsigned long)changed.tv_nsec);
-    return vx_ok(tag, (size_t)n);
-}
-
-vx_result vx_http_asset_modified(const char *key) {
-    http_asset *a = hs_asset(key);
-    if (!a) return vx_error("unknown HTTP asset");
-    struct tm tm;
-    time_t stamp = a->info.st_mtime;
-    if (!gmtime_r(&stamp, &tm) || tm.tm_year < -299 || tm.tm_year > 8099)
-        return vx_error("asset modification time out of range");
-    char date[40];
-    int n = snprintf(date, sizeof date, "%.3s, %02d %.3s %04d %02d:%02d:%02d GMT",
-        &"SunMonTueWedThuFriSat"[3 * tm.tm_wday], tm.tm_mday,
-        &"JanFebMarAprMayJunJulAugSepOctNovDec"[3 * tm.tm_mon], 1900 + tm.tm_year,
-        tm.tm_hour, tm.tm_min, tm.tm_sec);
-    return vx_ok(date, (size_t)n);
+    const uint64_t fields[] = {
+        info->st_dev, info->st_ino, info->st_size, modified.tv_sec,
+        modified.tv_nsec, changed.tv_sec, changed.tv_nsec
+    };
+    if (field >= sizeof fields / sizeof fields[0])
+        return (vx_count){0, vx_error("unknown HTTP asset field").error};
+    return (vx_count){fields[field], VX_EMPTY};
 }
 
 vx_result vx_http_read_asset(const char *key, uint64_t start, uint64_t count) {

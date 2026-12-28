@@ -92,8 +92,3 @@ vx_result vx_http_compress_bytes(const char *coding, const uint8_t *input, size_
     free(data);
     return result;
 }
-
-vx_result vx_http_text_bytes(const char *text) {
-    vx_retain(text);
-    return (vx_result){text, VX_EMPTY};
-}

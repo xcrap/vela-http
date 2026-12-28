@@ -60,6 +60,7 @@ struct State {
     stop: watch::Sender<bool>,
     remaining: Option<AtomicU64>,
     handler: Handler,
+    policy: dispatch::Policy,
     advertised: Option<http::HeaderValue>,
 }
 
@@ -206,7 +207,13 @@ impl State {
     }
 }
 
-fn run(id: &str, workers: u64, limit: u64, handler: Handler) -> Result<String, String> {
+fn run(
+    id: &str,
+    workers: u64,
+    limit: u64,
+    handler: Handler,
+    policy: dispatch::Policy,
+) -> Result<String, String> {
     if !(1..=32).contains(&workers) {
         return Err("expected 1..32 HTTP handler workers".into());
     }
@@ -234,6 +241,7 @@ fn run(id: &str, workers: u64, limit: u64, handler: Handler) -> Result<String, S
         stop: watch::channel(false).0,
         remaining: (limit != 0).then(|| AtomicU64::new(limit)),
         handler,
+        policy,
         advertised,
     });
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -265,11 +273,12 @@ unsafe extern "C" fn vx_http_listen_concurrent(addr: *const c_char, port: u64) -
 }
 
 #[no_mangle]
-unsafe extern "C" fn vx_http_run(
+unsafe extern "C" fn vx_http_run_policy(
     id: *const c_char,
     workers: u64,
     limit: u64,
     handler: Handler,
+    policy: dispatch::Policy,
 ) -> VxResult {
-    result(run(input(id), workers, limit, handler))
+    result(run(input(id), workers, limit, handler, policy))
 }

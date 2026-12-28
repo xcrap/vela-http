@@ -1,0 +1,481 @@
+// The direct listener lends a complete wire section to Vela. Offsets point
+// into the original bytes. Only accessors returning text require UTF-8.
+struct RequestLine {
+    methodEnd: u64
+    targetEnd: u64
+    end: u64
+    version11: bool
+}
+
+fn requestLine(data: u8[]) -> RequestLine {
+    bad = RequestLine(0, 0, 0, false)
+    end = wireLine(data, 0)
+    methodEnd = wireTokenEnd(data, 0, end)
+    if end == data.len || methodEnd == 0 || methodEnd == end || data[methodEnd] != ' ' {
+        return bad
+    }
+    i = methodEnd + 1
+    while i < end && data[i] != ' ' {
+        if data[i] <= 32 || data[i] >= 127 || data[i] == '#' { return bad }
+        i = i + 1
+    }
+    if i == end || i == methodEnd + 1 { return bad }
+    v11 = wireMatches(data, i + 1, end, "HTTP/1.1", false)
+    if !v11 && !wireMatches(data, i + 1, end, "HTTP/1.0", false) { return bad }
+    return RequestLine(methodEnd, i, end, v11)
+}
+
+struct WireField {
+    first: u64
+    colon: u64
+    value: u64
+    stop: u64
+}
+
+fn wireLine(data: u8[], first: u64) -> u64 {
+    i = first
+    while i < data.len {
+        if data[i] == 13 && i + 1 < data.len && data[i + 1] == 10 { return i }
+        i = i + 1
+    }
+    return data.len
+}
+
+fn wireMatches(data: u8[], first: u64, stop: u64, expected: string, fold: bool) -> bool {
+    if stop < first || stop > data.len || stop - first != expected.len { return false }
+    i = first
+    while i < stop {
+        c = data[i]
+        if fold { c = lowerByte(c) }
+        if c != expected[i - first] { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn wireSkipSpace(data: u8[], first: u64, stop: u64) -> u64 {
+    if first > stop || stop > data.len { return data.len }
+    i = first
+    while i < stop && (data[i] == ' ' || data[i] == 9) { i = i + 1 }
+    return i
+}
+
+fn wireTokenEnd(data: u8[], first: u64, stop: u64) -> u64 {
+    if first > stop || stop > data.len { return data.len }
+    i = first
+    while i < stop && tokenByte(data[i]) { i = i + 1 }
+    return i
+}
+
+fn wireField(data: u8[], first: u64, stop: u64) -> WireField {
+    invalid = WireField(0, 0, 0, 0)
+    if first >= stop || stop > data.len { return invalid }
+    colon = wireTokenEnd(data, first, stop)
+    if colon == first || colon == stop || data[colon] != ':' { return invalid }
+    value = wireSkipSpace(data, colon + 1, stop)
+    i = value
+    last = value
+    while i < stop {
+        c = data[i]
+        if (c < 32 && c != 9) || c == 127 { return invalid }
+        i = i + 1
+        if c != 9 && c != ' ' { last = i }
+    }
+    return WireField(first, colon, value, last)
+}
+
+fn wireNamed(data: u8[], field: WireField, name: string) -> bool {
+    return wireMatches(data, field.first, field.colon, name, true)
+}
+
+fn forbiddenTrailer(data: u8[], field: WireField) -> bool {
+    if field.first >= field.colon || field.colon > data.len { return true }
+    return wireFraming(data, field) ||
+        wireNamed(data, field, "host") || wireNamed(data, field, "expect") ||
+        wireNamed(data, field, "cookie") || wireNamed(data, field, "authorization") ||
+        wireNamed(data, field, "proxy-authorization") ||
+        (field.colon - field.first >= 8 && wireMatches(data, field.first, field.first + 8, "content-", true))
+}
+
+fn wireFraming(data: u8[], field: WireField) -> bool {
+    return wireNamed(data, field, "connection") || wireNamed(data, field, "keep-alive") ||
+        wireNamed(data, field, "content-length") || wireNamed(data, field, "transfer-encoding") ||
+        wireNamed(data, field, "trailer") || wireNamed(data, field, "te") ||
+        wireNamed(data, field, "upgrade") || wireNamed(data, field, "proxy-connection")
+}
+
+fn wireStore(mut words: u64[], offset: u64, field: WireField) -> bool {
+    if offset > words.len || words.len - offset < 4 { return false }
+    words[offset] = field.first
+    words[offset + 1] = field.colon
+    words[offset + 2] = field.value
+    words[offset + 3] = field.stop
+    return true
+}
+
+// Bracketed hosts pass only the address span to the OS IPv6 parser.
+fn wireHost(data: u8[], field: WireField, mut words: u64[]) -> bool {
+    i = field.value
+    if words.len < 10 || i >= field.stop || field.stop > data.len { return false }
+    if data[i] == '[' {
+        i = i + 1
+        words[8] = i
+        while i < field.stop && data[i] != ']' { i = i + 1 }
+        if i == field.stop || i == field.value + 1 || i - words[8] >= 46 { return false }
+        words[9] = i
+        i = i + 1
+    } else {
+        while i < field.stop && data[i] != ':' {
+            c = lowerByte(data[i])
+            if (c < 'a' || c > 'z') && (c < '0' || c > '9') &&
+                c != '-' && c != '.' && c != '_' { return false }
+            i = i + 1
+        }
+        if i == field.value || i - field.value > 254 { return false }
+    }
+    if i == field.stop { return true }
+    if data[i] != ':' || i + 1 == field.stop { return false }
+    i = i + 1
+    port = 0
+    while i < field.stop {
+        if data[i] < '0' || data[i] > '9' { return false }
+        port = port * 10 + data[i] - '0'
+        if port > 65535 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn wireClose(data: u8[], field: WireField) -> bool {
+    if field.stop > data.len { return false }
+    i = field.value
+    while i < field.stop {
+        first = wireSkipSpace(data, i, field.stop)
+        i = first
+        while i < field.stop && data[i] != ',' { i = i + 1 }
+        last = i
+        while last > first && (data[last - 1] == ' ' || data[last - 1] == 9) {
+            last = last - 1
+        }
+        if wireMatches(data, first, last, "close", true) { return true }
+        i = i + 1
+    }
+    return false
+}
+
+// Input words are body limit and completed request count. Output words
+// describe method, target, fields, HTTP/1.1, reuse, body length, chunking,
+// Expect, IPv6 and HEAD. Four offsets follow for each field.
+fn wireHead(data: u8[], mut words: u64[]) -> u64 {
+    if words.len < 411 || words[0] > 1_099_511_627_776 { return 400 }
+    limit = words[0]
+    requests = words[1]
+    for index in 2..11 { words[index] = 0 }
+    request = requestLine(data)
+    if request.end == 0 { return 400 }
+    methodEnd = request.methodEnd
+    first = methodEnd + 1
+    i = request.targetEnd
+    line = request.end
+    version11 = request.version11
+    if wireMatches(data, 0, methodEnd, "CONNECT", false) { return 501 }
+    if data[first] != '/' && !(wireMatches(data, first, i, "*", false) &&
+        wireMatches(data, 0, methodEnd, "OPTIONS", false)) { return 400 }
+    words[0] = methodEnd
+    words[1] = i
+    if version11 { words[3] = 1 }
+    if wireMatches(data, 0, methodEnd, "HEAD", false) { words[10] = 1 }
+
+    keep = version11 && requests < 99
+    host = false
+    sized = false
+    chunked = false
+    expect = false
+    length = 0
+    count = 0
+    i = line + 2
+    while i < data.len {
+        end = wireLine(data, i)
+        if end == data.len { return 400 }
+        if end == i {
+            if end + 2 != data.len || (version11 && !host) { return 400 }
+            words[2] = count
+            if keep { words[4] = 1 }
+            words[5] = length
+            if chunked { words[6] = 1 }
+            if expect && (chunked || length > 0) { words[7] = 1 }
+            return 0
+        }
+        if count == 100 { return 431 }
+        field = wireField(data, i, end)
+        if field.value == 0 { return 400 }
+        if !wireStore(mut words, 11 + count * 4, field) { return 400 }
+        count = count + 1
+        if wireNamed(data, field, "host") {
+            if host || !wireHost(data, field, mut words) { return 400 }
+            host = true
+        } else if wireNamed(data, field, "content-length") {
+            if sized || chunked || field.value == field.stop { return 400 }
+            sized = true
+            j = field.value
+            while j < field.stop {
+                if data[j] < '0' || data[j] > '9' { return 400 }
+                length = length * 10 + data[j] - '0'
+                if length > limit { return 413 }
+                j = j + 1
+            }
+        } else if wireNamed(data, field, "transfer-encoding") {
+            if sized || chunked || !version11 ||
+                !wireMatches(data, field.value, field.stop, "chunked", true) { return 400 }
+            chunked = true
+        } else if wireNamed(data, field, "connection") {
+            if wireClose(data, field) { keep = false }
+        } else if wireNamed(data, field, "expect") {
+            if expect || !version11 ||
+                !wireMatches(data, field.value, field.stop, "100-continue", true) { return 417 }
+            expect = true
+        }
+        i = end + 2
+    }
+    return 400
+}
+
+// Extension values may contain quoted semicolons and quoted pairs. Validate
+// the entire suffix before deciding whether the announced size fits.
+fn wireExtensions(data: u8[], first: u64) -> bool {
+    if first > data.len { return false }
+    i = first
+    while i < data.len {
+        i = wireSkipSpace(data, i, data.len)
+        if i == data.len || data[i] != ';' { return false }
+        start = wireSkipSpace(data, i + 1, data.len)
+        i = wireTokenEnd(data, start, data.len)
+        if i == start { return false }
+        eq = wireSkipSpace(data, i, data.len)
+        if eq < data.len && data[eq] == '=' {
+            i = wireSkipSpace(data, eq + 1, data.len)
+            if i == data.len { return false }
+            if data[i] == 34 {
+                i = i + 1
+                while i < data.len && data[i] != 34 {
+                    if data[i] == 92 {
+                        i = i + 1
+                        if i == data.len { return false }
+                    }
+                    if (data[i] < 32 && data[i] != 9) || data[i] == 127 { return false }
+                    i = i + 1
+                }
+                if i == data.len { return false }
+                i = i + 1
+            } else {
+                start = i
+                i = wireTokenEnd(data, start, data.len)
+                if i == start { return false }
+            }
+        }
+    }
+    return true
+}
+
+fn wireHex(c: u64) -> u64 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    lower = lowerByte(c)
+    if lower >= 'a' && lower <= 'f' { return lower - 'a' + 10 }
+    return 16
+}
+
+// Remaining body budget and number of chunks in, size and new count out.
+fn wireSize(data: u8[], mut words: u64[]) -> u64 {
+    if words.len < 2 { return 400 }
+    n = 0
+    i = 0
+    while i < data.len && wireHex(data[i]) < 16 {
+        if i == 16 { return 400 }
+        n = n * 16 + wireHex(data[i])
+        i = i + 1
+    }
+    if i == 0 || !wireExtensions(data, i) { return 400 }
+    if n > words[0] { return 413 }
+    if n > 0 {
+        if words[1] >= 65536 { return 413 }
+        words[1] = words[1] + 1
+    }
+    words[0] = n
+    return 0
+}
+
+// Trailers share the field count limit. Routing, authentication, content
+// and framing decisions must already be final when the payload starts.
+fn wireTrailer(data: u8[], mut words: u64[]) -> u64 {
+    if words.len < 5 { return 400 }
+    if data.len == 0 {
+        words[0] = 0
+        return 0
+    }
+    if words[0] >= 100 { return 431 }
+    field = wireField(data, 0, data.len)
+    if field.value == 0 || forbiddenTrailer(data, field) { return 400 }
+    words[0] = 1
+    if !wireStore(mut words, 1, field) { return 400 }
+    return 0
+}
+
+fn wireOutput(data: u8[]) -> bool {
+    if data.len > 8192 { return false }
+    i = 0
+    count = 0
+    while i < data.len {
+        if count == 100 { return false }
+        end = wireLine(data, i)
+        field = wireField(data, i, end)
+        if field.value == 0 || wireFraming(data, field) { return false }
+        count = count + 1
+        i = end + 2
+    }
+    return true
+}
+
+// Return a validation error code or describe how to frame the response.
+// 0 omits length, 1 emits Content-Length, 2 uses chunked encoding.
+fn wireResponse(data: u8[], mut words: u64[]) -> u64 {
+    if words.len < 9 { return 400 }
+    status = words[0]
+    length = words[1]
+    stream = words[2] != 0
+    head = words[3] != 0
+    version11 = words[4] != 0
+    lengthOnly = words[5] != 0
+    if words[8] != 0 { return 1 }
+    if status < 200 || status > 599 { return 2 }
+    if !wireOutput(data) { return 3 }
+    if lengthOnly && !head { return 4 }
+    if !lengthOnly && length > 16777216 { return 5 }
+    if (status == 204 || status == 205 || status == 304) && (length != 0 || stream) { return 6 }
+    if stream && (head || !version11) { return 7 }
+
+    words[0] = 1
+    if stream { words[0] = 2 }
+    if status == 204 || status == 304 { words[0] = 0 }
+    words[1] = 0
+    if data.len != 0 && (data.len < 2 || data[data.len - 2] != 13 || data[data.len - 1] != 10) {
+        words[1] = 1
+    }
+    // A reply sent before the upload ends must close this connection.
+    if words[7] == 0 { words[6] = 0 }
+    return 0
+}
+
+fn directPolicy(data: u8[], mut words: u64[], operation: u64) -> u64 {
+    if operation == 0 { return wireHead(data, mut words) }
+    if operation == 1 { return wireSize(data, mut words) }
+    if operation == 2 { return wireTrailer(data, mut words) }
+    if operation == 3 { return wireResponse(data, mut words) }
+    return 400
+}
+
+// Emit wire bytes directly into the listener's bounded output buffer.
+// Propagate an out-of-space cursor until the callback can return failure.
+fn wireLiteral(mut out: u8[], start: u64, value: string) -> u64 {
+    if start > out.len || value.len > out.len - start { return out.len + 1 }
+    for i in 0..value.len { out[start + i] = value[i] }
+    return start + value.len
+}
+
+fn wireNumber(mut out: u8[], start: u64, number: u64, radix: u64) -> u64 {
+    if start >= out.len || (radix != 10 && radix != 16) { return out.len + 1 }
+    digits = "0123456789abcdef"
+    n = number
+    end = start + 1
+    while n >= radix {
+        n = n / radix
+        end = end + 1
+    }
+    if end > out.len { return out.len + 1 }
+    i = end
+    n = number
+    while i > start {
+        i = i - 1
+        out[i] = digits[n % radix]
+        n = n / radix
+    }
+    return end
+}
+
+fn wireReason(status: u64) -> string {
+    if status == 100 { return "Continue" }
+    if status == 200 { return "OK" }
+    if status == 201 { return "Created" }
+    if status == 202 { return "Accepted" }
+    if status == 204 { return "No Content" }
+    if status == 205 { return "Reset Content" }
+    if status == 206 { return "Partial Content" }
+    if status == 301 { return "Moved Permanently" }
+    if status == 302 { return "Found" }
+    if status == 303 { return "See Other" }
+    if status == 304 { return "Not Modified" }
+    if status == 307 { return "Temporary Redirect" }
+    if status == 308 { return "Permanent Redirect" }
+    if status == 400 { return "Bad Request" }
+    if status == 401 { return "Unauthorized" }
+    if status == 403 { return "Forbidden" }
+    if status == 404 { return "Not Found" }
+    if status == 405 { return "Method Not Allowed" }
+    if status == 406 { return "Not Acceptable" }
+    if status == 408 { return "Request Timeout" }
+    if status == 412 { return "Precondition Failed" }
+    if status == 413 { return "Content Too Large" }
+    if status == 416 { return "Range Not Satisfiable" }
+    if status == 417 { return "Expectation Failed" }
+    if status == 422 { return "Unprocessable Content" }
+    if status == 429 { return "Too Many Requests" }
+    if status == 431 { return "Request Header Fields Too Large" }
+    if status == 500 { return "Internal Server Error" }
+    if status == 501 { return "Not Implemented" }
+    if status == 503 { return "Service Unavailable" }
+    return ""
+}
+
+fn wireStatus(mut out: u8[], status: u64, version11: bool) -> u64 {
+    prefix = "HTTP/1.1 "
+    if !version11 { prefix = "HTTP/1.0 " }
+    i = wireLiteral(mut out, 0, prefix)
+    i = wireNumber(mut out, i, status, 10)
+    i = wireLiteral(mut out, i, " ")
+    i = wireLiteral(mut out, i, wireReason(status))
+    return wireLiteral(mut out, i, "\r\n")
+}
+
+// State holds status, length, framing mode, missing final CRLF, version
+// and connection reuse. The policy has already validated the custom fields.
+fn wireReply(data: u8[], mut out: u8[], state: u64[]) -> u64 {
+    if state.len != 6 { return 0 }
+    i = wireStatus(mut out, state[0], state[4] != 0)
+    if !copyBytes(mut out, i, data, 0, data.len) { return 0 }
+    i = i + data.len
+    if state[3] != 0 { i = wireLiteral(mut out, i, "\r\n") }
+    if state[2] == 1 {
+        i = wireLiteral(mut out, i, "Content-Length: ")
+        i = wireNumber(mut out, i, state[1], 10)
+        i = wireLiteral(mut out, i, "\r\n")
+    } else if state[2] == 2 {
+        i = wireLiteral(mut out, i, "Transfer-Encoding: chunked\r\n")
+    }
+    if state[5] != 0 { return wireLiteral(mut out, i, "Connection: keep-alive\r\n\r\n") }
+    return wireLiteral(mut out, i, "Connection: close\r\n\r\n")
+}
+
+fn directWrite(data: u8[], mut out: u8[], state: u64[], operation: u64) -> u64 {
+    if state.len == 0 { return 0 }
+    if operation == 0 { return wireReply(data, mut out, state) }
+    if operation == 1 {
+        i = wireStatus(mut out, state[0], true)
+        if state[0] == 100 { return wireLiteral(mut out, i, "\r\n") }
+        return wireLiteral(mut out, i, "Connection: close\r\nContent-Length: 0\r\n\r\n")
+    }
+    if operation == 2 {
+        // The socket layer inserts the payload before the last two bytes.
+        i = wireNumber(mut out, 0, state[0], 16)
+        return wireLiteral(mut out, i, "\r\n\r\n")
+    }
+    return 0
+}
