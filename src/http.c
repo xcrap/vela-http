@@ -20,10 +20,33 @@ enum { BODY_LIMIT = 16 * 1024 * 1024, HEADER_LIMIT = 8192, CONNECTION_MS = 5000 
 
 #ifndef VX_SERVER_ONLY
 typedef struct {
-    char *bytes;
-    size_t len, capacity;
+    CURL *easy;
+    char *storage;
+    size_t len, capacity, prefix;
     const char *failure;
 } response;
+
+// Leave room for the Vela string header, any structured response prefix,
+// and the final NUL. The transfer owns storage until validation succeeds.
+static char *response_bytes(response *body) {
+    return body->storage ? body->storage + 16 + body->prefix : NULL;
+}
+
+static char *take_response(response *body) {
+    size_t len = body->prefix + body->len;
+    // A redirect may leave a large allocation behind a much smaller body.
+    if (body->capacity > 65536 && len < body->capacity / 2) {
+        char *smaller = realloc(body->storage, len + 17);
+        if (smaller) body->storage = smaller;
+    }
+    uint64_t *block = (uint64_t *)body->storage;
+    block[0] = 1;
+    block[1] = len;
+    char *data = body->storage + 16;
+    data[len] = 0;
+    body->storage = NULL;
+    return data;
+}
 
 static size_t receive_body(char *ptr, size_t width, size_t count, void *ctx) {
     response *body = ctx;
@@ -33,18 +56,31 @@ static size_t receive_body(char *ptr, size_t width, size_t count, void *ctx) {
         return 0;
     }
     size_t n = count * width;
-    if (body->len + n > body->capacity) {
+    size_t required = body->prefix + body->len + n;
+    if (required > body->capacity) {
         size_t capacity = body->capacity ? body->capacity : 4096;
-        while (capacity < body->len + n) capacity *= 2;
-        char *bytes = realloc(body->bytes, capacity);
-        if (!bytes) {
+        // Content-Length is only a hint. It may be absent, or differ from
+        // the size after decompression. Streams never reserve a whole file.
+        curl_off_t hint;
+        if (!body->len && body->easy &&
+            curl_easy_getinfo(body->easy, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &hint) == CURLE_OK &&
+            hint > 0 && hint <= BODY_LIMIT && (size_t)hint >= n)
+            capacity = body->prefix + (size_t)hint;
+        while (capacity < required) capacity *= 2;
+        if (capacity > body->prefix + BODY_LIMIT) capacity = body->prefix + BODY_LIMIT;
+        char *storage = realloc(body->storage, capacity + 17);
+        if (!storage && capacity > required) {
+            capacity = required;
+            storage = realloc(body->storage, capacity + 17);
+        }
+        if (!storage) {
             body->failure = "HTTP response allocation failed";
             return 0;
         }
-        body->bytes = bytes;
+        body->storage = storage;
         body->capacity = capacity;
     }
-    memcpy(body->bytes + body->len, ptr, n);
+    memcpy(response_bytes(body) + body->len, ptr, n);
     body->len += n;
     return n;
 }
@@ -57,7 +93,7 @@ static vx_result request(const char *url, const char *data) {
     CURL *handle = curl_easy_init();
     if (!handle) return vx_error("HTTP client initialization failed");
     struct curl_slist *headers = NULL;
-    response body = {0};
+    response body = {.easy = handle};
     CURLcode code;
     long status = 0;
     vx_result result;
@@ -71,6 +107,7 @@ static vx_result request(const char *url, const char *data) {
     SET(CURLOPT_PROTOCOLS_STR, "http,https");
     SET(CURLOPT_DISALLOW_USERNAME_IN_URL, 1L);
     SET(CURLOPT_URL, url);
+    SET(CURLOPT_BUFFERSIZE, 64L * 1024);
     SET(CURLOPT_NOSIGNAL, 1L);
     SET(CURLOPT_NOPROXY, "127.0.0.1,localhost,::1");
     SET(CURLOPT_CONNECTTIMEOUT_MS, 3000L);
@@ -101,10 +138,14 @@ done:
         char msg[64];
         snprintf(msg, sizeof msg, "HTTP status %ld", status);
         result = vx_error(msg);
+    } else if (!body.len) {
+        result = vx_ok("", 0);
+    } else if (!vx_utf8(response_bytes(&body), body.len)) {
+        result = vx_error("expected NUL-free UTF-8 text");
     } else {
-        result = vx_ok(body.bytes ? body.bytes : "", body.len);
+        result = (vx_result){take_response(&body), VX_EMPTY};
     }
-    free(body.bytes);
+    free(body.storage);
     return result;
 }
 

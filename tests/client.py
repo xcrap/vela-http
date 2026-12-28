@@ -16,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = Path(__file__).resolve().parents[3]
 VELA = ROOT / "vela"
+DENSE = "Açores 🌊".encode() * 8193
 PAYLOAD = bytes(range(256)) * 1501 + b"\x00\xff!"
 
 PROGRAM = r'''
@@ -170,6 +171,14 @@ fn main() {
         pending = http.submit(q)?
         print(http.poll(pending, 2000)?)
         http.cancel(pending)?
+    } else if mode == "shrink" {
+        q.url = base + "/shrink"
+        q.options = http.options(1000, 4000, 2, 2, 5)
+        first = http.send(q)?
+        q.url = base + "/gzip"
+        print(http.responseBody(http.send(q)?))
+        print(http.statusCode(first))
+        print(http.responseBody(first))
     } else if mode == "slots" {
         for i in 0..65 {
             id = http.submit(q)?
@@ -246,6 +255,26 @@ class Peer(BaseHTTPRequestHandler):
         elif self.path in ("/see", "/preserve"):
             headers["Location"] = "/echo"
             code = 303 if self.path == "/see" else 307
+        elif self.path == "/shrink":
+            headers["Location"] = "/gzip"
+            headers["X-Extra"] = "previous header must not affect the new body"
+            code, payload = 302, DENSE
+        elif self.path == "/expanded":
+            headers["Content-Encoding"] = "gzip"
+            payload = gzip.compress(DENSE)
+        elif self.path == "/chunked":
+            # The first chunk ends inside a multibyte character.
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            for chunk in (DENSE[:2], DENSE[2:]):
+                self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+            self.wfile.write(b"0\r\n\r\n")
+            return
+        elif self.path == "/dense-nul":
+            payload = DENSE + b"\x00" + DENSE
+        elif self.path == "/dense-truncated":
+            payload = DENSE[:-1]
         elif self.path == "/gzip":
             headers["Content-Encoding"] = "gzip"
             payload = gzip.compress(b"compressed")
@@ -375,6 +404,15 @@ class Client(unittest.TestCase):
         self.assertEqual(len(self.peer.requests), 1)
         self.assertEqual(self.peer.requests[0][2]["Content-Type"], "application/json")
         self.assertEqual(self.invoke("gzip"), ["200", "compressed"])
+
+    def test_buffered_response_size_and_text_validation(self):
+        self.assertEqual(self.invoke("shrink"), ["compressed", "200", "compressed"])
+        for mode in ("expanded", "chunked"):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.invoke(mode), ["200", DENSE.decode()])
+        for mode in ("dense-nul", "dense-truncated"):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.invoke(mode), ["failed"])
 
     def test_cookie_and_connection_lifetimes(self):
         self.assertEqual(self.invoke("sessions"), ["sid=one", "empty", "empty", "true", "empty", "true"])

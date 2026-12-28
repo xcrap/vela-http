@@ -85,6 +85,7 @@ static void hc_detach(hc_job *j) {
     j->attached = false;
     if (j->easy) curl_easy_cleanup(j->easy);
     j->easy = NULL;
+    j->data.easy = NULL;
 }
 
 static void hc_end_attempt(hc_job *j) {
@@ -99,7 +100,7 @@ static void hc_dispose(hc_job *j) {
     free(j->body);
     free(j->url);
     free(j->output);
-    free(j->data.bytes);
+    free(j->data.storage);
     memset(j, 0, sizeof *j);
 }
 
@@ -250,7 +251,14 @@ static size_t hc_header(char *p, size_t width, size_t count, void *ctx) {
 
 static size_t hc_data(char *p, size_t width, size_t count, void *ctx) {
     hc_job *j = ctx;
-    if (!j->stream) return receive_body(p, width, count, &j->data);
+    if (!j->stream) {
+        // A retry or redirect can change the number of header bytes.
+        if (!j->data.len) {
+            j->data.easy = j->easy;
+            j->data.prefix = j->binary ? 0 : 7 + j->used;
+        }
+        return receive_body(p, width, count, &j->data);
+    }
     if (!width || count > (HTTP_FILE_LIMIT - j->total) / width) {
         j->failure = "HTTP stream exceeds 1 GiB";
         return 0;
@@ -281,6 +289,7 @@ static const char *hc_begin(hc_job *j) {
     HC_SET(CURLOPT_PROTOCOLS_STR, "http,https");
     HC_SET(CURLOPT_DISALLOW_USERNAME_IN_URL, 1L);
     HC_SET(CURLOPT_URL, j->url);
+    if (!j->stream) HC_SET(CURLOPT_BUFFERSIZE, 64L * 1024);
     HC_SET(CURLOPT_NOSIGNAL, 1L);
     HC_SET(CURLOPT_NOPROXY, "127.0.0.1,localhost,::1");
     HC_SET(CURLOPT_CONNECTTIMEOUT_MS, j->connect_ms);
@@ -558,7 +567,7 @@ vx_result vx_http_read_chunk(const char *id) {
     hc_job *j = hc_get(id);
     if (!j || !j->stream) return vx_error("invalid HTTP stream");
     hc_pump(j, HC_CHUNK, j->deadline);
-    vx_result result = j->failure ? vx_error(j->failure) : http_encoded(j->data.bytes, j->data.len);
+    vx_result result = j->failure ? vx_error(j->failure) : http_encoded(response_bytes(&j->data), j->data.len);
     j->data.len = 0;
     if (*result.error) hc_dispose(j);
     return result;
@@ -574,7 +583,7 @@ vx_result vx_http_cancel(const char *id) {
 static vx_result hc_result(hc_job *j, bool head) {
     if (j->failure) return vx_error(j->failure);
     size_t n = head ? 0 : j->data.len;
-    const char *body = n ? j->data.bytes : "";
+    const char *body = n ? response_bytes(&j->data) : "";
     char *encoded = NULL;
     if (j->binary) {
         encoded = http_b64_encode(body, n);
@@ -584,11 +593,12 @@ static vx_result hc_result(hc_job *j, bool head) {
     } else if (!vx_utf8(body, n)) {
         return vx_error("expected NUL-free UTF-8 response, use http.sendBinary or a file");
     }
-    char *raw = vx_alloc(7 + j->used + n);
+    bool direct = n && !j->binary && j->data.prefix == 7 + j->used;
+    char *raw = direct ? take_response(&j->data) : vx_alloc(7 + j->used + n);
     snprintf(raw, 6, "%ld\r\n", j->status);
     memcpy(raw+5, j->headers, j->used);
     memcpy(raw+5+j->used, "\r\n", 2);
-    memcpy(raw+7+j->used, body, n);
+    if (!direct) memcpy(raw+7+j->used, body, n);
     free(encoded);
     return (vx_result){raw, VX_EMPTY};
 }
