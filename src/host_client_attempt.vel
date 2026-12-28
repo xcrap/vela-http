@@ -1,3 +1,5 @@
+// Public client: poll
+
 // Reuse an idle, unencrypted, direct connection only when the previous
 // response ended at an exact body boundary. No cookie data is stored here.
 fn hcIdle(origin: HostURL, take: bool) -> u64 {

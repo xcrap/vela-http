@@ -1,3 +1,5 @@
+// Public server responses: hasCodec
+
 // Pure Vela HTTP content codings behind hasCodec and compressNative.
 // gzip is RFC 1952 from the gzip module. zstd is one RFC 8878 frame with a
 // single-segment header, the exact content size, no checksum and blocks of

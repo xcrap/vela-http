@@ -1,3 +1,5 @@
+// Public files: openAsset, closeAsset, readAssetInto
+
 // An open descriptor pins the representation between metadata and range
 // reads. Only the Vela caller chooses the file. No request path resolution.
 // Handles are slots of kind 6. Scalar field 0 holds the descriptor. Fields

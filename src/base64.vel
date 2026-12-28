@@ -1,3 +1,7 @@
+// Public text: encodeBytes, encode, decodeBlob, decode, decodeInto
+// Public server requests: body64
+// Public server responses: respond64, chunk64
+
 // Canonical RFC 4648 base64 for text, binary values and HTTP bodies.
 // Never expose a partial decode through a caller's output buffer.
 fn encodeBytes(input: u8[]) -> Result {

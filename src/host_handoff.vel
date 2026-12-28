@@ -1,3 +1,5 @@
+// Public websockets: wsHandoff
+
 // A handed-off WebSocket outlives its request worker. The supervisor keeps
 // the other end of the report channel until shutdown. EOF on that channel
 // ends the callback loop even when the WebSocket is idle.

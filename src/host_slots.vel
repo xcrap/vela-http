@@ -1,3 +1,5 @@
+// Public server: releaseWorkerResources
+
 // A handle contains a generation and a 12-bit slot number. Stale handles
 // cannot refer to a newly accepted peer after its descriptor is recycled.
 // Word cells 32 and 33 identify the occupant. Cell 63 stores the cursor.

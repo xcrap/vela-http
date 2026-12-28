@@ -1,3 +1,5 @@
+// Public server requests: field, file
+
 // Fields are length framed so newlines in values are data, never delimiters.
 // An empty media type denotes text. File descriptors carry the local path,
 // and only its final component will become a quoted filename on the wire.

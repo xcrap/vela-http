@@ -1,3 +1,7 @@
+// Public server requests: method, target, peer, protocol, trace,
+//   clientCertificate, header, headers, trailers, body, bodyBytes,
+//   bodyChunk
+
 // Blob fields 0..4 hold unread input, a partial wire section, payload,
 // normalized fields and trailers. Only convert selected values to text.
 // A binary field value must not prevent looking up another field.

@@ -1,3 +1,5 @@
+// Public server: listen, port, shutdown
+
 // Listener words 0..9 hold the descriptor, port, started flag, streaming
 // flag, body/header/peer limits and read/write/idle intervals. Words 10..16
 // match Metrics. Peers form a list with head 17 and tail 22, and 21 tracks

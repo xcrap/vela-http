@@ -1,3 +1,5 @@
+// Public server: serve
+
 // The preview accepts one complete, bodyless request per loopback connection.
 // Parse bytes, including opaque header values, without interpreting a path as a file.
 fn previewHost(data: u8[], f: WireField, port: u64) -> bool {

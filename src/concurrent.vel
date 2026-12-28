@@ -1,3 +1,7 @@
+// Public server settings: configure, streaming, maxBody, maxHeaders,
+//   maxConnections, maxStreams, readTimeout, writeTimeout, idleTimeout,
+//   drainTimeout, drainOnSignal, clientCA, reloadTLS, metrics
+
 // Validate listener settings here before either backend mutates state.
 // Only the transport knows whether streaming is enabled or a listener is live.
 fn listenerNumber(server: string, key: string, number: u64) -> Result {

@@ -1,3 +1,5 @@
+// Public client settings: defaultTrust, systemTrust
+
 // The default trust store belongs to this worker. Validate the entire file
 // before replacing the current store. Jobs retain their submission snapshot.
 fn defaultTrust(path: string) -> Result {

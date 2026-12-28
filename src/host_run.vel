@@ -1,3 +1,5 @@
+// Public server: listenConcurrent, run
+
 // The supervisor owns the listener, all admission decisions and the live
 // request table. Each handler receives a private copy of its request. Its
 // only return channel is a fixed report and at most one unread packet.

@@ -1,3 +1,6 @@
+// Public websockets: wsSend, wsSendBytes, wsQueue, wsQueueBytes, wsPing,
+//   wsClose, wsAbort, wsProtocol, wsCompressed, wsBinary
+
 // WebSocket output for slot kind 5: data messages, the one-message send
 // queue, control frames, the closing handshake and teardown.
 //

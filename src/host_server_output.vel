@@ -1,3 +1,6 @@
+// Public server responses: respond, respondBytes, headLength, start, chunk,
+//   chunkBytes, finish
+
 fn hsDone(id: u64, sent: bool) -> Result {
     s = slotGet(id, 1)
     pending = slotBlob(id, 0)

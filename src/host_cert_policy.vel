@@ -1,3 +1,5 @@
+// Public client settings: certificateFetch, revocation
+
 // Lookup settings are local to a worker. Queueing a job or configuring
 // clientCA snapshots the policy with the corresponding trusted anchors.
 fn certificatePolicy() -> Result<u64> {

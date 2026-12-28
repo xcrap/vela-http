@@ -1,3 +1,7 @@
+// Public server log: Access, access, logEntry, logAccess
+// Public server events: beginEvents, eventText, event, retryEvents,
+//   heartbeat
+
 fn clockMillis() -> u64 { return sock.now() }
 
 // Capture metadata while the request is live. A log entry can outlive

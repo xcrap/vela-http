@@ -1,3 +1,6 @@
+// Public headers: fieldEquals
+// Public server responses: serveFile
+
 // Ranges are half-open internally. Invalid syntax and unsupported multiple
 // ranges fall back to the full representation. Valid unsatisfied ranges
 // produce a 416. Never add one to a value until it has been clamped.

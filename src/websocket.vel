@@ -1,3 +1,7 @@
+// Public websockets: WsOptions, wsOptions, wsConnect, wsOpen, wsDial,
+//   wsUpgrade, wsAccept, wsHandshake, wsRead, wsSendBinary, wsPoll,
+//   wsFlush, wsWaitAny
+
 // The same protocol and timeout policy applies to either end of a socket.
 // A nonempty protocol list requires a match. Compression remains optional.
 struct WsOptions {

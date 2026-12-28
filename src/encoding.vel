@@ -1,3 +1,6 @@
+// Public server responses: selectEncoding, compressInto, compressBytes,
+//   respondCompressed, respondCompressedBytes
+
 // Integer thousandths avoid floating-point rounding in Accept-Encoding.
 // A malformed q-value never promotes a coding the caller intended to forbid.
 fn codingWeight(raw: string) -> u64 {

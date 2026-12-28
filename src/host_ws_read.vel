@@ -1,3 +1,5 @@
+// Public websockets: wsReadBlob
+
 // Hosted WebSocket receive path: wsPollNative, wsReadBlob and wsWaitAnyNative
 // for slot kind 5 ("W" + text(id)). Header policy, completion actions and
 // close payload rules come from wsWireParse and wsComplete. Control

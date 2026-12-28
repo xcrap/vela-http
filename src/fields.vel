@@ -1,3 +1,6 @@
+// Public server requests: form
+// Public headers: findHeader, addHeader
+
 // Header lists remain ordinary text. Scan the entire block even when the
 // requested name occurs first, including any fields after a duplicate.
 fn tokenByte(c: u64) -> bool {

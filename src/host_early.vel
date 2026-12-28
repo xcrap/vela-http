@@ -1,3 +1,6 @@
+// Public server settings: quicEarlyData
+// Public server requests: quicEarlyAccepted
+
 // 0-RTT is opt-in on each endpoint. Keep a single client ticket per
 // session and erase it on use, identity reset or transition out of opt-in.
 fn quicEarlyData(handle: string, enabled: bool) -> Result {

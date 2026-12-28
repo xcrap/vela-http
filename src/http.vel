@@ -1,6 +1,10 @@
 import scan
 import json
 
+// Public client: get, post, postJson, Request, Response, request, options,
+//   basic, bearer, submit, send, sendBinary, stream, response
+// Public text: textBytes, bytesText
+
 fn textBytes(value: string) -> Result<Blob> { return scan.asBytes(value) }
 fn bytesText(value: u8[]) -> Result { return scan.asText(value) }
 

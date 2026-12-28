@@ -1,3 +1,7 @@
+// Public client: session, clearCookies, closeSession, cancel, jobHead,
+//   waitBytes, waitInto
+// Public client settings: supportsVersion
+
 // Transfers are owned by the current worker. Slots retain immutable copies
 // of submitted entities, including the bytes used to replay a request.
 //

@@ -1,3 +1,8 @@
+// Public client: ByteResponse, submitBinary, submitBytes, collectBytes,
+//   sendBytes, sendInto, wait, readChunk, statusCode, responseVersion,
+//   responseHeaders, responseBody
+// Public client settings: version, proxy, trust, identity, resume
+
 // Body representation on receipt is independent of the request body kind.
 struct ByteResponse {
     status: u64

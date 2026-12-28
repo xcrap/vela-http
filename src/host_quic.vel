@@ -1,3 +1,5 @@
+// Public server settings: quicRetry
+
 // Opt in before serving. A new random key binds each token to this
 // listener, the UDP peer, the original destination and the Retry CID.
 fn quicRetry(server: string, enabled: bool) -> Result {
