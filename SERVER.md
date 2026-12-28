@@ -6,7 +6,7 @@ accessors and response functions.
 
 Use `import http` to handle HTTP/1 requests directly in a Vela program. The
 example serves an echo endpoint for up to 100 requests. It stops after 30
-seconds without a complete request. All server calls return a text `Result`.
+seconds without a complete request.
 
 ```vela
 import http
@@ -54,7 +54,7 @@ curl -i --data 'São Miguel' http://127.0.0.1:8080/echo
   or `localhost` selects IPv4 loopback. Use a numeric IPv4 or IPv6 address
   for a specific interface. IPv6 listeners accept IPv6 only. Port `0`
   requests an available port. Use `http.port(server)?` for its decimal text.
-- `http.accept(server)?` waits for a complete request and returns its ID.
+- `http.accept(server)?` waits for a request and returns its ID.
   `http.acceptFor(server, milliseconds)?` returns `""` on timeout and keeps
   partially read requests for the next call. Use `0` for one nonblocking
   poll or a timeout up to 2,147,483,647 ms.
@@ -68,13 +68,43 @@ curl -i --data 'São Miguel' http://127.0.0.1:8080/echo
   whitespace trimmed. `http.trailers(req)?` returns a separate list of trailer
   fields. Use `http.findHeader(list, name)` to distinguish absent and empty.
 - `http.body(req)?` returns NUL-free UTF-8 text. `http.body64(req)?` accepts
-  arbitrary bytes and returns standard padded base64. The request body is
-  buffered before delivery. Content encodings remain intact.
+  arbitrary bytes and returns standard padded base64. `http.bodyBytes(req)?`
+  returns a raw `Blob`. The default listener buffers the request before
+  delivery. Content encodings remain intact.
+- Use `http.peer(req)?`, `http.trace(req)?` and `http.metrics(server)?`
+  for socket address, request ID and counters. See [access logs](CONTENT.md#access-logs).
+
+## Receive a body incrementally
+
+Call `http.streaming(server, true)?` before the first accept. The listener
+delivers a request once its fields are ready. Each `http.bodyChunk(req)?`
+returns a `Blob` of up to 16 KiB, stripping chunk framing. An empty Blob
+indicates EOF. Read trailers then. Buffered accessors reject streaming
+requests. The read deadline covers the entire request, including time
+spent in the application. An invalid or late upload fails the read and
+closes the connection. A reply started before the end of the body also
+disables keep-alive. The handler may alternate body reads and response
+chunks before calling `finish`. Once the reply is complete the ID expires.
+
+Try the [one-request counter](examples/stream.vel) from the repository root.
+Start the server in one terminal and run curl in another.
+
+```sh
+./vela run packages/vela-http/examples/stream.vel
+curl --data-binary @README.md http://127.0.0.1:18081/count
+```
+
+Set `http.maxConnections(server, n)?`, `http.maxHeaders(server, bytes)?`,
+`http.maxBody(server, bytes)?`, `http.readTimeout(server, ms)?`,
+`http.writeTimeout(server, ms)?` and `http.idleTimeout(server, ms)?` before
+accepting requests. Enable streaming first when raising the body limit
+above 16 MiB. Timeout values are 1–2,147,483,647 milliseconds.
 
 ## Respond and release
 
 - `http.respond(req, status, headers, text)?` sends a complete reply.
-  `http.respond64(req, status, headers, base64)?` sends decoded binary bytes.
+  `http.respondBytes(req, status, headers, data)?` accepts a `Blob` or
+  `u8[]`. `http.respond64(req, status, headers, base64)?` decodes base64.
   Use `""` for no extra fields. Build dynamic fields with
   `http.addHeader(list, name, value)?` so untrusted values cannot introduce
   extra fields. The server owns connection and framing headers.
@@ -84,7 +114,8 @@ curl -i --data 'São Miguel' http://127.0.0.1:8080/echo
   for 204 and 304 and sends a zero length for 205.
 - For an HTTP/1.1 response with a body, call `http.start(req, status, headers)?`,
   write text with `http.chunk(req, data)?` or binary with
-  `http.chunk64(req, base64)?`, then call `http.finish(req)?`. Empty chunks
+  `http.chunkBytes(req, data)?` or `http.chunk64(req, base64)?`.
+  Close the response with `http.finish(req)?`. Empty chunks
   have no effect. Streaming is unavailable for HEAD, 204, 205 and 304.
 - A completed reply or socket write failure invalidates the request ID.
   Local validation errors leave it available to correct the reply. A
@@ -106,28 +137,30 @@ to make progress and enforce receive deadlines.
 | Resource | Limit |
 | --- | --- |
 | Listeners per process | 8 |
-| Active connections per listener | 64 |
+| Active connections per listener | 64 by default, configurable from 1 to 1024 |
 | Requests per HTTP/1.1 connection | 100 |
-| Request line and headers together | 8192 bytes |
-| Request trailers, each chunk size line, custom reply headers | 8192 bytes each |
+| Request line and headers together, trailers, each chunk size line | 8192 bytes per section by default, configurable from 512 to 65536 |
+| Custom reply headers | 8192 bytes |
 | Request fields including trailers, custom reply fields | 100 per message |
-| Request body, fixed reply body, individual response chunk | 16 MiB each |
+| Request body | 16 MiB by default, configurable up to 16 MiB buffered or 1 TiB streamed |
+| Fixed reply body, individual response chunk | 16 MiB each |
 | Total request body storage across listeners | 64 MiB of allocated capacity |
 | Request chunk count and framing overhead | 65,536 chunks and 1 MiB |
-| Read deadline, including idle time between requests | 5 seconds per request |
-| Write deadline | 5 seconds per reply or streaming call |
+| Read deadline and idle time between requests | 5 seconds each by default |
+| Write deadline | 5 seconds per reply or streaming call by default |
 
 HTTP/1.1 requires a single Host field. The server accepts Content-Length,
 chunked requests with extensions and trailers, and `Expect: 100-continue`.
 It validates and ignores chunk extensions. It rejects ambiguous framing,
 folded fields and trailers that would change framing, routing or credentials.
-A rejected request closes the connection and stays out of the application
-loop. HTTP/1.0 connections close after one response. Proxy requests and
+A rejection closes the connection. With streaming enabled, a bad body
+may be discovered after dispatch. HTTP/1.0 connections close after one response. Proxy requests and
 CONNECT tunnels are unsupported.
 
 `http.listen` accepts plaintext connections. To serve TLS directly, use
 [`http.listenTls` and `http.run`](CONCURRENT.md). Validate allowed hosts,
 browser origins and credentials in the application or a trusted proxy.
 
-Run `python3 packages/vela-http/tests/server.py` from the repository root
+Run `python3 packages/vela-http/tests/server.py` and
+`python3 packages/vela-http/tests/direct_ops.py` from the repository root
 for loopback integration tests.

@@ -251,20 +251,20 @@ fn main() { http.run("", 4, 1, routes.len)? }
             ('fn f(req: string) -> Result { return success(req) }', "f(captured)"),
             ("extern fn f(req: string) -> Result", "f"),
         ]:
-            with self.subTest(declaration=declaration, handler=handler):
-                prefix = '    http.run("São", 4, 1, '
-                line = prefix + handler + ')?'
-                self.source.write_text('import http\n' + declaration +
-                                       '\nfn main() {\n    captured = arg(1)\n' + line + '\n}\n')
-                check = subprocess.run([ROOT / "vela", "check", self.source, "--json"],
-                                       capture_output=True, timeout=90)
-                self.assertEqual(check.returncode, 1, check.stderr)
-                issue = json.loads(check.stdout)
-                self.assertEqual(issue["code"], "http_handler", issue)
-                self.assertEqual(Path(issue["file"]), self.source)
-                self.assertEqual((issue["line"], issue["column"]), (5, len(prefix) + 1))
-                self.assertIn("string", issue["message"])
-                self.assertIn("Result", issue["message"])
+            for prefix in ('    http.run("São", 4, 1, ', '    http.wsHandoff("São", '):
+                with self.subTest(declaration=declaration, handler=handler, prefix=prefix):
+                    line = prefix + handler + ')?'
+                    self.source.write_text('import http\n' + declaration +
+                                           '\nfn main() {\n    captured = arg(1)\n' + line + '\n}\n')
+                    check = subprocess.run([ROOT / "vela", "check", self.source, "--json"],
+                                           capture_output=True, timeout=90)
+                    self.assertEqual(check.returncode, 1, check.stderr)
+                    issue = json.loads(check.stdout)
+                    self.assertEqual(issue["code"], "http_handler", issue)
+                    self.assertEqual(Path(issue["file"]), self.source)
+                    self.assertEqual((issue["line"], issue["column"]), (5, len(prefix) + 1))
+                    self.assertIn("string", issue["message"])
+                    self.assertIn("Result", issue["message"])
 
 
 class Modern(unittest.TestCase):

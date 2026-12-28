@@ -1,0 +1,18 @@
+import http
+
+fn main() {
+    // With no URL, report the linked library's capabilities without I/O.
+    if arg(1) == "" {
+        print(http.supportsVersion("HTTP/3"))
+        return
+    }
+    q = http.request("GET", arg(1))
+    version = arg(2)
+    if version == "" { version = "HTTP/3" }
+    q.options = http.version(q.options, version)?
+    if arg(3) != "" { q.options = http.trust(q.options, arg(3))? }
+    raw = http.send(q)?
+    print(http.responseVersion(raw))
+    print(http.statusCode(raw))
+    print(http.responseBody(raw))
+}

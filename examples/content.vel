@@ -1,0 +1,45 @@
+import http
+
+fn serve(req: string, file: string) -> Result {
+    target = http.target(req)?
+    if target == "/file" {
+        return http.serveFile(req, file, "application/octet-stream")
+    }
+    method = http.method(req)?
+    if target == "/events" && method == "GET" {
+        info = http.access(req)?
+        http.beginEvents(req)?
+        http.retryEvents(req, 5000)?
+        http.event(req, "ready", "São Miguel\nconnected", "1")?
+        http.heartbeat(req)?
+        http.finish(req)?
+        http.logAccess(info, 200)
+        return success("")
+    }
+    if target == "/" && (method == "GET" || method == "HEAD") {
+        return http.respondCompressed(req, 200, "Content-Type: text/plain; charset=utf-8",
+            "Try /file for a download or /events for an event stream.\n")
+    }
+    return http.respond(req, 404, "", "")
+}
+
+fn main() {
+    file = arg(1)
+    if file == "" { fail("Supply a local file to share on loopback") }
+    port = 18080
+    if arg(2) != "" { port = 0 }
+    server = http.listen("", port)?
+    if arg(2) != "" { writeFile(arg(2), http.port(server)?)? }
+    print("http://127.0.0.1:" + http.port(server)?)
+    req = http.acceptFor(server, 30000)?
+    while req != "" {
+        sent = serve(req, file)
+        if !sent.ok {
+            print(sent.error)
+            req = ""
+        } else {
+            req = http.acceptFor(server, 30000)?
+        }
+    }
+    http.shutdown(server)?
+}

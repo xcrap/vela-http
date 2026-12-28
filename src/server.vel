@@ -1,0 +1,72 @@
+// Capture metadata while the request is live. A log entry can outlive
+// the request. Omit query strings, cookies, credentials and request bodies.
+struct Access {
+    id: string
+    remote: string
+    version: string
+    verb: string
+    path: string
+    started: u64
+}
+
+fn access(req: string) -> Result<Access> {
+    startTime = clockMillis()
+    raw = target(req)?
+    end = 0
+    while end < raw.len && raw[end] != '?' { end = end + 1 }
+    path = slice(raw, 0, end)?
+    return success(Access(trace(req)?, peer(req)?, protocol(req)?, method(req)?, path, startTime))
+}
+
+fn logEntry(info: Access, status: u64) -> string {
+    now = clockMillis()
+    elapsed = 0
+    if now >= info.started { elapsed = now - info.started }
+    return "{\"trace\":" + jsonQuote(info.id) + ",\"peer\":" + jsonQuote(info.remote) +
+        ",\"protocol\":" + jsonQuote(info.version) + ",\"method\":" + jsonQuote(info.verb) +
+        ",\"path\":" + jsonQuote(info.path) + ",\"status\":" + text(status) +
+        ",\"durationMs\":" + text(elapsed) + "}"
+}
+
+fn logAccess(info: Access, status: u64) {
+    print(logEntry(info, status))
+}
+
+fn beginEvents(req: string) -> Result {
+    return start(req, 200, "Content-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-transform\r\nX-Accel-Buffering: no")
+}
+
+// Each line is a separate data field. Preserve empty and trailing lines
+// while preventing event names and IDs from injecting additional fields.
+fn eventText(name: string, data: string, id: string) -> Result {
+    if contains(name, "\r") || contains(name, "\n") || contains(id, "\r") || contains(id, "\n") {
+        return failure("event name and ID must be single lines")
+    }
+    out = ""
+    if id != "" { out = "id: " + id + "\n" }
+    if name != "" { out = out + "event: " + name + "\n" }
+    i = 0
+    first = 0
+    while i < data.len {
+        c = data[i]
+        if c == 10 || c == 13 {
+            out = out + "data: " + slice(data, first, i)? + "\n"
+            if c == 13 && i + 1 < data.len && data[i + 1] == 10 { i = i + 1 }
+            first = i + 1
+        }
+        i = i + 1
+    }
+    return success(out + "data: " + slice(data, first, data.len)? + "\n\n")
+}
+
+fn event(req: string, name: string, data: string, id: string) -> Result {
+    return chunk(req, eventText(name, data, id)?)
+}
+
+fn retryEvents(req: string, milliseconds: u64) -> Result {
+    return chunk(req, "retry: " + text(milliseconds) + "\n\n")
+}
+
+fn heartbeat(req: string) -> Result {
+    return chunk(req, ": keep-alive\n\n")
+}

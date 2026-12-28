@@ -1,0 +1,71 @@
+// Body representation on receipt is independent of the request body kind.
+struct ByteResponse {
+    status: u64
+    version: string
+    headers: string
+    body: Blob
+}
+
+fn submitBinary(q: Request) -> Result {
+    return queue(q.method, q.url, q.headers, q.body, q.kind, "binary " + q.options, q.session, q.output)
+}
+
+// The job snapshots the bytes before it returns. A Blob can also be borrowed.
+fn submitBytes(q: Request, data: u8[]) -> Result {
+    if q.body != "" || q.kind != "text" {
+        return failure("submitBytes supplies the request body")
+    }
+    return queueBytes(q.method, q.url, q.headers, data, q.options, q.session, q.output)
+}
+
+fn collectBytes(id: string) -> Result<ByteResponse> {
+    head = jobHead(id)?
+    data = waitBytes(id)?
+    return success(ByteResponse(statusCode(head), responseVersion(head), responseHeaders(head), data))
+}
+
+fn sendBytes(q: Request) -> Result<ByteResponse> {
+    return collectBytes(submitBinary(q)?)
+}
+
+fn sendInto(q: Request, mut data: u8[]) -> Result {
+    return waitInto(submitBinary(q)?, mut data)
+}
+
+// Transport settings compose with the existing timeout string. Each value is
+// one line. The native boundary rechecks every field before opening a socket.
+fn version(settings: string, protocol: string) -> Result {
+    if !supportsVersion(protocol) { return failure("unsupported HTTP client version") }
+    return success("version " + protocol + "\n" + settings)
+}
+
+fn proxy(settings: string, url: string, tunnel: bool) -> Result {
+    if contains(url, "\r") || contains(url, "\n") || (url == "" && tunnel) {
+        return failure("invalid HTTP proxy")
+    }
+    if tunnel { return success("tunnel " + url + "\n" + settings) }
+    return success("proxy " + url + "\n" + settings)
+}
+
+fn trust(settings: string, caPath: string) -> Result {
+    if caPath == "" || contains(caPath, "\r") || contains(caPath, "\n") {
+        return failure("expected a CA certificate path")
+    }
+    return success("ca " + caPath + "\n" + settings)
+}
+
+fn identity(settings: string, certificate: string, key: string) -> Result {
+    if certificate == "" || key == "" || contains(certificate, "\r") ||
+        contains(certificate, "\n") || contains(key, "\r") || contains(key, "\n") {
+        return failure("expected client certificate and key paths")
+    }
+    return success("cert " + certificate + "\nkey " + key + "\n" + settings)
+}
+
+fn resume(settings: string, etag: string) -> Result {
+    if etag.len < 2 || etag[0] != 34 || etag[etag.len - 1] != 34 ||
+        contains(etag, "\r") || contains(etag, "\n") {
+        return failure("expected a strong quoted ETag")
+    }
+    return success("resume " + etag + "\n" + settings)
+}

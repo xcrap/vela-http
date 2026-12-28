@@ -1,0 +1,207 @@
+// Ranges are half-open internally. Invalid syntax and unsupported multiple
+// ranges fall back to the full representation. Valid unsatisfied ranges
+// produce a 416. Never add one to a value until it has been clamped.
+struct ByteRange {
+    status: u64
+    first: u64
+    stop: u64
+}
+
+fn trimField(s: string, start: u64, stop: u64) -> Result {
+    a = start
+    b = stop
+    if a > b || b > s.len { return failure("invalid header slice") }
+    while a < b && (s[a] == ' ' || s[a] == 9) { a = a + 1 }
+    while b > a && (s[b - 1] == ' ' || s[b - 1] == 9) { b = b - 1 }
+    return slice(s, a, b)
+}
+
+fn fieldEquals(s: string, lower: string) -> bool {
+    if s.len != lower.len { return false }
+    i = 0
+    while i < s.len {
+        c = s[i]
+        if c >= 'A' && c <= 'Z' { c = c + 32 }
+        if lower[i] != c { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn rangeNumber(s: string, start: u64, stop: u64) -> Result<u64> {
+    if start >= stop || stop > s.len { return failure("missing range offset") }
+    i = start
+    n = 0
+    while i < stop {
+        if s[i] < '0' || s[i] > '9' { return failure("invalid range offset") }
+        digit = s[i] - '0'
+        if n > 1844674407370955161 || (n == 1844674407370955161 && digit > 5) {
+            return failure("range offset overflow")
+        }
+        n = n * 10 + digit
+        i = i + 1
+    }
+    return success(n)
+}
+
+fn byteRange(field: string, size: u64) -> ByteRange {
+    full = ByteRange(200, 0, size)
+    empty = ByteRange(416, 0, 0)
+    if field.len < 8 { return full }
+    prefix = slice(field, 0, 6)
+    if !prefix.ok || !fieldEquals(prefix.value, "bytes=") { return full }
+    dash = 6
+    while dash < field.len && field[dash] != '-' { dash = dash + 1 }
+    if dash == field.len { return full }
+    if dash == 6 {
+        suffix = rangeNumber(field, 7, field.len)
+        if !suffix.ok { return full }
+        if suffix.value == 0 || size == 0 { return empty }
+        if suffix.value >= size { return ByteRange(206, 0, size) }
+        return ByteRange(206, size - suffix.value, size)
+    }
+    left = rangeNumber(field, 6, dash)
+    if !left.ok { return full }
+    stop = size
+    if dash + 1 < field.len {
+        right = rangeNumber(field, dash + 1, field.len)
+        if !right.ok || right.value < left.value { return full }
+        if right.value < size { stop = right.value + 1 }
+    }
+    if left.value >= size { return empty }
+    return ByteRange(206, left.value, stop)
+}
+
+fn matchesTag(list: string, tag: string, weak: bool) -> bool {
+    first = 0
+    quoted = false
+    i = 0
+    while i <= list.len {
+        if i < list.len && list[i] == '"' { quoted = !quoted }
+        if i == list.len || (!quoted && list[i] == ',') {
+            value = trimField(list, first, i)
+            if value.ok && (value.value == "*" || value.value == tag ||
+                (weak && value.value == "W/" + tag)) { return true }
+            first = i + 1
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// Compare validated IMF-fixdates as ordered calendar fields at one-second
+// resolution. Invalid dates have no effect on a conditional request.
+fn dateToken(names: string, value: string) -> u64 {
+    i = 0
+    while i + 3 <= names.len {
+        name = slice(names, i, i + 3)
+        if name.ok && value == name.value { return i / 3 + 1 }
+        i = i + 3
+    }
+    return 0
+}
+
+fn dateKey(s: string) -> Result<u64> {
+    if s.len != 29 || slice(s, 3, 5)? != ", " || s[7] != ' ' || s[11] != ' ' ||
+        s[16] != ' ' || s[19] != ':' || s[22] != ':' || slice(s, 25, 29)? != " GMT" {
+        return failure("expected an HTTP date")
+    }
+    weekday = dateToken("SunMonTueWedThuFriSat", slice(s, 0, 3)?)
+    day = rangeNumber(s, 5, 7)?
+    month = dateToken("JanFebMarAprMayJunJulAugSepOctNovDec", slice(s, 8, 11)?)
+    year = rangeNumber(s, 12, 16)?
+    hour = rangeNumber(s, 17, 19)?
+    minute = rangeNumber(s, 20, 22)?
+    second = rangeNumber(s, 23, 25)?
+    last = 31
+    if month == 2 {
+        last = 28
+        if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { last = 29 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        last = 30
+    }
+    if weekday == 0 || year < 1601 || month == 0 || day == 0 || day > last ||
+        hour > 23 || minute > 59 || second > 60 {
+        return failure("invalid HTTP date")
+    }
+    date = year * 10000 + month * 100 + day
+    return success(date * 1000000 + hour * 10000 + minute * 100 + second)
+}
+
+fn datePrecondition(stamp: string, field: string, modified: bool) -> bool {
+    if field == "" { return false }
+    when = dateKey(field)
+    if !when.ok { return false }
+    actual = dateKey(stamp)
+    return actual.ok && ((actual.value > when.value) == modified)
+}
+
+fn assetReply(req: string, file: string, media: string) -> Result {
+    total = assetSize(file)?
+    tag = assetTag(file)?
+    stamp = assetModified(file)?
+    fields = addHeader("", "Content-Type", media)?
+    fields = addHeader(fields, "ETag", tag)?
+    fields = addHeader(fields, "Last-Modified", stamp)?
+    fields = addHeader(fields, "Accept-Ranges", "bytes")?
+    // A non-text field must not turn a client error into a handler failure.
+    incoming = headers(req)
+    if !incoming.ok { return respond(req, 400, "", "") }
+    required = listField(incoming.value, "If-Match")?
+    if (required != "" && !matchesTag(required, tag, false)) ||
+        (required == "" && datePrecondition(stamp, listField(incoming.value, "If-Unmodified-Since")?, true)) {
+        return respond(req, 412, fields, "")
+    }
+    cached = listField(incoming.value, "If-None-Match")?
+    if matchesTag(cached, tag, true) ||
+        (cached == "" && datePrecondition(stamp, listField(incoming.value, "If-Modified-Since")?, false)) {
+        return respond(req, 304, fields, "")
+    }
+    if method(req)? == "HEAD" { return headLength(req, 200, fields, total) }
+    guard = listField(incoming.value, "If-Range")?
+    r = ByteRange(200, 0, total)
+    if guard == "" || guard == tag || guard == stamp {
+        // Separate Range lines are also an unsupported multi-range request.
+        ranges = listField(incoming.value, "Range")?
+        if !contains(ranges, ",") { r = byteRange(ranges, total) }
+    }
+    if r.status == 416 {
+        fields = addHeader(fields, "Content-Range", "bytes */" + text(total))?
+        return respond(req, 416, fields, "")
+    }
+    if r.status == 206 {
+        range = "bytes " + text(r.first) + "-" + text(r.stop - 1) + "/" + text(total)
+        fields = addHeader(fields, "Content-Range", range)?
+    }
+    if r.stop - r.first <= 1048576 {
+        payload = readAsset(file, r.first, r.stop - r.first)?
+        return respondBytes(req, r.status, fields, payload)
+    }
+    start(req, r.status, fields)?
+    pos = r.first
+    while pos < r.stop {
+        count = r.stop - pos
+        if count > 65536 { count = 65536 }
+        part = readAsset(file, pos, count)?
+        chunkBytes(req, part)?
+        pos = pos + count
+    }
+    return finish(req)
+}
+
+// Supply a trusted path, independently of the untrusted request target.
+fn serveFile(req: string, path: string, media: string) -> Result {
+    verb = method(req)?
+    if verb != "GET" && verb != "HEAD" {
+        return respond(req, 405, "Allow: GET, HEAD", "")
+    }
+    file = openAsset(path)
+    if !file.ok {
+        if file.error == "asset not found" { return respond(req, 404, "", "") }
+        return failure(file.error)
+    }
+    sent = assetReply(req, file.value, media)
+    closed = closeAsset(file.value)
+    if !sent.ok { return sent }
+    return closed
+}

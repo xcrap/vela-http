@@ -1,0 +1,46 @@
+// Listener policy is set before run. A zero value never disables a bound.
+fn streaming(server: string, enabled: bool) -> Result {
+    if enabled { return configure(server, "streaming", "1") }
+    return configure(server, "streaming", "0")
+}
+
+fn maxBody(server: string, bytes: u64) -> Result {
+    return configure(server, "maxBody", text(bytes))
+}
+
+fn maxHeaders(server: string, bytes: u64) -> Result {
+    return configure(server, "maxHeaders", text(bytes))
+}
+
+fn maxConnections(server: string, count: u64) -> Result {
+    return configure(server, "maxConnections", text(count))
+}
+
+fn readTimeout(server: string, ms: u64) -> Result {
+    return configure(server, "readTimeout", text(ms))
+}
+
+fn writeTimeout(server: string, ms: u64) -> Result {
+    return configure(server, "writeTimeout", text(ms))
+}
+
+fn idleTimeout(server: string, ms: u64) -> Result {
+    return configure(server, "idleTimeout", text(ms))
+}
+
+fn drainTimeout(server: string, ms: u64) -> Result {
+    return configure(server, "drainTimeout", text(ms))
+}
+
+fn drainOnSignal(server: string, enabled: bool) -> Result {
+    if enabled { return configure(server, "drainOnSignal", "1") }
+    return configure(server, "drainOnSignal", "0")
+}
+
+fn clientCA(server: string, path: string) -> Result {
+    return configure(server, "clientCA", path)
+}
+
+fn reloadTLS(req: string) -> Result {
+    return configure(req, "reloadTLS", "")
+}

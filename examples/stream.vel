@@ -1,0 +1,25 @@
+import http
+
+fn main() {
+    port = 18081
+    if arg(1) != "" { port = 0 }
+    server = http.listen("", port)?
+    if arg(1) != "" { writeFile(arg(1), http.port(server)?)? }
+    print("http://127.0.0.1:" + http.port(server)?)
+    http.streaming(server, true)?
+    http.maxBody(server, 1073741824)?
+    http.readTimeout(server, 60000)?
+    req = http.accept(server)?
+    if http.method(req)? == "POST" && http.target(req)? == "/count" {
+        total = 0
+        data = http.bodyChunk(req)?
+        while data.len > 0 {
+            total = total + data.len
+            data = http.bodyChunk(req)?
+        }
+        http.respond(req, 200, "Content-Type: text/plain", text(total))?
+    } else {
+        http.respond(req, 404, "", "")?
+    }
+    http.shutdown(server)?
+}

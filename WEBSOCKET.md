@@ -1,8 +1,9 @@
 # WebSockets
 
 `import http` supports [RFC 6455](https://www.rfc-editor.org/rfc/rfc6455.html)
-version 13 on an HTTP/1.1 connection. All calls return a text `Result`.
-The socket ID is an opaque string. Copying it refers to the same connection.
+version 13 on an HTTP/1.1 connection. A socket ID is an opaque string.
+Copying it refers to the same connection. Operations return a text `Result`
+except for `wsReadBlob`, which returns `Result<Blob>`.
 
 ## Connect and send
 
@@ -65,19 +66,63 @@ no body. The direct HTTP/1 listener also rejects buffered follow-up data.
 If handshake validation fails, the request remains available for an HTTP
 error response. Closing a direct listener leaves upgraded sockets open.
 
-For native WSS use [`http.listenTls`](CONCURRENT.md) and call
-`http.wsUpgrade` in the handler. Read, write and close the socket before
-returning. A WebSocket occupies one worker and expires when that handler
-returns. HTTP/2 and HTTP/3 extended CONNECT are unsupported.
+For native WSS use [`http.listenTls`](CONCURRENT.md) and upgrade in the
+handler. Complete the exchange before returning or use [handoff](#hand-off-a-long-lived-connection)
+to keep the socket open independently of the HTTP worker. HTTP/2 and HTTP/3
+extended CONNECT are unsupported.
+
+## Negotiate a protocol and compression
+
+`http.wsOptions()` returns `http.WsOptions` with empty headers and protocols,
+a 5000 ms timeout and compression disabled. Use `wsDial` with an endpoint
+that supports at least one of the requested subprotocols.
+
+```vela
+import http
+
+fn main() {
+    options = http.wsOptions()
+    options.timeoutMs = 10000
+    options.protocols = "chat.v2, chat.v1"
+    options.deflate = http.hasCodec("gzip")
+    socket = http.wsDial(arg(1), options)?
+    print(http.wsProtocol(socket)?)
+    print(http.wsCompressed(socket)?)
+    http.wsClose(socket, 1000, "done")?
+}
+```
+
+On the server call `http.wsHandshake(request, options)` with empty
+`options.headers`. The client accepts extra headers through this field.
+The equivalent positional calls are
+`http.wsOpen(url, headers, timeoutMs, protocols, deflate)` and
+`http.wsAccept(request, timeoutMs, protocols, deflate)`.
+
+- A nonempty protocol list requires a match. Supply up to 16 distinct
+  case-sensitive HTTP tokens of at most 127 bytes each, separated by commas.
+  The server chooses its first supported entry. `wsProtocol` returns the
+  selected token or an empty string when no protocol was negotiated.
+- Set `deflate` to offer or accept [permessage-deflate](https://www.rfc-editor.org/rfc/rfc7692.html).
+  Both ends can fall back to uncompressed messages. `wsCompressed` returns
+  `"1"` when negotiated and `"0"` otherwise. The client requires the server
+  to reset compression history between messages. The server requests the
+  same of its clients. Only the full-window, stateless profile is supported.
+- Compression needs zlib headers at build time and the system zlib library
+  at runtime. Enabling it when unavailable returns an error. Leave it off
+  for messages combining secrets with untrusted input.
 
 ## Messages and closing
 
 - `http.wsSend(socket, text)` sends one NUL-free UTF-8 message.
+- `http.wsSendBytes(socket, data)` sends a byte buffer or a `Blob` as one
+  binary message. `http.wsReadBlob(socket)?` returns the original bytes of
+  a complete text or binary message. Neither call uses base64.
 - `http.wsSendBinary(socket, base64)` sends binary bytes from padded standard
   base64. Use `http.encodeBytes(buffer)?` with a Vela byte buffer.
 - `http.wsRead(socket)` waits for one complete message. Read
-  `http.wsBinary(socket)?` after success. It returns `"1"` for base64-encoded
-  binary or `"0"` for plain text. An empty string is a valid message.
+  `http.wsBinary(socket)?` after either read call. It returns `"1"` for binary
+  or `"0"` for text. `wsRead` represents binary as padded base64 and text as
+  a plain string. An empty message is valid.
 - `http.wsPing(socket, text)` sends up to 125 bytes. Reads handle incoming
   ping and pong frames automatically, including between message fragments.
 - `http.wsClose(socket, 1000, reason)` starts an orderly close. A valid close
@@ -85,16 +130,121 @@ returns. HTTP/2 and HTTP/3 extended CONNECT are unsupported.
   for a peer close until the deadline and releases the socket even on timeout.
   If the peer closes first, `wsRead` acknowledges it, releases the socket and
   returns an error containing the close code when present.
+- `http.wsAbort(socket)` immediately releases the socket, discarding pending
+  data and skipping the close handshake.
 
-Each operation blocks for up to the configured timeout of 1–300000 ms.
+## Poll several sockets
+
+Use these operations to share a thread across established sockets. A waiting
+period of zero makes one bounded pass through immediately available I/O.
+Positive waits allow up to 300000 ms. Partial frames survive between calls.
+
+- `http.wsPoll(socket, ms)?` returns `"1"` when a complete message can be
+  read and `"0"` while pending. A terminal error releases the socket.
+- `http.wsWaitAny(ms)?` polls all the caller's sockets in round-robin order.
+  It returns an ID with a complete message or a terminal error, or `""`
+  when none is ready. Read that ID to consume the message or error.
+- `http.wsQueue(socket, text)` and `http.wsQueueBytes(socket, data)` copy
+  one outgoing message. Mutating a borrowed buffer afterward is safe.
+  A second enqueue fails while the first is pending.
+- `http.wsFlush(socket, ms)?` returns `"1"` once drained or `"0"` if more
+  work remains. Polls and waits also advance queued writes and handle
+  control frames. Blocking sends and close flush pending output first.
+
+For example, this function handles at most one ready message per call.
+It drops a slow peer if the previous reply still occupies its send queue.
+Pair it with `http.acceptFor(server, 0)` to check a direct listener for
+incoming upgrade requests between calls.
+
+```vela
+import http
+
+fn echoOne() -> Result {
+    id = http.wsWaitAny(10)?
+    if id == "" { return success("") }
+    data = http.wsReadBlob(id)
+    if !data.ok { return success("") }
+    sent = http.wsQueueBytes(id, data.value)
+    if !sent.ok { return http.wsAbort(id) }
+    return success("")
+}
+```
+
+## Hand off a long-lived connection
+
+After an upgrade inside [`http.run`](CONCURRENT.md), `http.wsHandoff(id, message)`
+transfers the socket to the listener's shared WebSocket thread. The HTTP
+worker can then handle another request. A successful handoff invalidates
+the original ID. A failed handoff leaves the socket with the worker.
+Hand off before reading and with no pending writes. Direct listeners and
+outgoing clients use the polling API above.
+
+This loopback example accepts non-browser binary messages and echoes them
+with a single HTTP worker. Supply the certificate and key paths as arguments.
+
+```vela
+import http
+
+fn message(socket: string) -> Result {
+    data = http.wsReadBlob(socket)?
+    if http.wsBinary(socket)? != "1" {
+        return http.wsClose(socket, 1003, "binary messages only")
+    }
+    return http.wsQueueBytes(socket, data)
+}
+
+fn handle(request: string) -> Result {
+    if http.target(request)? != "/echo" || http.header(request, "Origin")? != "" {
+        return http.respond(request, 403, "", "")
+    }
+    upgrade = http.wsUpgrade(request, 5000)
+    if !upgrade.ok { return http.respond(request, 400, "", "") }
+    return http.wsHandoff(upgrade.value, message)
+}
+
+fn main() {
+    listener = http.listenTls("", 8443, arg(1), arg(2))?
+    http.run(listener, 1, 0, handle)?
+}
+```
+
+- The callback must be a named `fn message(socket: string) -> Result`.
+  It receives the new ID for one complete message. Read once with
+  `wsRead` or `wsReadBlob`. Returning an error or leaving the message
+  unread drops that socket. Peer disconnects require no callback.
+- Send a reply with `wsQueue` or `wsQueueBytes`. The next callback for that
+  socket waits for its output to drain. `wsClose` schedules an orderly
+  close after any queued reply, bounded by the socket's timeout.
+  `wsAbort` closes immediately.
+- Callbacks run serially. Avoid blocking work. Blocking WebSocket sends,
+  pings, waits and connections are rejected. `wsPoll(id, 0)` checks the
+  current message and `wsFlush(id, 0)` can advance a pending write.
+  Other sockets' IDs are inaccessible.
+- Up to 1024 handed-off sockets, including pending transfers, share one
+  thread per running listener. The listener's connection limit still applies.
+  Shutting down the listener releases these sockets.
+
+## Limits and checks
+
+Opening a connection, upgrading and using the synchronous operations can
+block for up to the configured timeout of 1–300000 ms.
 Partial reads, fragments and control frames share that deadline. Transport
-errors, timeouts and malformed frames invalidate the ID. An invalid local
-send argument leaves a live socket available to retry. A process can hold
-32 WebSockets. Messages may use up to 4096 fragments and 16 MiB of payload
-before base64 encoding. Inbound text containing NUL is unsupported. Send
-arbitrary bytes as binary. The implementation does not negotiate extensions,
-compression or subprotocols. It has no background reader or automatic reconnect.
+errors, blocking timeouts and malformed frames invalidate the ID. A poll
+or flush returning `"0"` leaves it open. An invalid local send argument
+leaves a live socket available to retry.
 
-Run `python3 packages/vela-http/tests/websocket.py` from the repository root.
-The fixtures use loopback only. The TLS rejection test creates a temporary
-self-signed certificate with the system openssl command.
+Each caller has up to 1024 WebSockets and 64 MiB of shared payload buffer
+capacity, subject to OS limits. Messages may use up to 4096 fragments
+and 16 MiB of payload, enforced on both wire and decompressed data before
+base64 encoding. Compression runs synchronously. Inbound text containing NUL
+is unsupported. Send arbitrary bytes as binary. There is no automatic
+reconnect. Outside handoff, the caller drives all socket progress.
+
+Run both loopback suites from the repository root. TLS checks generate
+temporary certificates with OpenSSL. The handoff test needs the optional
+native transport.
+
+```sh
+python3 packages/vela-http/tests/websocket.py
+python3 packages/vela-http/tests/ws_ops.py
+```

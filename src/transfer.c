@@ -17,7 +17,7 @@ typedef struct {
     FILE *output;
     const char *destination, *failure;
     char *temporary;
-    size_t written, total_input;
+    size_t written, total_input, expected;
 } http_transfer;
 
 static const char *http_open_input(http_transfer *t, const char *path) {
@@ -217,43 +217,6 @@ static const char *http_multipart(http_transfer *t, CURL *curl, const char *part
     return NULL;
 }
 
-// Count first, then allocate exactly the final number of encoded UTF-8 bytes.
-static size_t http_form_encode(char *out, const char *value) {
-    const char *digits = "0123456789ABCDEF";
-    size_t n = 0;
-    for (const unsigned char *p = (const unsigned char *)value; *p; ++p) {
-        unsigned char c = *p;
-        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-            (c >= '0' && c <= '9') || c == '*' || c == '-' || c == '.' || c == '_' || c == ' ') {
-            if (out) out[n] = c == ' ' ? '+' : c;
-            ++n;
-        } else {
-            if (out) {
-                out[n] = '%';
-                out[n + 1] = digits[c >> 4];
-                out[n + 2] = digits[c & 15];
-            }
-            n += 3;
-        }
-        if (n > BODY_LIMIT) break;
-    }
-    return n;
-}
-
-vx_result vx_http_form(const char *form, const char *name, const char *value) {
-    size_t prefix = strlen(form);
-    size_t total = prefix + (prefix ? 1 : 0) + http_form_encode(NULL, name) + 1
-                   + http_form_encode(NULL, value);
-    if (total > BODY_LIMIT) return vx_error("HTTP form exceeds 16 MiB");
-    char *out = vx_alloc(total);
-    memcpy(out, form, prefix);
-    if (prefix) out[prefix++] = '&';
-    prefix += http_form_encode(out + prefix, name);
-    out[prefix++] = '=';
-    http_form_encode(out + prefix, value);
-    return (vx_result){ out, VX_EMPTY };
-}
-
 static size_t http_file_write(char *buf, size_t width, size_t count, void *ctx) {
     http_transfer *t = ctx;
     if (!width || !count) return 0;
@@ -302,11 +265,117 @@ static const char *http_download(http_transfer *t, CURL *curl, const char *path)
 // A redirect, authentication challenge or interim response must never leave
 // bytes from an earlier response in the final download.
 static const char *http_transfer_reset(http_transfer *t) {
+    t->expected = 0;
     if (!t->output || !t->written) return NULL;
     if (fflush(t->output) || ftruncate(fileno(t->output), 0) || fseeko(t->output, 0, SEEK_SET))
         return t->failure = "cannot restart HTTP download";
     t->written = 0;
     return NULL;
+}
+
+// Resume only an unchanged local prefix of one identity representation.
+// The ETag and prefix must have been obtained together by the caller.
+static const char *http_resume_source(const char *path, struct stat *original) {
+    if (lstat(path, original) || !S_ISREG(original->st_mode) ||
+        original->st_size <= 0 || original->st_size >= HTTP_FILE_LIMIT)
+        return "expected a regular, nonempty HTTP download prefix below 1 GiB";
+    return NULL;
+}
+
+static bool http_range_number(const char **at, char separator, size_t *value) {
+    const char *p = *at;
+    size_t n = 0;
+    if (*p < '0' || *p > '9') return false;
+    while (*p >= '0' && *p <= '9') {
+        n = n * 10 + (*p++ - '0');
+        if (n > HTTP_FILE_LIMIT) return false;
+    }
+    if (*p != separator) return false;
+    *value = n;
+    *at = p+1;
+    return true;
+}
+
+static const char *http_resume_headers(http_transfer *t, const struct stat *original,
+                                        long status, const char *headers, const char *etag) {
+    if (status != 200 && status != 206) return "unexpected status for HTTP resume";
+    bool found_range = false, found_tag = false;
+    for (const char *p = headers; *p;) {
+        const char *end = strstr(p, "\r\n");
+        size_t key;
+        if (!end || !hc_field(p, (size_t)(end-p), &key)) return "invalid HTTP resume header";
+        const char *v = p+key+1, *last = end;
+        while (v < last && (*v == ' ' || *v == '\t')) ++v;
+        while (last > v && (last[-1] == ' ' || last[-1] == '\t')) --last;
+        size_t n = (size_t)(last-v);
+        if (hc_name(p, key, "Content-Encoding") && (n != 8 || strncasecmp(v, "identity", 8)))
+            return "encoded HTTP response cannot be resumed";
+        if (hc_name(p, key, "Content-Type") && n >= 20 && !strncasecmp(v, "multipart/byteranges", 20))
+            return "multiple HTTP ranges cannot be resumed";
+        if (status == 206 && hc_name(p, key, "ETag")) {
+            if (found_tag || n != strlen(etag) || memcmp(v, etag, n))
+                return "mismatched HTTP resume ETag";
+            found_tag = true;
+        }
+        if (hc_name(p, key, "Content-Range")) {
+            if (status != 206 || found_range || n < 6 || n >= 64 || strncasecmp(v, "bytes ", 6))
+                return "unexpected HTTP Content-Range";
+            char text[64];
+            memcpy(text, v+6, n-6);
+            text[n-6] = 0;
+            const char *pos = text;
+            size_t start, finish, total;
+            if (!http_range_number(&pos, '-', &start) || !http_range_number(&pos, '/', &finish) ||
+                !http_range_number(&pos, 0, &total) || start != (size_t)original->st_size ||
+                finish < start || finish+1 != total) return "invalid HTTP resume range";
+            found_range = true;
+            t->expected = total;
+        }
+        p = end+2;
+    }
+    // A changed entity or a server ignoring Range yields a new whole file.
+    if (status == 200) return NULL;
+    if (!found_tag || !found_range) return "missing HTTP resume ETag or Content-Range";
+    if (fseeko(t->output, original->st_size, SEEK_SET)) return "cannot position HTTP download";
+    t->written = (size_t)original->st_size;
+    return NULL;
+}
+
+static bool http_same_file(const struct stat *a, const struct stat *b) {
+    if (a->st_dev != b->st_dev || a->st_ino != b->st_ino || a->st_size != b->st_size) return false;
+#ifdef __APPLE__
+    return a->st_ctimespec.tv_sec == b->st_ctimespec.tv_sec &&
+           a->st_ctimespec.tv_nsec == b->st_ctimespec.tv_nsec;
+#else
+    return a->st_ctim.tv_sec == b->st_ctim.tv_sec && a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
+#endif
+}
+
+// Keep the received suffix private until wait. Cancellation and unsuccessful
+// attempts do not have to read or duplicate any of the original file.
+static const char *http_resume_complete(http_transfer *t, const struct stat *original) {
+    struct stat current;
+    const char *changed = "HTTP download prefix changed";
+    if (lstat(t->destination, &current) || !http_same_file(original, &current)) return changed;
+    if (!t->expected) return NULL;
+    if (t->written != t->expected) return "incomplete HTTP resume range";
+    int fd = open(t->destination, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return "cannot open HTTP download prefix";
+    const char *err = NULL;
+    if (fstat(fd, &current) || !http_same_file(original, &current)) err = changed;
+    if (!err && fseeko(t->output, 0, SEEK_SET)) err = "cannot position HTTP download";
+    char buf[32768];
+    size_t left = (size_t)original->st_size;
+    while (!err && left) {
+        ssize_t got = read(fd, buf, left < sizeof buf ? left : sizeof buf);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0 || fwrite(buf, 1, (size_t)got, t->output) != (size_t)got)
+            err = "cannot copy HTTP download prefix";
+        else left -= (size_t)got;
+    }
+    close(fd);
+    if (lstat(t->destination, &current) || !http_same_file(original, &current)) return changed;
+    return err;
 }
 
 static const char *http_transfer_finish(http_transfer *t, bool publish) {

@@ -27,6 +27,7 @@ static bool hc_name(const char *s, size_t n, const char *name) {
     return n == strlen(name) && !strncasecmp(s, name, n);
 }
 
+// Keep the native lookup ABI for C callers. Vela uses fields.vel.
 static const char *hc_lookup(const char *list, const char *name, const char **value, size_t *size) {
     if (strlen(list) > HC_HEADER_LIMIT) return "HTTP headers exceed 64 KiB";
     for (const char *p = list; *p;) {
@@ -55,38 +56,43 @@ vx_result vx_http_find_header(const char *list, const char *name) {
     return value ? vx_ok(value, size) : vx_error("missing HTTP header");
 }
 
-vx_result vx_http_add_header(const char *list, const char *name, const char *value) {
-    const char *err = hc_lookup(list, NULL, NULL, NULL);
-    if (err) return vx_error(err);
-    size_t a = vx_len(list), b = vx_len(name), c = vx_len(value);
-    if (!token(name) || !hc_value(value, c)) return vx_error("invalid HTTP header");
-    bool separate = a && (a < 2 || memcmp(list + a - 2, "\r\n", 2));
-    if (b > HC_HEADER_LIMIT || c > HC_HEADER_LIMIT ||
-        a + b + c + (separate ? 4 : 2) > HC_HEADER_LIMIT) return vx_error("HTTP headers exceed 64 KiB");
-    size_t n = a + b + c + (separate ? 4 : 2);
-    char *s = vx_alloc(n);
-    snprintf(s, n+1, "%s%s%s: %s", list, separate ? "\r\n" : "", name, value);
-    return (vx_result){ s, VX_EMPTY };
-}
+// The immutable envelope starts with "200 11\r\n" for HTTP/1.1. Protocol
+// metadata lives on the status line so an origin header cannot override it.
+// Retain support for the original three-digit status line as well.
+enum { HC_META = 10 }; // status line plus CRLF after the last header
 
-// A successful Result owns a complete immutable response. Splitting it never
-// relies on a current request, a process-global "last status" or a live socket.
-static const char *hc_boundary(const char *s) {
-    if (vx_len(s) < 7 || s[0] < '1' || s[0] > '5' || s[1] < '0' || s[1] > '9' ||
-        s[2] < '0' || s[2] > '9' || s[3] != '\r' || s[4] != '\n') return NULL;
-    return strstr(s + 3, "\r\n\r\n");
+static const char *hc_boundary(const char *s, size_t *offset) {
+    size_t n = vx_len(s);
+    if (n < 7 || s[0] < '1' || s[0] > '5' || s[1] < '0' || s[1] > '9' ||
+        s[2] < '0' || s[2] > '9') return NULL;
+    size_t end = 3;
+    if (s[3] == ' ') {
+        if (n < HC_META || !((s[4] == '1' && (s[5] == '0' || s[5] == '1')) ||
+            ((s[4] == '2' || s[4] == '3') && s[5] == '0'))) return NULL;
+        end = 6;
+    }
+    if (s[end] != '\r' || s[end+1] != '\n') return NULL;
+    if (offset) *offset = end + 2;
+    return strstr(s + end, "\r\n\r\n");
 }
 
 uint64_t vx_http_status_code(const char *s) {
-    return hc_boundary(s) ? (s[0]-'0')*100 + (s[1]-'0')*10 + s[2]-'0' : 0;
+    return hc_boundary(s, NULL) ? (s[0]-'0')*100 + (s[1]-'0')*10 + s[2]-'0' : 0;
+}
+
+const char *vx_http_response_version(const char *s) {
+    if (!hc_boundary(s, NULL) || s[3] != ' ') return VX_EMPTY;
+    if (s[4] == '1') return vx_copy(s[5] == '0' ? "HTTP/1.0" : "HTTP/1.1", 8);
+    return vx_copy(s[4] == '2' ? "HTTP/2" : "HTTP/3", 6);
 }
 
 const char *vx_http_response_headers(const char *s) {
-    const char *end = hc_boundary(s);
-    return end && end > s+5 ? vx_copy(s+5, (size_t)(end-(s+5))) : VX_EMPTY;
+    size_t offset;
+    const char *end = hc_boundary(s, &offset);
+    return end && end > s+offset ? vx_copy(s+offset, (size_t)(end-(s+offset))) : VX_EMPTY;
 }
 
 const char *vx_http_response_body(const char *s) {
-    const char *end = hc_boundary(s);
+    const char *end = hc_boundary(s, NULL);
     return end ? vx_copy(end+4, vx_len(s) - (size_t)(end+4-s)) : VX_EMPTY;
 }

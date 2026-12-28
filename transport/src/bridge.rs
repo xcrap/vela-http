@@ -1,8 +1,9 @@
-// The only unsafe boundary in the transport. Every string argument is a
+// Each string argument at the Vela ABI boundary is a
 // borrowed, NUL-terminated Vela string or an ASCII constant from handlers.h.
-// Only vx_ok/vx_error allocate values returned to Vela.
+// Only Vela runtime helpers allocate values returned to the caller.
 use crate::{
-    dispatch::framing, next_id, BodyPart, Reply, State, BODY_LIMIT, HEADER_LIMIT, LISTENERS,
+    dispatch::framing, inbound::Inbound, next_id, BodyPart, Reply, State, BODY_LIMIT, HEADER_LIMIT,
+    LISTENERS,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bytes::Bytes;
@@ -12,7 +13,11 @@ use http::{
 use std::cell::RefCell;
 use std::ffi::{c_char, CStr, CString};
 use std::os::fd::IntoRawFd;
-use tokio::sync::{mpsc, oneshot, watch};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use tokio::sync::{mpsc, oneshot};
 
 #[repr(C)]
 pub struct VxResult {
@@ -23,10 +28,11 @@ pub type Handler = unsafe extern "C" fn(*const c_char) -> VxResult;
 
 extern "C" {
     fn vx_ok(text: *const c_char, n: usize) -> VxResult;
+    fn vx_http_blob(text: *const u8, n: usize) -> VxResult;
     fn vx_error(message: *const c_char) -> VxResult;
     fn vx_release(value: *const c_char);
-    fn vx_http_enter_handler();
-    fn vx_http_leave_handler();
+    pub(crate) fn vx_http_enter_handler();
+    pub(crate) fn vx_http_leave_handler();
     fn vx_http_upgrade_key(
         upgrade: *const c_char,
         connection: *const c_char,
@@ -57,22 +63,23 @@ pub fn result(r: Result<String, String>) -> VxResult {
 struct Context {
     id: String,
     parts: Parts,
-    body: Bytes,
-    trailers: HeaderMap,
+    body: Inbound,
+    peer: crate::Peer,
+    relay: Option<Arc<AtomicBool>>,
     response: Option<oneshot::Sender<Reply>>,
     chunks: Option<mpsc::Sender<BodyPart>>,
-    stop: watch::Sender<bool>,
+    state: Arc<State>,
 }
 thread_local! { static CURRENT:RefCell<Option<Context>>=const { RefCell::new(None) }; }
 pub fn in_handler() -> bool {
-    CURRENT.with(|c| c.borrow().is_some())
+    crate::handoff::in_callback_thread() || CURRENT.with(|c| c.borrow().is_some())
 }
 
 pub fn handle(
-    state: &State,
+    state: &Arc<State>,
     parts: Parts,
-    body: Bytes,
-    trailers: HeaderMap,
+    body: Inbound,
+    peer: crate::Peer,
     response: oneshot::Sender<Reply>,
 ) {
     let id = next_id('r');
@@ -82,10 +89,11 @@ pub fn handle(
             id,
             parts,
             body,
-            trailers,
+            peer,
+            relay: None,
             response: Some(response),
             chunks: None,
-            stop: state.stop.clone(),
+            state: state.clone(),
         }))
     });
     // Reference-counted strings are created and released on the same thread.
@@ -99,7 +107,20 @@ pub fn handle(
         vx_release(req.error);
         vx_http_leave_handler();
     }
-    CURRENT.with(|c| c.take());
+    if let Some(mut c) = CURRENT.with(|c| c.take()) {
+        // A propagated input error still has an HTTP meaning. Avoid exposing a
+        // handler's private error string when no explicit response was sent.
+        if let Some(tx) = c.response.take() {
+            let mut reply =
+                Reply::error(c.body.failure.unwrap_or(StatusCode::INTERNAL_SERVER_ERROR));
+            if !c.body.done() && matches!(c.parts.version, Version::HTTP_10 | Version::HTTP_11) {
+                reply
+                    .headers
+                    .insert(header::CONNECTION, HeaderValue::from_static("close"));
+            }
+            let _ = tx.send(reply);
+        }
+    }
 }
 
 fn fields(h: &HeaderMap) -> VxResult {
@@ -125,9 +146,12 @@ pub unsafe extern "C" fn vx_transport_read(
     if id.starts_with("@l") {
         return LISTENERS.with(|v| {
             let mut list = v.borrow_mut();
-            let Some(server) = list.get(id) else {
+            let Some(server) = list.get_mut(id) else {
                 return error("unknown or closed HTTP listener");
             };
+            if let Some(key) = op.strip_prefix("set-") {
+                return result(server.configure(key, arg));
+            }
             match op {
                 "port" => ok(server.port.to_string().as_bytes()),
                 "shutdown" => {
@@ -139,13 +163,28 @@ pub unsafe extern "C" fn vx_transport_read(
         });
     }
     CURRENT.with(|cell| {
-        let request = cell.borrow();
-        let Some(c) = request.as_ref().filter(|c| c.id == id) else {
+        let mut request = cell.borrow_mut();
+        let Some(c) = request.as_mut().filter(|c| c.id == id) else {
             return error("expired HTTP request");
         };
-        if op == "shutdown" {
-            c.stop.send_replace(true);
-            return ok(b"");
+        match op {
+            "shutdown" => {
+                c.state.stop.send_replace(true);
+                return ok(b"");
+            }
+            "metrics" => return ok(c.state.snapshot().as_bytes()),
+            "peer" => return ok(c.peer.ip.to_string().as_bytes()),
+            "trace" => return ok(c.id.as_bytes()),
+            "clientCertificate" => {
+                return vx_http_blob(c.peer.certificate.as_ptr(), c.peer.certificate.len())
+            }
+            "set-reloadTLS" => {
+                return match c.state.tls.get() {
+                    Some(tls) if !*c.state.stop.borrow() => result(tls.reload(c.state.limits)),
+                    _ => error("expected a running TLS listener"),
+                }
+            }
+            _ => (),
         }
         if c.response.is_none() && c.chunks.is_none() {
             return error("HTTP request already answered");
@@ -174,9 +213,27 @@ pub unsafe extern "C" fn vx_transport_read(
                 Err(_) => error("invalid HTTP header name"),
             },
             "headers" => fields(&c.parts.headers),
-            "trailers" => fields(&c.trailers),
-            "body" => ok(&c.body),
-            "body64" => ok(STANDARD.encode(&c.body).as_bytes()),
+            "trailers" if c.body.done() => fields(&c.body.trailers),
+            "trailers" => error("read the HTTP body to EOF before accessing trailers"),
+            "body" | "body64" | "bodyChunk" | "bodyBytes" => {
+                let prior = c.body.failure;
+                match c.body.take(op == "bodyChunk") {
+                    Ok(bytes) => match op {
+                        "body" => ok(&bytes),
+                        "body64" => ok(STANDARD.encode(&bytes).as_bytes()),
+                        _ => vx_http_blob(bytes.as_ptr(), bytes.len()),
+                    },
+                    Err(e) => {
+                        if let (None, Some(status)) = (prior, c.body.failure) {
+                            c.state.metrics.reject(status);
+                            // An interrupted duplex stream must never send a
+                            // successful end marker or a second set of headers.
+                            c.chunks = None;
+                        }
+                        error(e)
+                    }
+                }
+            }
             _ => error("unsupported HTTP request operation"),
         }
     })
@@ -219,7 +276,13 @@ impl Context {
         if stream && (self.parts.method == Method::HEAD || self.parts.version == Version::HTTP_10) {
             return Err("cannot stream this response");
         }
+        if self.body.failure.is_some() && code < 400 {
+            return Err("cannot send a successful response after a body read error");
+        }
         let mut headers = output_fields(raw)?;
+        if !self.body.done() && matches!(self.parts.version, Version::HTTP_10 | Version::HTTP_11) {
+            headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
+        }
         if !stream && !matches!(code, 204 | 304) {
             headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
         }
@@ -227,15 +290,24 @@ impl Context {
             .response
             .take()
             .ok_or("HTTP response already started")?;
-        let (send, body) = mpsc::channel(2);
+        // Publish empty replies with their terminator already present.
+        let (send, body) = if !stream && (len == 0 || self.parts.method == Method::HEAD) {
+            (None, crate::empty_body())
+        } else {
+            let (send, body) = mpsc::channel(2);
+            (Some(send), body)
+        };
         tx.send(Reply {
             status,
             headers,
             body,
             upgrade: None,
         })
-        .map_err(|_| "HTTP client disconnected")?;
-        self.chunks = Some(send);
+        .map_err(|_| {
+            self.state.metrics.errors.fetch_add(1, Ordering::Relaxed);
+            "HTTP client disconnected"
+        })?;
+        self.chunks = send;
         Ok(())
     }
 
@@ -248,30 +320,41 @@ impl Context {
                 // A stream can stop making progress even while other streams
                 // keep its connection active. Bound the worker wait as well.
                 match tokio::runtime::Handle::current().block_on(async {
-                    tokio::time::timeout(std::time::Duration::from_secs(10), out.send(part)).await
+                    tokio::time::timeout(self.state.limits.write, out.send(part)).await
                 }) {
                     Ok(Ok(())) => return Ok(()),
                     Ok(Err(_)) => "HTTP client disconnected",
-                    Err(_) => "HTTP response write timed out",
+                    Err(_) => {
+                        self.state.metrics.timeouts.fetch_add(1, Ordering::Relaxed);
+                        "HTTP response write timed out"
+                    }
                 }
             }
         };
         self.chunks = None;
+        self.state.metrics.errors.fetch_add(1, Ordering::Relaxed);
         Err(reason)
     }
 
-    fn send(&mut self, data: &[u8]) -> Result<(), &'static str> {
+    fn send(&mut self, data: &[u8], complete: bool) -> Result<(), &'static str> {
         if self.chunks.is_none() {
             return Err("HTTP stream is not active");
         }
-        for chunk in data.chunks(65536) {
-            self.enqueue(BodyPart::Data(Bytes::copy_from_slice(chunk)))?;
+        let mut chunks = data.chunks(65536);
+        while let Some(chunk) = chunks.next() {
+            let bytes = Bytes::copy_from_slice(chunk);
+            if complete && chunks.len() == 0 {
+                self.enqueue(BodyPart::End(bytes))?;
+                self.chunks = None;
+            } else {
+                self.enqueue(BodyPart::Data(bytes))?;
+            }
         }
         Ok(())
     }
 
     fn finish(&mut self) -> Result<(), &'static str> {
-        self.enqueue(BodyPart::End)?;
+        self.enqueue(BodyPart::End(Bytes::new()))?;
         self.chunks = None;
         Ok(())
     }
@@ -286,15 +369,22 @@ impl Context {
         match op {
             "respond" => {
                 self.begin(code, headers, false, data.len())?;
-                if self.parts.method == Method::HEAD || matches!(code, 204 | 205 | 304) {
-                    self.chunks = None;
-                } else {
-                    self.send(data)?;
-                    self.finish()?;
+                if self.chunks.is_some() {
+                    self.send(data, true)?;
                 }
             }
+            "headLength" => {
+                if self.parts.method != Method::HEAD || !data.iter().all(u8::is_ascii_digit) {
+                    return Err("expected HEAD and a decimal content length");
+                }
+                let length = std::str::from_utf8(data)
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or("invalid HEAD content length")?;
+                self.begin(code, headers, false, length)?;
+            }
             "start" => self.begin(code, headers, true, 0)?,
-            "chunk" => self.send(data)?,
+            "chunk" => self.send(data, false)?,
             "finish" => self.finish()?,
             _ => return Err("unknown HTTP response operation"),
         }
@@ -331,8 +421,8 @@ pub unsafe extern "C" fn vx_transport_write(
     })
 }
 
-fn upgrade(c: &mut Context) -> Option<i32> {
-    if c.parts.version != Version::HTTP_11 || c.parts.method != Method::GET || !c.body.is_empty() {
+fn upgrade(c: &mut Context, protocol: &str, deflate: u64) -> Option<i32> {
+    if c.parts.version != Version::HTTP_11 || c.parts.method != Method::GET || !c.body.empty() {
         return None;
     }
     let headers = &c.parts.headers;
@@ -368,29 +458,65 @@ fn upgrade(c: &mut Context) -> Option<i32> {
         header::SEC_WEBSOCKET_ACCEPT,
         HeaderValue::from_bytes(&accept[..28]).ok()?,
     );
+    if !protocol.is_empty() {
+        headers.insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_str(protocol).ok()?,
+        );
+    }
+    if deflate == 1 {
+        headers.insert(
+            header::SEC_WEBSOCKET_EXTENSIONS,
+            HeaderValue::from_static(
+                "permessage-deflate; server_no_context_takeover; client_no_context_takeover",
+            ),
+        );
+    }
     // Hyper owns all network and TLS state. Hand the existing frame codec
     // a local endpoint. Neither side can access the other's stream object.
     let (client, relay) = tokio::net::UnixStream::pair().ok()?;
     let local = client.into_std().ok()?;
+    let detached = Arc::new(AtomicBool::new(false));
     c.response
         .take()?
         .send(Reply {
             status: StatusCode::SWITCHING_PROTOCOLS,
             headers,
             body: crate::empty_body(),
-            upgrade: Some(relay),
+            upgrade: Some((relay, detached.clone())),
         })
         .ok()?;
+    c.relay = Some(detached);
     Some(local.into_raw_fd())
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn vx_transport_upgrade(key: *const c_char) -> i32 {
+pub unsafe extern "C" fn vx_transport_upgrade(
+    key: *const c_char,
+    protocol: *const c_char,
+    deflate: u64,
+) -> i32 {
     CURRENT.with(|cell| {
         cell.borrow_mut()
             .as_mut()
             .filter(|c| c.id == input(key))
-            .and_then(upgrade)
+            .and_then(|c| upgrade(c, input(protocol), deflate))
             .unwrap_or(-1)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vx_transport_handoff(
+    payload: *mut std::ffi::c_void,
+    handler: Handler,
+) -> i32 {
+    CURRENT.with(|cell| {
+        let request = cell.borrow();
+        let Some(c) = request.as_ref() else { return 0 };
+        let Some(relay) = &c.relay else { return 0 };
+        if *c.state.stop.borrow() {
+            return 0;
+        }
+        i32::from(c.state.hub.offer(payload, handler, relay))
     })
 }

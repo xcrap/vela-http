@@ -342,6 +342,8 @@ fail: {
 #include "headers.c"
 #include "transfer.c"
 #include "server.c"
+#include "assets.c"
+#include "compression.c"
 #include "websocket.c"
 #include "client.c"
 #include "handlers.c"

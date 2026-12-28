@@ -45,7 +45,7 @@ fn send(q: Request) -> Result {
 }
 
 fn sendBinary(q: Request) -> Result {
-    return wait(queue(q.method, q.url, q.headers, q.body, q.kind, "binary " + q.options, q.session, q.output)?)
+    return wait(submitBinary(q)?)
 }
 
 fn stream(q: Request) -> Result {

@@ -2,27 +2,26 @@
 // queue, validation, body budget and shutdown signal are shared with HTTP/2.
 use std::{net::UdpSocket, sync::Arc, time::Duration};
 
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::Bytes;
 use h3::{
-    error::{Code, StreamError},
+    error::Code,
     server::{RequestResolver, RequestStream},
 };
-use http::{header, HeaderMap, Method, Response, StatusCode};
+use http::{header, Method, Response, StatusCode};
 use quinn::{crypto::rustls::QuicServerConfig, Endpoint, Incoming, ServerConfig, TransportConfig};
 use tokio::{
     task::JoinSet,
     time::{timeout, timeout_at, Instant},
 };
 
-use crate::{BodyPart, Reply, State, BODY_LIMIT, HEADER_LIMIT};
+use crate::{inbound::Source, BodyPart, Limits, Reply, State};
+use std::sync::atomic::Ordering;
 
-const READ: Duration = Duration::from_secs(5);
-const WRITE: Duration = Duration::from_secs(10);
 const DRAIN: Duration = Duration::from_secs(3);
-type Stream = RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
+type Stream = RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
 type Resolver = RequestResolver<h3_quinn::Connection, Bytes>;
 
-pub fn endpoint(socket: UdpSocket, mut tls: rustls::ServerConfig) -> Result<Endpoint, String> {
+pub fn config(mut tls: rustls::ServerConfig, limits: Limits) -> Result<ServerConfig, String> {
     // The caller supplies the same certificate and provider as the
     // TCP listener. QUIC negotiates TLS 1.3 only. Never replay early requests.
     tls.alpn_protocols = vec![b"h3".to_vec()];
@@ -36,12 +35,23 @@ pub fn endpoint(socket: UdpSocket, mut tls: rustls::ServerConfig) -> Result<Endp
         .receive_window((1024u32 * 1024).into())
         .send_window(1024 * 1024)
         .datagram_receive_buffer_size(None)
-        .max_idle_timeout(Some(quinn::VarInt::from_u32(30_000).into()));
+        .max_idle_timeout(Some(
+            quinn::VarInt::from_u32(limits.idle.as_millis() as u32).into(),
+        ));
     let mut config = ServerConfig::with_crypto(Arc::new(crypto));
     config
         .transport_config(Arc::new(transport))
-        .max_incoming(64)
+        .max_incoming(limits.connections)
         .incoming_buffer_size_total(1024 * 1024);
+    Ok(config)
+}
+
+pub fn endpoint(
+    socket: UdpSocket,
+    tls: rustls::ServerConfig,
+    limits: Limits,
+) -> Result<Endpoint, String> {
+    let config = config(tls, limits)?;
     socket.set_nonblocking(true).map_err(|e| e.to_string())?;
     Endpoint::new(
         Default::default(),
@@ -64,9 +74,11 @@ pub async fn serve(endpoint: Endpoint, state: Arc<State>) -> Result<(), String> 
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { break };
                 let Ok(permit) = state.connections.clone().try_acquire_owned() else {
+                    state.metrics.reject(StatusCode::SERVICE_UNAVAILABLE);
                     incoming.refuse();
                     continue;
                 };
+                state.metrics.accepted.fetch_add(1,Ordering::Relaxed);
                 let peer = state.clone();
                 peers.spawn(async move {
                     let _permit = permit;
@@ -92,7 +104,7 @@ async fn connection(incoming: Incoming, state: Arc<State>) {
         let conn = incoming.await.ok()?;
         let mut builder = h3::server::builder();
         builder
-            .max_field_section_size(HEADER_LIMIT as u64)
+            .max_field_section_size(state.limits.headers as u64)
             .max_buffered_extension_streams(0);
         let driver = builder
             .build::<_, Bytes>(h3_quinn::Connection::new(conn.clone()))
@@ -102,11 +114,24 @@ async fn connection(incoming: Incoming, state: Arc<State>) {
     };
     let (conn, mut driver) = tokio::select! {
         _ = &mut stopping => return,
-        outcome = timeout(READ, handshake) => match outcome {
+        outcome = timeout(state.limits.read, handshake) => match outcome {
             Ok(Some(pair)) => pair,
-            _ => return,
+            failure => { state.metrics.handshake_failure(failure.is_err()); return; },
         },
     };
+    let certificate = conn
+        .peer_identity()
+        .and_then(|identity| {
+            identity
+                .downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
+                .ok()
+        })
+        .and_then(|chain| {
+            chain
+                .first()
+                .map(|cert| Bytes::copy_from_slice(cert.as_ref()))
+        })
+        .unwrap_or_default();
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
@@ -114,7 +139,7 @@ async fn connection(incoming: Incoming, state: Arc<State>) {
             _ = &mut stopping => {
                 // GOAWAY identifies the first stream we won't serve. A zero
                 // offset here would include the last already accepted id.
-                let _ = timeout(READ, driver.shutdown(1)).await;
+                let _ = timeout(state.limits.read, driver.shutdown(1)).await;
                 break;
             }
             Some(_) = tasks.join_next() => {}
@@ -122,7 +147,8 @@ async fn connection(incoming: Incoming, state: Arc<State>) {
                 Ok(Some(resolver)) => {
                     // Resolve headers within the child so one partial request
                     // cannot block unrelated streams on the same connection.
-                    tasks.spawn(request(resolver, state.clone()));
+                    let peer = crate::Peer { ip: conn.remote_address().ip(), certificate: certificate.clone() };
+                    tasks.spawn(request(resolver, state.clone(),peer));
                 }
                 Ok(None) => break,
                 Err(_) => return,
@@ -135,31 +161,35 @@ async fn connection(incoming: Incoming, state: Arc<State>) {
     let _ = timeout(DRAIN, conn.closed()).await;
 }
 
-async fn request(resolver: Resolver, state: Arc<State>) {
-    let deadline = Instant::now() + READ;
-    let Ok(Ok((request, mut stream))) = timeout_at(deadline, resolver.resolve_request()).await
-    else {
-        return;
+async fn request(resolver: Resolver, state: Arc<State>, peer: crate::Peer) {
+    let deadline = Instant::now() + state.limits.read;
+    let (request, stream) = match timeout_at(deadline, resolver.resolve_request()).await {
+        Ok(Ok(pair)) => pair,
+        failure => {
+            state.metrics.handshake_failure(failure.is_err());
+            return;
+        }
     };
+    let (mut stream, input) = stream.split();
     let (parts, _) = request.into_parts();
     if parts.method == Method::CONNECT {
-        return reject(&mut stream, StatusCode::NOT_IMPLEMENTED).await;
+        return reject(&state, &mut stream, StatusCode::NOT_IMPLEMENTED).await;
     }
     let Ok(permit) = state.slots.clone().try_acquire_owned() else {
-        return reject(&mut stream, StatusCode::SERVICE_UNAVAILABLE).await;
+        return reject(&state, &mut stream, StatusCode::SERVICE_UNAVAILABLE).await;
     };
     if parts
         .headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
-        .is_some_and(|n| n > BODY_LIMIT as u64)
+        .is_some_and(|n| n > state.limits.body as u64)
     {
-        return reject(&mut stream, StatusCode::PAYLOAD_TOO_LARGE).await;
+        return reject(&state, &mut stream, StatusCode::PAYLOAD_TOO_LARGE).await;
     }
     let mut expects = parts.headers.get_all(header::EXPECT).iter();
     if let Some(expect) = expects.next() {
         if !expect.as_bytes().eq_ignore_ascii_case(b"100-continue") || expects.next().is_some() {
-            return reject(&mut stream, StatusCode::EXPECTATION_FAILED).await;
+            return reject(&state, &mut stream, StatusCode::EXPECTATION_FAILED).await;
         }
         let mut interim = Response::new(());
         *interim.status_mut() = StatusCode::CONTINUE;
@@ -170,56 +200,47 @@ async fn request(resolver: Resolver, state: Arc<State>) {
             return;
         }
     }
-    let (body, trailers) = match timeout_at(deadline, receive(&mut stream)).await {
-        Ok(Ok(Some(message))) => message,
-        Ok(Ok(None)) => return reject(&mut stream, StatusCode::PAYLOAD_TOO_LARGE).await,
-        Ok(Err(_)) => return,
-        Err(_) => return reject(&mut stream, StatusCode::REQUEST_TIMEOUT).await,
-    };
     let head = parts.method == Method::HEAD;
-    let reply = state.dispatch(parts, body, trailers, permit).await;
+    let reply = state
+        .dispatch(parts, Source::Quic(Box::new(input)), permit, peer)
+        .await;
     if reply.upgrade.is_some() || reply.status == StatusCode::SWITCHING_PROTOCOLS {
-        return reject(&mut stream, StatusCode::NOT_IMPLEMENTED).await;
+        return reject(&state, &mut stream, StatusCode::NOT_IMPLEMENTED).await;
     }
-    if respond(&mut stream, reply, head).await.is_err() {
+    if let Err(e) = respond(&mut stream, reply, head, state.limits.write).await {
+        state.metrics.errors.fetch_add(1, Ordering::Relaxed);
+        if e.is::<tokio::time::error::Elapsed>() {
+            state.metrics.timeouts.fetch_add(1, Ordering::Relaxed);
+        }
         stream.stop_stream(Code::H3_REQUEST_CANCELLED);
     }
 }
 
-// None indicates a body over the limit. Check every chunk before reserving
-// storage and consume all Buf segments, including noncontiguous ones.
-async fn receive(stream: &mut Stream) -> Result<Option<(Bytes, HeaderMap)>, StreamError> {
-    let mut body = BytesMut::new();
-    while let Some(chunk) = stream.recv_data().await? {
-        if chunk.remaining() > BODY_LIMIT - body.len() {
-            return Ok(None);
-        }
-        body.put(chunk);
-    }
-    let trailers = stream.recv_trailers().await?.unwrap_or_default();
-    Ok(Some((body.freeze(), trailers)))
-}
-
-async fn reject(stream: &mut Stream, status: StatusCode) {
+async fn reject(state: &State, stream: &mut Stream, status: StatusCode) {
+    state.metrics.reject(status);
     let mut response = Response::new(());
+    response.headers_mut().insert(
+        header::CONTENT_LENGTH,
+        header::HeaderValue::from_static("0"),
+    );
     *response.status_mut() = status;
-    let _ = timeout(WRITE, async {
+    let _ = timeout(state.limits.write, async {
         stream.send_response(response).await?;
         stream.finish().await
     })
     .await;
-    stream.stop_sending(Code::H3_NO_ERROR);
 }
 
 async fn respond(
     stream: &mut Stream,
     mut reply: Reply,
     head: bool,
+    write: Duration,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut response = Response::new(());
     *response.status_mut() = reply.status;
     *response.headers_mut() = reply.headers;
-    timeout(WRITE, stream.send_response(response)).await??;
+    timeout(write, stream.send_response(response)).await??;
     if !head
         && !matches!(
             reply.status,
@@ -228,12 +249,17 @@ async fn respond(
     {
         loop {
             match reply.body.recv().await {
-                Some(BodyPart::Data(data)) => timeout(WRITE, stream.send_data(data)).await??,
-                Some(BodyPart::End) => break,
+                Some(BodyPart::Data(data)) => timeout(write, stream.send_data(data)).await??,
+                Some(BodyPart::End(data)) => {
+                    if !data.is_empty() {
+                        timeout(write, stream.send_data(data)).await??;
+                    }
+                    break;
+                }
                 None => return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into()),
             }
         }
     }
-    timeout(WRITE, stream.finish()).await??;
+    timeout(write, stream.finish()).await??;
     Ok(())
 }

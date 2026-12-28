@@ -1,0 +1,157 @@
+// Header lists remain ordinary text. Scan the entire block even when the
+// requested name occurs first, including any fields after a duplicate.
+fn tokenByte(c: u64) -> bool {
+    if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+        return true
+    }
+    marks = "!#$%&'*+-.^_`|~"
+    for mark in marks {
+        if mark == c { return true }
+    }
+    return false
+}
+
+fn validName(name: string) -> bool {
+    if name.len == 0 { return false }
+    for c in name {
+        if !tokenByte(c) { return false }
+    }
+    return true
+}
+
+fn lowerByte(c: u64) -> u64 {
+    if c >= 'A' && c <= 'Z' { return c + 32 }
+    return c
+}
+
+// Combine repeated list fields in wire order only for callers that know
+// the field grammar. findHeader still returns the first matching value.
+fn scanFields(fields: string, name: string, combine: bool) -> Result {
+    combined = ""
+    i = 0
+    found = false
+    start = 0
+    stop = 0
+    while i < fields.len {
+        key = i
+        same = (combine || !found) && name.len > 0
+        while i < fields.len && fields[i] != ':' {
+            if !tokenByte(fields[i]) { return failure("invalid HTTP header") }
+            if same && (i - key >= name.len || lowerByte(fields[i]) != lowerByte(name[i - key])) {
+                same = false
+            }
+            i = i + 1
+        }
+        if i == key || i == fields.len { return failure("invalid HTTP header") }
+        same = same && i - key == name.len
+        i = i + 1
+        value = i
+        while i < fields.len && fields[i] != 13 {
+            c = fields[i]
+            if (c < 32 && c != 9) || c == 127 { return failure("invalid HTTP header") }
+            i = i + 1
+        }
+        if same {
+            if combine {
+                if found { combined = combined + "," }
+                combined = combined + trimField(fields, value, i)?
+            }
+            found = true
+            start = value
+            stop = i
+        }
+        if i < fields.len {
+            if i + 1 >= fields.len || fields[i + 1] != 10 { return failure("invalid HTTP header") }
+            i = i + 2
+        }
+    }
+    if combine { return success(combined) }
+    if name == "" { return success("") }
+    if !found { return failure("missing HTTP header") }
+    return trimField(fields, start, stop)
+}
+
+fn lookupField(fields: string, name: string) -> Result {
+    if fields.len > 65536 { return failure("HTTP headers exceed 64 KiB") }
+    return scanFields(fields, name, false)
+}
+
+fn listField(fields: string, name: string) -> Result {
+    return scanFields(fields, name, true)
+}
+
+fn findHeader(fields: string, name: string) -> Result {
+    if !validName(name) { return failure("invalid HTTP header name") }
+    return lookupField(fields, name)
+}
+
+fn addHeader(fields: string, name: string, value: string) -> Result {
+    lookupField(fields, "")?
+    if !validName(name) { return failure("invalid HTTP header") }
+    for c in value {
+        if (c < 32 && c != 9) || c == 127 { return failure("invalid HTTP header") }
+    }
+    divider = ""
+    if fields.len > 0 && fields[fields.len - 1] != 10 { divider = "\r\n" }
+    if fields.len + divider.len + name.len + 2 + value.len > 65536 {
+        return failure("HTTP headers exceed 64 KiB")
+    }
+    return success(fields + divider + name + ": " + value)
+}
+
+// URL-encoded fields are encoded byte by byte, including UTF-8. Size the
+// buffer first so neither expansion nor a previous field exceeds the bound.
+fn formPlain(c: u64) -> bool {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+        (c >= '0' && c <= '9') || c == '*' || c == '-' || c == '.' || c == '_' || c == ' '
+}
+
+fn formSize(value: string) -> u64 {
+    n = value.len
+    for c in value {
+        if !formPlain(c) { n = n + 2 }
+    }
+    return n
+}
+
+fn putForm(mut out: u8[], start: u64, value: string) -> u64 {
+    hex = "0123456789ABCDEF"
+    i = start
+    for c in value {
+        if c == ' ' {
+            out[i] = '+'
+            i = i + 1
+        } else if formPlain(c) {
+            out[i] = c
+            i = i + 1
+        } else {
+            out[i] = '%'
+            out[i + 1] = hex[c / 16]
+            out[i + 2] = hex[c % 16]
+            i = i + 3
+        }
+    }
+    return i
+}
+
+fn form(previous: string, name: string, value: string) -> Result {
+    limit = 16777216
+    if previous.len >= limit || name.len >= limit || value.len >= limit {
+        return failure("HTTP form exceeds 16 MiB")
+    }
+    start = previous.len
+    if start > 0 { start = start + 1 }
+    total = start + formSize(name) + 1 + formSize(value)
+    if total > limit { return failure("HTTP form exceeds 16 MiB") }
+    data = heap(total)
+    i = 0
+    for c in previous {
+        data[i] = c
+        i = i + 1
+    }
+    if start > 0 { data[i] = '&' }
+    end = putForm(mut data, start, name)
+    data[end] = '='
+    putForm(mut data, end + 1, value)
+    return bytesText(data)
+}

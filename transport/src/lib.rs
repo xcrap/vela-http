@@ -1,42 +1,59 @@
 // The async runtime owns protocol state. A worker only sees a request ID,
 // ordinary Vela strings and the existing http.respond / chunk API.
 mod bridge;
+mod config;
 mod dispatch;
 mod h3_server;
+mod handoff;
+mod inbound;
+mod metrics;
+mod signals;
 mod tcp;
 #[cfg(target_os = "linux")]
 mod tcp_linux;
+mod tls;
 
 use bridge::{input, result, Handler, VxResult};
 use bytes::Bytes;
+use config::Limits;
 use http::{HeaderMap, StatusCode};
-use rustls::{
-    pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
-    ServerConfig,
-};
+use rustls::ServerConfig;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_char;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
-use std::time::Duration;
+use std::sync::{OnceLock, RwLock};
+
 use tokio::sync::{mpsc, watch, Semaphore};
 
 const BODY_LIMIT: usize = 16 * 1024 * 1024;
 const HEADER_LIMIT: usize = 8192;
-const GRACE: Duration = Duration::from_secs(10);
 
 struct Listener {
+    files: Option<tls::Files>,
+    limits: Limits,
     tcp: TcpListener,
     port: u16,
     tls: Option<ServerConfig>,
     quic: Option<(UdpSocket, ServerConfig)>,
 }
 
+#[derive(Clone)]
+struct Peer {
+    ip: IpAddr,
+    certificate: Bytes,
+}
+
 struct State {
+    hub: handoff::Hub,
+    tls: OnceLock<tls::Live>,
+    metrics: metrics::Metrics,
+    limits: Limits,
+    worker_count: usize,
     connections: Arc<Semaphore>,
     slots: Arc<Semaphore>,
     workers: Arc<Semaphore>,
@@ -50,12 +67,14 @@ struct State {
 // without finishing the stream. Never report a truncated reply as complete.
 enum BodyPart {
     Data(Bytes),
-    End,
+    // A fixed response must mark its final bytes in the same queue item.
+    // HTTP/1 can discard the receiver once Content-Length is satisfied.
+    End(Bytes),
 }
 
 fn empty_body() -> mpsc::Receiver<BodyPart> {
     let (tx, rx) = mpsc::channel(1);
-    let _ = tx.try_send(BodyPart::End);
+    let _ = tx.try_send(BodyPart::End(Bytes::new()));
     rx
 }
 
@@ -63,7 +82,7 @@ struct Reply {
     status: StatusCode,
     headers: HeaderMap,
     body: mpsc::Receiver<BodyPart>,
-    upgrade: Option<tokio::net::UnixStream>,
+    upgrade: Option<(tokio::net::UnixStream, Arc<AtomicBool>)>,
 }
 
 thread_local! {
@@ -73,30 +92,6 @@ thread_local! {
 fn next_id(kind: char) -> String {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     format!("@{kind}{}", NEXT.fetch_add(1, Ordering::Relaxed))
-}
-
-fn credentials(cert: &str, key: &str) -> Result<(ServerConfig, ServerConfig), String> {
-    let chain = CertificateDer::pem_file_iter(cert)
-        .map_err(|e| format!("cannot open TLS certificate chain: {e}"))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("invalid TLS certificate: {e}"))?;
-    let key = PrivateKeyDer::from_pem_file(key)
-        .map_err(|e| format!("cannot read TLS private key: {e}"))?;
-    // Use the same explicit provider on TCP and QUIC and disable 0-RTT.
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let config = |versions: &[&'static rustls::SupportedProtocolVersion]| {
-        ServerConfig::builder_with_provider(provider.clone())
-            .with_protocol_versions(versions)
-            .map_err(|e| e.to_string())?
-            .with_no_client_auth()
-            .with_single_cert(chain.clone(), key.clone_key())
-            .map_err(|e| format!("invalid TLS certificate or mismatched private key: {e}"))
-    };
-    let mut tls = config(&[&rustls::version::TLS13, &rustls::version::TLS12])?;
-    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    tls.max_early_data_size = 0;
-    let quic = config(&[&rustls::version::TLS13])?;
-    Ok((tls, quic))
 }
 
 fn listen(address: &str, port: u64, files: Option<(&str, &str)>) -> Result<String, String> {
@@ -111,9 +106,12 @@ fn listen(address: &str, port: u64, files: Option<(&str, &str)>) -> Result<Strin
         s => s.parse().map_err(|_| "expected a numeric listen address")?,
     };
     let port = u16::try_from(port).map_err(|_| "HTTP port must be in 0..65535")?;
-    let pair = files
-        .map(|(cert, key)| credentials(cert, key))
-        .transpose()?;
+    let files = files.map(|(cert, key)| tls::Files {
+        cert: cert.to_owned(),
+        key: key.to_owned(),
+        ca: None,
+    });
+    let pair = files.as_ref().map(tls::Files::load).transpose()?;
     // Bind both sockets before returning. If UDP fails, drop TCP as well.
     // Retry an ephemeral selection when its UDP port is independently busy.
     let mut attempts = if port == 0 { 8 } else { 1 };
@@ -137,6 +135,8 @@ fn listen(address: &str, port: u64, files: Option<(&str, &str)>) -> Result<Strin
             None => (None, None),
         };
         break Listener {
+            files,
+            limits: Limits::default(),
             tcp,
             port: addr.port(),
             tls,
@@ -156,11 +156,21 @@ impl State {
 
     async fn serve(self: Arc<Self>, listener: Listener) -> Result<(), String> {
         let tcp = tokio::net::TcpListener::from_std(listener.tcp).map_err(|e| e.to_string())?;
-        let endpoint = listener
-            .quic
-            .map(|(s, tls)| h3_server::endpoint(s, tls))
-            .transpose()?;
-        let streams = tcp::serve(tcp, listener.tls, self.clone());
+        let endpoint = if let (Some((udp, config)), Some(tcp), Some(files)) =
+            (listener.quic, listener.tls, listener.files)
+        {
+            let quic = h3_server::endpoint(udp, config, self.limits)?;
+            let live = tls::Live {
+                files,
+                tcp: RwLock::new(tokio_rustls::TlsAcceptor::from(Arc::new(tcp))),
+                quic: quic.clone(),
+            };
+            self.tls.set(live).map_err(|_| "duplicate TLS setup")?;
+            Some(quic)
+        } else {
+            None
+        };
+        let streams = tcp::serve(tcp, self.clone());
         let datagrams = async {
             if let Some(ep) = endpoint {
                 h3_server::serve(ep, self.clone()).await?;
@@ -172,11 +182,27 @@ impl State {
             Ok(())
         };
         tokio::pin!(drivers);
+        let signals = if self.limits.signals {
+            Some(signals::Signals::install()?)
+        } else {
+            None
+        };
+        let termination = async {
+            if let Some(signals) = &signals {
+                signals.wait().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
         tokio::select! {
-            result = &mut drivers => result,
-            _ = self.stopping() => tokio::time::timeout(GRACE, drivers).await
-                .map_err(|_| "HTTP shutdown deadline exceeded".to_string())?,
+            result = &mut drivers => return result,
+            _ = self.stopping() => (),
+            _ = termination => { self.stop.send_replace(true); }
         }
+        self.hub.close();
+        tokio::time::timeout(self.limits.grace, drivers)
+            .await
+            .map_err(|_| "HTTP shutdown deadline exceeded".to_string())?
     }
 }
 
@@ -197,7 +223,12 @@ fn run(id: &str, workers: u64, limit: u64, handler: Handler) -> Result<String, S
     };
     let n = workers as usize;
     let state = Arc::new(State {
-        connections: Arc::new(Semaphore::new(64)),
+        hub: handoff::Hub::new(),
+        tls: OnceLock::new(),
+        metrics: metrics::Metrics::default(),
+        limits: listener.limits,
+        worker_count: n,
+        connections: Arc::new(Semaphore::new(listener.limits.connections)),
         slots: Arc::new(Semaphore::new((2 * n).clamp(4, 32))),
         workers: Arc::new(Semaphore::new(n)),
         stop: watch::channel(false).0,
@@ -212,7 +243,9 @@ fn run(id: &str, workers: u64, limit: u64, handler: Handler) -> Result<String, S
         .enable_all()
         .build()
         .map_err(|e| format!("HTTP worker setup: {e}"))?;
-    runtime.block_on(state.serve(listener))?;
+    let result = runtime.block_on(state.clone().serve(listener));
+    state.hub.join()?;
+    result?;
     Ok(String::new())
 }
 

@@ -1,18 +1,27 @@
 # Vela HTTP
 
+[Website](https://xcrap.github.io/vela/http/) · [Documentation](https://xcrap.github.io/vela/http/docs/) · [Runnable examples](examples/)
+
 `import http` provides a native HTTP client, HTTP/1, HTTP/2 and HTTP/3
 servers, TLS and WebSockets on Apple Silicon and [Linux ARM64](../../docs/linux.md).
-The [Vela module](src/http.vel)
-defines request and response records. Outgoing requests use system libcurl.
+The [public module](src/http.vel) uses Vela for the API, field validation,
+form encoding, content negotiation, file and cache policy, event formatting
+and access logs. The native runtime handles sockets and file descriptors.
+Outgoing requests use libcurl. Concurrent servers link the
+[optional Rust transport](CONCURRENT.md#building-the-native-transport) for
+TLS, HTTP/2, HTTP/3 and dispatch. Direct HTTP/1 programs omit this archive.
 
-- [File transfers and forms](TRANSFERS.md) covers URL encoding, multipart
-  uploads and atomic binary downloads.
+- [File transfers and forms](TRANSFERS.md) covers raw bytes, resumable
+  downloads, multipart uploads, proxies, TLS identities and protocol selection.
 - [Concurrent servers](CONCURRENT.md) covers TLS, HTTP/2, HTTP/3, parallel
-  handlers, streaming and graceful shutdown. See [secure.vel](examples/secure.vel).
+  handlers, streaming uploads, mutual TLS, rotation, metrics and shutdown.
+  See [secure.vel](examples/secure.vel).
 - [Direct HTTP/1 server](SERVER.md) covers manual dispatch, connection limits,
   keep-alive, chunked requests, trailers and streaming responses.
-- [WebSockets](WEBSOCKET.md) covers client connections, server upgrades,
-  text, binary frames, ping and close.
+- [Content and logs](CONTENT.md) covers static files, ranges, caching,
+  gzip, Brotli, Zstandard, server-sent events and JSON access logs.
+- [WebSockets](WEBSOCKET.md) covers upgrades, subprotocols, compression,
+  binary frames, polling, queued writes and long-lived socket handoff.
 
 ## Try it locally
 
@@ -54,12 +63,12 @@ unchecked user-supplied URL to it.
 
 | Request field | Meaning |
 | --- | --- |
-| `method` | Case-sensitive method token up to 32 bytes, including GET, HEAD, POST, PUT, PATCH, DELETE and OPTIONS. CONNECT is unsupported. |
+| `method` | Case-sensitive method token up to 32 bytes, including GET, HEAD, POST, PUT, PATCH, DELETE and OPTIONS. Use `http.proxy` for a CONNECT tunnel. |
 | `url` | Explicit HTTP or HTTPS URL, up to 64 KiB. Use `http.form` to build query parameters. |
 | `headers` | CRLF-separated request fields. Empty by default. |
 | `kind` | `"text"` by default, or `"json"`, `"form"`, `"base64"`, `"multipart"` or `"upload"`. |
 | `body` | The data to send, a multipart description or a trusted upload path. HEAD takes no body. |
-| `options` | Use `http.options` for timeouts, redirects and retries. |
+| `options` | Start with `http.options` and add protocol, proxy, CA, identity or resume settings. |
 | `session` | Optional in-memory cookie session ID. |
 | `output` | Optional path for an atomic download, published by a successful wait on a 2xx response. |
 
@@ -71,6 +80,9 @@ to obtain a record with numeric `status`, ordered `headers` and `body`.
 The opaque response text owns the data. No handle needs closing. The
 individual accessors `http.statusCode(raw)`, `http.responseHeaders(raw)`
 and `http.responseBody(raw)` avoid extracting fields you do not need.
+Read the negotiated version with `http.responseVersion(raw)`. Use
+[`http.version`](TRANSFERS.md#select-a-protocol-proxy-and-tls-identity)
+to require a specific version supported by the linked libcurl.
 
 Use `q.kind = "json"` with a complete JSON document in `q.body`. The
 client checks it before sending. `http.postJson(url, document)` is the POST
@@ -90,8 +102,10 @@ excluded from the final list.
 Ordinary responses are transparently decompressed when supported by
 libcurl. The original headers describe the encoded transfer. Buffered
 request and response bodies each allow 16 MiB. Text must be NUL-free UTF-8.
-For arbitrary bytes, use `http.sendBinary(q)` to receive the body as padded
-base64. Use `http.encodeBytes(buffer)?` with `q.kind = "base64"` to send
+Use [`http.sendBytes(q)?`](TRANSFERS.md#send-and-receive-bytes) for
+a response with a raw `Blob` body, or queue `http.submitBytes(q, data)?`
+to send a buffer and `http.collectBytes(id)?` to collect the response.
+For a text representation, `http.sendBinary(q)` returns padded base64. Use `http.encodeBytes(buffer)?` with `q.kind = "base64"` to send
 binary data. `http.decodeInto(encoded, mut buffer)?` returns the number of
 bytes written as decimal text. An invalid encoding or a short buffer leaves
 the destination unchanged. `http.encode(text)?` and `http.decode(encoded)?`
@@ -160,18 +174,19 @@ fn main() {
     id = http.stream(q)?
     head = http.response(http.streamHead(id)?)
     print(head.status)
-    part = http.readChunk(id)?
-    while part != "" {
-        data = heap(part.len)
-        print(http.decodeInto(part, mut data)?)
-        part = http.readChunk(id)?
+    data = heap(8192)
+    count = http.readInto(id, mut data)?
+    while count > 0 {
+        print(count)
+        count = http.readInto(id, mut data)?
     }
     http.wait(id)?
 }
 ```
 
-Each chunk is independently base64 encoded. Decode before combining bytes.
-A UTF-8 character may span chunks. A stream preserves content encoding,
+Only the first `count` bytes belong to each read. Zero indicates EOF.
+The alternative `http.readChunk(id)?` returns independently encoded base64
+chunks. Decode each before combining bytes. A UTF-8 character may span chunks. A stream preserves content encoding,
 allows up to 1 GiB of data and stages up to 64 KiB in the Vela adapter.
 libcurl and the operating system may buffer more. Streams require no file
 destination and zero redirects and retries. `streamHead` reads metadata
@@ -237,7 +252,7 @@ Run `./vela test` from the repository root for the integrated suite. For
 just this package use the following loopback checks.
 
 ```sh
-for suite in http client transfer server websocket modern; do
+for suite in http client client_ops transfer server direct_ops content websocket ws_ops modern concurrent_ops interop; do
     python3 "packages/vela-http/tests/$suite.py" || exit 1
 done
 ```

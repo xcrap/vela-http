@@ -2,6 +2,12 @@
 // or a pointer to a Vela program. All registry changes run on the caller.
 #include <stdatomic.h>
 
+// Only return this pair to a checked Blob result. Unlike text, it owns
+// arbitrary bytes and never validates UTF-8 or scans for a terminator.
+vx_result vx_http_blob(const void *src, size_t length) {
+    return (vx_result){length ? vx_copy(src, length) : VX_EMPTY, VX_EMPTY};
+}
+
 static uint64_t http_new_id(void) {
 #ifdef VX_service
     static _Atomic uint64_t next;
@@ -125,4 +131,10 @@ vx_result vx_http_decode_into(const char *text, uint8_t *dest, uint64_t capacity
     if (n) memcpy(dest, data, n);
     free(data);
     return http_number(n);
+}
+
+uint64_t vx_http_clock_millis(void) { return (uint64_t)now_ms(); }
+
+vx_result vx_http_bytes_text(const uint8_t *input, size_t length) {
+    return vx_ok(length ? (const char *)input : "", length);
 }
