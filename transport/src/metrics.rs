@@ -30,17 +30,16 @@ impl Metrics {
 }
 
 impl State {
-    pub fn snapshot(&self) -> String {
+    pub fn snapshot(&self) -> [u64; 7] {
         let metrics = &self.metrics;
-        format!(
-            r#"{{"connections":{},"accepted":{},"requests":{},"active":{},"rejected":{},"timeouts":{},"errors":{}}}"#,
-            self.limits.connections - self.connections.available_permits(),
+        [
+            (self.limits.connections - self.connections.available_permits()) as u64,
             metrics.accepted.load(Relaxed),
             metrics.requests.load(Relaxed),
-            self.worker_count - self.workers.available_permits(),
+            (self.worker_count - self.workers.available_permits()) as u64,
             metrics.rejected.load(Relaxed),
             metrics.timeouts.load(Relaxed),
             metrics.errors.load(Relaxed),
-        )
+        ]
     }
 }

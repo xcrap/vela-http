@@ -44,6 +44,7 @@ fn main() {
     http.writeTimeout(server, 5000)?
     http.idleTimeout(server, 2000)?
     if arg(2) == "stream" {
+        http.maxHeaders(server, 65536)?
         http.streaming(server, true)?
         http.maxBody(server, 20000000)?
     } else {
@@ -256,6 +257,95 @@ fn main() {
             self.assertEqual(wire.count(b'200 OK'), 2)
             self.assertIn(b'5/X-End: yes', wire)
             self.assertTrue(wire.endswith(b'0/'))
+
+    def test_multiread_sections_and_pipelined_length(self):
+        # Each section spans at least four 16 KiB receive buffers. Keep the
+        # first trailer intact while the second one is still being assembled.
+        def padded(prefix, suffix):
+            return prefix + b'a' * (65536 - len(prefix) - len(suffix)) + suffix
+
+        head = padded(b'POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nX: ', b'\r\n\r\n')
+        size = padded(b'4;label="', b'"\r\n')
+        trailers = padded(b'X-First: yes\r\nX-Long: ', b'\r\n\r\n')
+        following = (b'POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n'
+                     b'Connection: close\r\n\r\nxyz')
+        with self.serve('stream'), self.connect() as c, c.makefile('rb') as stream:
+            c.sendall(head + size + b'a\0\r\n\r\n0\r\n' + trailers + following)
+            wire = stream.read()
+            self.assertEqual(wire.count(b'200 OK'), 2)
+            self.assertIn(b'4/' + trailers[:-4], wire)
+            self.assertTrue(wire.endswith(b'3/'))
+
+    def test_fragment_and_deadline_policy(self):
+        # Feed exact split points without depending on OS packet boundaries.
+        source = self.root / 'fragments.vel'
+        source.write_text(r"""
+import http
+fn main() {
+    head = http.textBytes("GET / HTTP/1.1\r\nHost: x\r\n\r\n")?
+    for i in 1..head.len {
+        flow = array(20)
+        flow[7] = head.len
+        prefix = snapshot(head, 0, i)?
+        suffix = snapshot(head, i, head.len - i)?
+        if http.wireInput(prefix, mut flow) != 3 || flow[11] != i || flow[14] != 408 {
+            fail("partial head")
+        }
+        if http.wireInput(suffix, mut flow) != 4 || flow[12] != i || flow[11] != head.len - i {
+            fail("split head")
+        }
+    }
+
+    short = array(20)
+    short[7] = 8192
+    crEnd = http.textBytes("GET / HTTP/1.1\r")?
+    bare = http.textBytes("X")?
+    if http.wireInput(crEnd, mut short) != 3 { fail("CR can be split") }
+    if http.wireInput(bare, mut short) != 400 { fail("bare CR") }
+
+    largeHead = array(414)
+    largeReply = array(10)
+    largeControl = array(2)
+    dest = bytes(160)
+    if http.directPolicy(head, mut largeHead, 0) != 400 { fail("head state width") }
+    if http.directPolicy(head, mut largeReply, 3) != 400 { fail("reply state width") }
+    if http.directWrite(head, mut dest, largeControl, 1) != 0 { fail("control state width") }
+    if http.directWrite(head, mut dest, largeControl, 2) != 0 { fail("chunk state width") }
+
+    flow = array(20)
+    flow[0] = 4
+    flow[6] = 1048574
+    flow[7] = 8192
+    cr = http.textBytes("\r")?
+    lf = http.textBytes("\n")?
+    if http.wireInput(cr, mut flow) != 5 || flow[0] != 4 { fail("partial CRLF") }
+    if http.wireInput(lf, mut flow) != 5 || flow[0] != 2 { fail("complete CRLF") }
+    if http.wireInput(cr, mut flow) != 413 { fail("metadata budget") }
+    flow[3] = 65535
+    flow[8] = 1048576
+    hex = http.textBytes("A")?
+    if http.wireSize(hex, mut flow) != 0 || flow[1] != 10 { fail("last allowed chunk") }
+    if http.wireSize(hex, mut flow) != 413 { fail("chunk count") }
+
+    state = array(6)
+    state[0] = 1
+    state[4] = 100
+    state[5] = 500
+    if http.wireRestart(mut state) != 100 || state[0] != 0 { fail("new connection") }
+    state[0] = 1
+    state[1] = 1
+    state[2] = 1
+    if http.wireRestart(mut state) != 500 || state[0] != 100 { fail("idle deadline") }
+    state[0] = 1
+    state[3] = 4
+    if http.wireRestart(mut state) != 100 || state[0] != 0 { fail("pipelined deadline") }
+    if http.wireRestart(mut state) != 0 { fail("failed reply reused") }
+    state[0] = 1
+    state[1] = 0
+    if http.wireRestart(mut state) != 0 { fail("reused after close") }
+}
+""")
+        subprocess.run([ROOT / 'vela', 'run', source], check=True, timeout=60)
 
     def test_large_and_rejected_streams(self):
         with self.serve('stream'):

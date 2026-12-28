@@ -70,6 +70,58 @@ fn selectEncoding(accept: string) -> Result {
     return success(choice)
 }
 
+// The same settings apply whether the caller keeps the output buffer or
+// requests an owned Blob. Providers can modify the destination on failure.
+fn compressInto(coding: string, input: u8[], mut output: u8[]) -> Result<u64> {
+    if input.len > 16_777_216 { return failure("HTTP compression input exceeds 16 MiB") }
+    if output.len == 0 || output.len > 16_777_216 {
+        return failure("expected a compression buffer of 1..16777216 bytes")
+    }
+    level = 5
+    if coding == "zstd" { level = 3 } else if coding == "br" { level = 4 } else if coding != "gzip" { return failure("HTTP codec unavailable") }
+    n = compressNative(coding, input, mut output, level)?
+    if n == 0 { return failure("HTTP compression failed or output buffer too small") }
+    return success(n)
+}
+
+fn compressBytes(coding: string, input: u8[]) -> Result<Blob> {
+    if input.len > 16_777_216 { return failure("HTTP compression input exceeds 16 MiB") }
+    capacity = input.len + input.len / 8 + 1024
+    if capacity > 16_777_216 { capacity = 16_777_216 }
+    output = heap(capacity)
+    n = compressInto(coding, input, mut output)?
+    return snapshot(output, 0, n)
+}
+
+// The encoded bytes differ from the original representation. A shared
+// validator may describe equivalent content, never byte-for-byte equality.
+fn encodedHeaders(fields: string, coding: string) -> Result {
+    headers = addHeader(fields, "Content-Encoding", coding)?
+    // addHeader validated the field syntax and line endings above.
+    i = 0
+    tag = 0
+    while i < headers.len {
+        start = i
+        while i < headers.len && headers[i] != ':' { i = i + 1 }
+        isTag = clientNamed(headers, start, i, "etag")
+        i = i + 1
+        if isTag {
+            if tag != 0 { return failure("duplicate HTTP ETag") }
+            while i < headers.len && (headers[i] == 9 || headers[i] == ' ') { i = i + 1 }
+            tag = i
+        }
+        while i < headers.len && headers[i] != 13 { i = i + 1 }
+        i = i + 2
+    }
+    if tag != 0 && tag < headers.len && headers[tag] == '"' {
+        before = slice(headers, 0, tag)?
+        after = slice(headers, tag, headers.len)?
+        if headers.len > 65534 { return failure("HTTP headers exceed 64 KiB") }
+        return success(before + "W/" + after)
+    }
+    return success(headers)
+}
+
 // Avoid compressing partial, already encoded or bodyless representations.
 fn respondCompressedBytes(req: string, status: u64, fields: string, bytes: u8[]) -> Result {
     encoded = findHeader(fields, "Content-Encoding")
@@ -84,8 +136,8 @@ fn respondCompressedBytes(req: string, status: u64, fields: string, bytes: u8[])
     coding = selectEncoding(offer)
     if !coding.ok { return respond(req, 406, "Vary: Accept-Encoding", "") }
     if coding.value == "identity" { return respondBytes(req, status, varied, bytes) }
+    headers = encodedHeaders(varied, coding.value)?
     packed = compressBytes(coding.value, bytes)?
-    headers = addHeader(varied, "Content-Encoding", coding.value)?
     return respondBytes(req, status, headers, packed)
 }
 

@@ -3,30 +3,37 @@
 // Each peer retains any pipelined bytes until its current reply completes.
 enum { HS_SERVERS = 8, HS_DEFAULT_PEERS = 64, HS_PEERS = 1024, HS_FIELDS = 100, HS_BUDGET = 64 * 1024 * 1024 };
 typedef uint64_t (*hs_policy)(const uint8_t *, uint64_t, uint64_t *, uint64_t, uint64_t);
-enum { HS_PARSE_HEAD, HS_PARSE_SIZE, HS_PARSE_TRAILER, HS_REPLY };
+enum { HS_PARSE_HEAD, HS_PARSE_SIZE, HS_PARSE_TRAILER, HS_REPLY, HS_INPUT, HS_RESTART };
+// direct.vel owns phase transitions. The native side stages or delivers a
+// checked span and resumes with the unconsumed suffix of the same input.
+enum { HS_BUFFER = 1, HS_DELIVER, HS_HEAD_PART, HS_HEAD_END, HS_SKIP,
+       HS_META_PART, HS_SIZE_END, HS_TRAILER_END };
+enum { HS_PHASE = 0, HS_REMAINING = 1, HS_RECEIVED = 2,
+       HS_HEADER_LIMIT = 7, HS_BODY_LIMIT, HS_STREAMING, HS_DISPATCH,
+       HS_TAKEN, HS_OFFSET, HS_LINE, HS_EXPIRED, HS_FIELD_COUNT, HS_SPAN,
+       HS_FLOW_WORDS = 20 };
+enum { HS_READY = 6 };
 typedef uint64_t (*hs_writer)(const uint8_t *, uint64_t, uint8_t *, uint64_t,
                               const uint64_t *, uint64_t, uint64_t);
 enum { HS_WRITE_REPLY, HS_WRITE_CONTROL, HS_WRITE_CHUNK };
 typedef struct { char *name, *value; } hs_field;
 typedef struct {
     uint64_t id;
-    enum { HS_HEAD, HS_LENGTH, HS_SIZE, HS_DATA, HS_CRLF, HS_TRAILERS, HS_READY } state;
+    uint64_t flow[HS_FLOW_WORDS];
     char *head, *method, *target;
     hs_field fields[HS_FIELDS];
     int count, trailers;
     char *metadata;
-    size_t max_headers, max_body, received;
-    size_t meta_len, line_start, meta_total;
     bool http11, keep, chunked, responding, is_head;
     char *body;
-    size_t used, capacity, remaining, chunk_count;
+    size_t used, capacity;
 } hs_message;
 typedef struct hs_peer {
     struct hs_peer **slot;
     struct hs_server *server;
     char address[INET6_ADDRSTRLEN];
     int fd;
-    int64_t deadline;
+    int64_t deadline, read_on_first;
     size_t requests, first, last;
     char input[16384];
     hs_message msg;
@@ -70,21 +77,31 @@ static hs_peer *hs_find_request(const char *key) {
     return NULL;
 }
 
-static void hs_clear(hs_peer *p) {
+static void hs_release_body(hs_peer *p) {
     hs_reserved -= p->msg.capacity;
     free(p->msg.body);
+}
+
+static bool hs_restart(hs_peer *p, bool sent) {
     hs_server *s = p->server;
+    uint64_t state[] = {sent, p->msg.keep, p->requests, p->last - p->first, s->read_ms, s->idle_ms};
+    uint64_t delay = s->policy((const uint8_t *)"", 0, state, 6, HS_RESTART);
+    if (!delay || delay > INT_MAX || state[0] > INT_MAX) return false;
+    hs_release_body(p);
     p->msg = (hs_message){
         .head = p->sections, .metadata = p->sections + s->max_headers + 1,
-        .max_headers = s->max_headers, .max_body = s->max_body
+        .flow = {[HS_HEADER_LIMIT] = s->max_headers, [HS_BODY_LIMIT] = s->max_body,
+                 [HS_STREAMING] = s->streaming}
     };
-    p->deadline = now_ms() + (p->requests && p->first == p->last ? s->idle_ms : s->read_ms);
+    p->deadline = now_ms() + (int64_t)delay;
+    p->read_on_first = (int64_t)state[0];
+    return true;
 }
 
 static void hs_drop(hs_peer *p) {
     if (p->fd >= 0) close(p->fd);
     *p->slot = NULL;
-    hs_clear(p);
+    hs_release_body(p);
     free(p);
 }
 
@@ -180,23 +197,31 @@ static bool hs_store_field(char *data, size_t length, const uint64_t *span, hs_f
 // Control replies are best effort. Never stall the listener writing to a bad peer.
 static bool hs_control(hs_peer *p, uint64_t status) {
     uint8_t block[160];
-    size_t n = p->server->writer((const uint8_t *)"", 0, block, sizeof block,
+    uint64_t n = p->server->writer((const uint8_t *)"", 0, block, sizeof block,
                                  &status, 1, HS_WRITE_CONTROL);
     return n && n <= sizeof block && http_send_bytes(p->fd, (const char *)block, n) == (ssize_t)n;
 }
 
-static int hs_parse_head(hs_peer *p) {
+// Narrow policy results only after checking the entire returned word.
+static int hs_policy_status(uint64_t status) {
+    if (!status) return 0;
+    return status >= 400 && status <= 599 ? (int)status : 400;
+}
+
+static int hs_parse_head(hs_peer *p, size_t length) {
     hs_message *m = &p->msg;
-    uint64_t words[11 + 4 * HS_FIELDS];
-    words[0] = m->max_body;
+    enum { tail = 11 + 4 * HS_FIELDS };
+    uint64_t words[tail + 2];
+    words[0] = p->server->max_body;
     words[1] = p->requests;
-    int status = (int)p->server->policy((const uint8_t *)m->head, m->used, words,
-                                       sizeof words / sizeof *words, HS_PARSE_HEAD);
-    if (status) return status;
-    if (words[0] >= words[1] || words[1] >= m->used || words[2] > HS_FIELDS) return 400;
+    words[tail] = p->server->streaming;
+    uint64_t status = p->server->policy((const uint8_t *)m->head, length, words,
+                                         sizeof words / sizeof *words, HS_PARSE_HEAD);
+    if (status) return hs_policy_status(status);
+    if (words[0] >= words[1] || words[1] >= length || words[2] > HS_FIELDS) return 400;
     if (words[8]) {
         struct in6_addr ip;
-        if (words[8] >= words[9] || words[9] >= m->used) return 400;
+        if (words[8] >= words[9] || words[9] >= length) return 400;
         char saved = m->head[words[9]];
         m->head[words[9]] = 0;
         int valid = inet_pton(AF_INET6, m->head + words[8], &ip);
@@ -208,14 +233,16 @@ static int hs_parse_head(hs_peer *p) {
     m->head[words[0]] = m->head[words[1]] = 0;
     m->count = (int)words[2];
     for (int i = 0; i < m->count; ++i)
-        if (!hs_store_field(m->head, m->used, words + 11 + i * 4, &m->fields[i])) return 400;
+        if (!hs_store_field(m->head, length, words + 11 + i * 4, &m->fields[i])) return 400;
     ++p->requests;
     m->http11 = words[3];
     m->keep = words[4];
-    m->remaining = words[5];
+    m->flow[HS_REMAINING] = words[5];
     m->chunked = words[6];
     m->is_head = words[10];
-    m->state = m->chunked ? HS_SIZE : m->remaining ? HS_LENGTH : HS_READY;
+    m->flow[HS_PHASE] = words[tail];
+    m->flow[HS_DISPATCH] = words[tail + 1];
+    m->flow[HS_FIELD_COUNT] = words[2];
     if (words[7] && !hs_control(p, 100)) return -1;
     return 0;
 }
@@ -236,75 +263,60 @@ static bool hs_append(hs_message *m, const char *data, size_t n) {
     return true;
 }
 
-// Stage a whole line before handing it to the policy. Reuse size-line
-// storage for each chunk, but keep trailers until the request expires.
-static int hs_metadata(hs_peer *p, unsigned char c) {
+// Both storage regions are fixed at accept time. The policy supplies a copy
+// offset and the source span. Bounds are checked here before pointer arithmetic.
+static int hs_stage(hs_peer *p, uint64_t action, const char *input, size_t n) {
     hs_message *m = &p->msg;
-    if (!c) return 400;
-    if (++m->meta_total > 1024 * 1024) return 413;
-    if (m->meta_len == m->max_headers) return 431;
-    m->metadata[m->meta_len++] = c;
-    if (m->meta_len - m->line_start < 2 || memcmp(m->metadata + m->meta_len - 2, "\r\n", 2)) return 0;
-    char *line = m->metadata + m->line_start;
-    size_t length = m->meta_len - m->line_start - 2;
-    if (m->state == HS_SIZE) {
-        uint64_t words[] = {m->max_body - m->received, m->chunk_count};
-        int status = (int)p->server->policy((const uint8_t *)line, length, words, 2, HS_PARSE_SIZE);
-        if (status) return status;
-        m->remaining = words[0];
-        m->chunk_count = words[1];
-        m->meta_len = 0;
-        m->state = m->remaining ? HS_DATA : HS_TRAILERS;
-        return 0;
-    }
-    if (m->state == HS_CRLF) {
-        if (length) return 400;
-        m->meta_len = 0;
-        m->state = HS_SIZE;
-        return 0;
-    }
-    int index = m->count + m->trailers;
-    uint64_t words[5] = {(uint64_t)index};
-    int status = (int)p->server->policy((const uint8_t *)line, length, words, 5, HS_PARSE_TRAILER);
-    if (status) return status;
-    if (words[0]) {
-        if (index >= HS_FIELDS || !hs_store_field(line, length, words + 1, &m->fields[index])) return 400;
+    size_t offset = m->flow[HS_OFFSET], limit = p->server->max_headers;
+    if (offset > limit || n > limit - offset) return 431;
+    bool head = action == HS_HEAD_PART || action == HS_HEAD_END;
+    char *section = head ? m->head : m->metadata;
+    memcpy(section + offset, input, n);
+    size_t end = offset + n;
+    if (action == HS_HEAD_END) return hs_parse_head(p, end);
+    if (action == HS_HEAD_PART || action == HS_META_PART) return 0;
+    size_t start = m->flow[HS_LINE];
+    if (start > end || end - start < 2) return 400;
+    char *line = section + start;
+    size_t length = end - start - 2;
+    int op = action == HS_SIZE_END ? HS_PARSE_SIZE : HS_PARSE_TRAILER;
+    uint64_t status = p->server->policy((const uint8_t *)line, length, m->flow, HS_FLOW_WORDS, op);
+    if (status) return hs_policy_status(status);
+    if (action == HS_TRAILER_END && m->flow[HS_PHASE] != HS_READY) {
+        int index = m->count + m->trailers;
+        if (index >= HS_FIELDS || !hs_store_field(line, length, m->flow + HS_SPAN, &m->fields[index]))
+            return 400;
         ++m->trailers;
-        m->line_start = m->meta_len;
-    } else m->state = HS_READY;
+    }
     return 0;
 }
 
-// Advance only over new bytes. The fixed header and chunk-size counters are
-// independent of the body storage, including when a CRLF spans two reads.
-static int hs_consume(hs_peer *p) {
+// A streaming read asks for a single span. Polling stops at dispatch, even if
+// the socket already supplied part of a body or a second complete request.
+static int hs_consume(hs_peer *p, size_t *piece) {
     hs_message *m = &p->msg;
-    while (p->first < p->last && m->state != HS_READY) {
-        if (m->state == HS_LENGTH || m->state == HS_DATA) {
-            // A streaming caller takes the payload directly from input.
-            if (p->server->streaming) return 0;
-            size_t n = p->last - p->first;
-            if (n > m->remaining) n = m->remaining;
-            if (!hs_append(m, p->input + p->first, n)) return 503;
-            p->first += n;
-            m->received += n;
-            m->remaining -= n;
-            if (!m->remaining) m->state = m->state == HS_LENGTH ? HS_READY : HS_CRLF;
-            continue;
+    while (p->first < p->last && m->flow[HS_PHASE] != HS_READY) {
+        const char *input = p->input + p->first;
+        size_t available = p->last - p->first;
+        uint64_t action = p->server->policy((const uint8_t *)input, available,
+                                             m->flow, HS_FLOW_WORDS, HS_INPUT);
+        if (action < HS_BUFFER) return 400;
+        if (action > HS_TRAILER_END) return hs_policy_status(action);
+        size_t n = m->flow[HS_TAKEN];
+        if (!n || n > available) return 400;
+        p->first += n;
+        if (action == HS_DELIVER) {
+            if (!piece) return 400;
+            *piece = n;
+            return 0;
         }
-        unsigned char c = p->input[p->first++];
-        if (m->state == HS_HEAD) {
-            if (!c) return 400;
-            m->head[m->used++] = c;
-            if (m->used >= 4 && !memcmp(m->head + m->used - 4, "\r\n\r\n", 4)) {
-                int error = hs_parse_head(p);
-                m->used = 0;
-                if (error || p->server->streaming) return error;
-            } else if (m->used == m->max_headers) return 431;
-        } else {
-            int error = hs_metadata(p, c);
+        if (action == HS_BUFFER) {
+            if (!hs_append(m, input, n)) return 503;
+        } else if (action != HS_SKIP) {
+            int error = hs_stage(p, action, input, n);
             if (error) return error;
         }
+        if (!piece && m->flow[HS_DISPATCH]) return 0;
     }
     return 0;
 }
@@ -324,11 +336,13 @@ static bool hs_progress(hs_peer *p) {
         p->first = 0;
         p->last = (size_t)n;
     }
-    if (p->requests && p->msg.state == HS_HEAD && !p->msg.used)
-        p->deadline = now_ms() + p->server->read_ms;
-    int error = hs_consume(p);
+    if (p->read_on_first) {
+        p->deadline = now_ms() + p->read_on_first;
+        p->read_on_first = 0;
+    }
+    int error = hs_consume(p, NULL);
     if (error) { hs_reject(p, error); return false; }
-    return p->msg.state == HS_READY || (p->server->streaming && p->msg.state != HS_HEAD);
+    return p->msg.flow[HS_DISPATCH] != 0;
 }
 
 static vx_result hs_poll(const char *key, int64_t deadline, hs_policy policy, hs_writer writer) {
@@ -354,7 +368,7 @@ static vx_result hs_poll(const char *key, int64_t deadline, hs_policy policy, hs
             hs_peer *p = s->peers[i];
             if (p && p->msg.id) continue;  // The caller holds this request.
             if (p && p->deadline <= now) {
-                hs_reject(p, p->msg.state == HS_HEAD && !p->msg.used ? 0 : 408);
+                hs_reject(p, hs_policy_status(p->msg.flow[HS_EXPIRED]));
                 p = NULL;
             }
             if (!p) {
@@ -399,7 +413,10 @@ static vx_result hs_poll(const char *key, int64_t deadline, hs_policy policy, hs
                     free(p);
                     return vx_error("cannot read HTTP peer address");
                 }
-                hs_clear(p);
+                if (!hs_restart(p, true)) {
+                    hs_drop(p);
+                    return vx_error("invalid HTTP connection settings");
+                }
                 s->accepted++;
                 *slot = p;
                 // A zero-duration poll can still consume immediately available bytes.
@@ -465,7 +482,7 @@ static vx_result hs_fields(const char *key, bool trailers, bool raw) {
     HTTP_READ(key, raw ? "rawHeaders" : trailers ? "trailers" : "headers", "");
     hs_peer *p = hs_find_request(key);
     if (!p) return vx_error(hs_expired);
-    if (trailers && p->msg.state != HS_READY)
+    if (trailers && p->msg.flow[HS_PHASE] != HS_READY)
         return vx_error("finish reading the request body before trailers");
     hs_field *fields = p->msg.fields + (trailers ? p->msg.count : 0);
     int count = trailers ? p->msg.trailers : p->msg.count;
@@ -496,8 +513,7 @@ vx_result vx_http_body(const char *key) {
 
 static vx_result hs_complete(hs_peer *p, bool sent) {
     if (!sent) p->server->errors++;
-    if (sent && p->msg.keep) hs_clear(p);
-    else hs_drop(p);
+    if (!hs_restart(p, sent)) hs_drop(p);
     return sent ? vx_ok("", 0) : vx_error("HTTP response write failed or timed out");
 }
 
@@ -507,7 +523,7 @@ static vx_result hs_respond(const char *key, uint64_t status, const char *header
     hs_peer *p = hs_find_request(key);
     if (!p) return vx_error(hs_expired);
     uint64_t words[] = {status, n, stream, p->msg.is_head, p->msg.http11, !body,
-                        p->msg.keep, p->msg.state == HS_READY, p->msg.responding};
+                        p->msg.keep, p->msg.flow[HS_PHASE] == HS_READY, p->msg.responding};
     switch (p->server->policy((const uint8_t *)headers, vx_len(headers), words, 9, HS_REPLY)) {
         case 0: break;
         case 1: return vx_error("HTTP reply already started");
@@ -521,7 +537,7 @@ static vx_result hs_respond(const char *key, uint64_t status, const char *header
     }
     uint8_t block[HEADER_LIMIT + 256];
     uint64_t state[] = {status, n, words[0], words[1], p->msg.http11, words[6]};
-    size_t written = p->server->writer((const uint8_t *)headers, vx_len(headers), block,
+    uint64_t written = p->server->writer((const uint8_t *)headers, vx_len(headers), block,
                                        sizeof block, state, 6, HS_WRITE_REPLY);
     if (!written || written > sizeof block) return vx_error("HTTP response headers too large");
     p->msg.keep = words[6];
@@ -560,7 +576,7 @@ vx_result vx_http_start(const char *key, uint64_t status, const char *headers) {
 
 static vx_result hs_send_chunk(hs_peer *p, const char *data, uint64_t n) {
     char frame[32];
-    size_t count = p->server->writer((const uint8_t *)"", 0, (uint8_t *)frame, sizeof frame,
+    uint64_t count = p->server->writer((const uint8_t *)"", 0, (uint8_t *)frame, sizeof frame,
                                      &n, 1, HS_WRITE_CHUNK);
     if (count < 5 || count > sizeof frame) return hs_complete(p, false);
     int64_t deadline = now_ms() + p->server->write_ms;
@@ -605,8 +621,8 @@ static int hs_upgrade(const char *key, const char **error, char client_key[25]) 
     if (!p) { *error = hs_expired; return -1; }
     hs_message *m = &p->msg;
     *error = "invalid WebSocket upgrade request";
-    if (m->responding || m->state != HS_READY || !m->http11 || strcmp(m->method, "GET") ||
-        m->chunked || m->received || p->first != p->last) return -1;
+    if (m->responding || m->flow[HS_PHASE] != HS_READY || !m->http11 || strcmp(m->method, "GET") ||
+        m->chunked || m->flow[HS_RECEIVED] || p->first != p->last) return -1;
     const char *names[] = {"Upgrade", "Connection", "Sec-WebSocket-Version", "Sec-WebSocket-Key"};
     const char *values[4] = {0};
     for (int i = 0; i < m->count; ++i) {

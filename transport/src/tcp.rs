@@ -1,15 +1,15 @@
-// Hyper owns HTTP/1 framing and HTTP/2 streams. The application and HTTP/3
-// transport share admission, header policy and the request/reply channel.
+// Route TCP connections by ALPN or prior knowledge. HTTP/1 retains
+// Hyper's framing and upgrade support, including the WebSocket relay.
 use crate::{inbound::Source, BodyPart, Limits, State};
 use bytes::Bytes;
 use http::{header, Method, Request, Response, StatusCode, Version};
 use hyper::{
     body::{Body, Frame, Incoming},
-    server::conn::{http1, http2},
+    server::conn::http1,
     service::service_fn,
     upgrade::OnUpgrade,
 };
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use std::{
     convert::Infallible,
     future::Future,
@@ -138,69 +138,48 @@ async fn run<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             failure => { state.metrics.handshake_failure(failure.is_err()); return; },
         }
     };
+    if h2 {
+        crate::h2_server::serve(io, state, peer).await;
+        return;
+    }
     let io = TokioIo::new(io);
     let shared = state.clone();
-    if h2 {
-        let service =
-            service_fn(move |request| handle(request, shared.clone(), peer.clone(), None));
-        let connection = http2::Builder::new(TokioExecutor::new())
-            .timer(TokioTimer::new())
-            .max_concurrent_streams(state.limits.streams.unwrap_or(32))
-            .max_header_list_size(state.limits.headers as u32)
-            .max_send_buf_size(64 * 1024)
-            .max_pending_accept_reset_streams(32)
-            .max_local_error_reset_streams(64)
-            .serve_connection(io, service);
-        tokio::pin!(connection);
-        let outcome = tokio::select! {
-            outcome = &mut connection => outcome,
-            _ = state.stopping() => {
-                connection.as_mut().graceful_shutdown();
-                connection.await
-            }
-        };
-        if let Err(e) = outcome {
-            record_error(&state, &e);
+    let (sender, mut relay) = mpsc::channel(1);
+    let service =
+        service_fn(move |request| handle(request, shared.clone(), peer.clone(), sender.clone()));
+    let connection = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .max_header_size(state.limits.headers)
+        .max_buf_size((state.limits.headers * 2).max(8192))
+        .header_read_timeout(state.limits.read)
+        .serve_connection(io, service)
+        .with_upgrades();
+    tokio::pin!(connection);
+    let result = tokio::select! {
+        result = &mut connection => result,
+        _ = state.stopping() => {
+            connection.as_mut().graceful_shutdown();
+            connection.await
         }
+    };
+    // Hyper completes the upgrade only after flushing the 101 response.
+    // Keep the connection permit through the relay, including TLS.
+    if let Err(e) = result {
+        record_error(&state, &e);
     } else {
-        let (sender, mut relay) = mpsc::channel(1);
-        let service = service_fn(move |request| {
-            handle(request, shared.clone(), peer.clone(), Some(sender.clone()))
-        });
-        let connection = http1::Builder::new()
-            .timer(TokioTimer::new())
-            .max_header_size(state.limits.headers)
-            .max_buf_size((state.limits.headers * 2).max(8192))
-            .header_read_timeout(state.limits.read)
-            .serve_connection(io, service)
-            .with_upgrades();
-        tokio::pin!(connection);
-        let result = tokio::select! {
-            result = &mut connection => result,
-            _ = state.stopping() => {
-                connection.as_mut().graceful_shutdown();
-                connection.await
-            }
-        };
-        // Hyper completes the upgrade only after flushing the 101 response.
-        // Keep the connection permit through the relay, including TLS.
-        if let Err(e) = result {
-            record_error(&state, &e);
-        } else {
-            if let Ok((upgrade, (local, detached))) = relay.try_recv() {
-                if let Ok(Ok(upgraded)) = timeout(state.limits.read, upgrade).await {
-                    let transfer = relay_websocket(upgraded, local);
-                    tokio::pin!(transfer);
-                    tokio::select! {
-                        _ = &mut transfer => (),
-                        _ = state.hub.ended() => {
-                            // A detached peer need not acknowledge our close
-                            // frame. Flush queued data, then release the relay.
-                            if detached.load(Ordering::Acquire) {
-                                let _ = timeout(Duration::from_millis(250),transfer).await;
-                            } else {
-                                let _ = transfer.await;
-                            }
+        if let Ok((upgrade, (local, detached))) = relay.try_recv() {
+            if let Ok(Ok(upgraded)) = timeout(state.limits.read, upgrade).await {
+                let transfer = relay_websocket(upgraded, local);
+                tokio::pin!(transfer);
+                tokio::select! {
+                    _ = &mut transfer => (),
+                    _ = state.hub.ended() => {
+                        // A detached peer need not acknowledge our close
+                        // frame. Flush queued data, then release the relay.
+                        if detached.load(Ordering::Acquire) {
+                            let _ = timeout(Duration::from_millis(250),transfer).await;
+                        } else {
+                            let _ = transfer.await;
                         }
                     }
                 }
@@ -277,7 +256,7 @@ async fn handle(
     mut request: Request<Incoming>,
     state: Arc<State>,
     peer: crate::Peer,
-    relay: Option<mpsc::Sender<Relay>>,
+    relay: mpsc::Sender<Relay>,
 ) -> Result<Response<Outgoing>, Infallible> {
     let version = request.version();
     let reject = |status| {
@@ -288,67 +267,40 @@ async fn handle(
             header::HeaderValue::from_static("0"),
         );
         *response.status_mut() = status;
-        if version != Version::HTTP_2 {
-            response.headers_mut().insert(
-                header::CONNECTION,
-                header::HeaderValue::from_static("close"),
-            );
-        }
+        response.headers_mut().insert(
+            header::CONNECTION,
+            header::HeaderValue::from_static("close"),
+        );
         Ok(response)
-    };
-    if request.method() == Method::CONNECT {
-        return reject(StatusCode::NOT_IMPLEMENTED);
-    }
-    if version == Version::HTTP_11 && !request.headers().contains_key(header::HOST) {
-        return reject(StatusCode::BAD_REQUEST);
-    }
-    let mut encodings = request.headers().get_all(header::TRANSFER_ENCODING).iter();
-    if let Some(value) = encodings.next() {
-        if !value.as_bytes().eq_ignore_ascii_case(b"chunked") || encodings.next().is_some() {
-            return reject(StatusCode::BAD_REQUEST);
-        }
-    }
-    let mut expects = request.headers().get_all(header::EXPECT).iter();
-    if let Some(value) = expects.next() {
-        if version == Version::HTTP_10
-            || !value.as_bytes().eq_ignore_ascii_case(b"100-continue")
-            || expects.next().is_some()
-        {
-            return reject(StatusCode::EXPECTATION_FAILED);
-        }
-    }
-    let Ok(permit) = state.slots.clone().try_acquire_owned() else {
-        return reject(StatusCode::SERVICE_UNAVAILABLE);
     };
     let upgrade = (version == Version::HTTP_11 && request.headers().contains_key(header::UPGRADE))
         .then(|| hyper::upgrade::on(&mut request));
-    let (parts, input) = request.into_parts();
+    let (mut parts, input) = request.into_parts();
+    let prepared = match state.prepare(&mut parts) {
+        Ok(prepared) => prepared,
+        Err(status) => return reject(status),
+    };
     let head = parts.method == Method::HEAD;
     let reply = state
-        .dispatch(parts, Source::Tcp(input), permit, peer)
+        .dispatch(parts, Source::Tcp(input), prepared, peer)
         .await;
     if reply.status == StatusCode::SWITCHING_PROTOCOLS {
-        let (Some(tx), Some(upgrade), Some(local)) = (relay, upgrade, reply.upgrade) else {
+        let (Some(upgrade), Some(local)) = (upgrade, reply.upgrade) else {
             return reject(StatusCode::BAD_REQUEST);
         };
-        if tx.try_send((upgrade, local)).is_err() {
+        if relay.try_send((upgrade, local)).is_err() {
             return reject(StatusCode::SERVICE_UNAVAILABLE);
         }
     }
-    let empty = head
-        || reply.status.is_informational()
-        || matches!(
-            reply.status,
-            StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED
-        );
-    let mut response = Response::new(Outgoing((!empty).then_some(reply.body)));
+    let send_body = state.policy.has_body(reply.status, head);
+    let mut response = Response::new(Outgoing(send_body.then_some(reply.body)));
     *response.status_mut() = reply.status;
     *response.headers_mut() = reply.headers;
     Ok(response)
 }
 
 // Detect prior-knowledge HTTP/2 even if the TCP preface arrives in pieces.
-// Replay every byte to Hyper, which still validates the complete preface.
+// Replay every byte so the selected driver can validate its own preface.
 struct Socket<T> {
     limits: Limits,
     inner: T,

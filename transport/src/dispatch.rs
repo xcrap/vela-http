@@ -54,18 +54,52 @@ impl Policy {
         match self.check(op, first, second, state) {
             0 => Ok(()),
             413 => Err(StatusCode::PAYLOAD_TOO_LARGE),
+            417 => Err(StatusCode::EXPECTATION_FAILED),
+            501 => Err(StatusCode::NOT_IMPLEMENTED),
+            503 => Err(StatusCode::SERVICE_UNAVAILABLE),
             431 => Err(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE),
             _ => Err(StatusCode::BAD_REQUEST),
         }
     }
 
+    pub fn progress(
+        self,
+        limit: usize,
+        received: usize,
+        expected: Option<usize>,
+        chunk: Option<usize>,
+    ) -> Result<usize, StatusCode> {
+        let mut state = [
+            limit as u64,
+            received as u64,
+            chunk.unwrap_or(0) as u64,
+            expected.is_some() as u64,
+            expected.unwrap_or(0) as u64,
+            chunk.is_none() as u64,
+            0,
+            0,
+            0,
+        ];
+        self.incoming(7, &[], &[], &mut state)?;
+        Ok(state[1] as usize)
+    }
+
+    pub fn has_body(self, status: StatusCode, head: bool) -> bool {
+        let mut state = [0; 9];
+        state[0] = status.as_u16() as u64;
+        state[1] = head as u64;
+        self.check(8, &[], &[], &mut state) == 1
+    }
+
     pub fn trailers(
         self,
         trailers: &HeaderMap,
+        version: u64,
         count: usize,
         limit: usize,
     ) -> Result<(), StatusCode> {
         let mut state = [0; 9];
+        state[0] = version;
         state[2] = limit as u64;
         state[3] = count as u64;
         for (name, value) in trailers {
@@ -75,73 +109,96 @@ impl Policy {
     }
 }
 
-fn validate(
-    parts: &mut Parts,
-    limits: crate::Limits,
-    policy: Policy,
-) -> Result<Option<usize>, StatusCode> {
-    let bad = StatusCode::BAD_REQUEST;
-    let h = &mut parts.headers;
-    let authority = parts.uri.authority().map(|a| a.as_str());
-    if let Some(authority) = authority {
-        if authority.contains('@') {
-            return Err(bad);
-        }
-        if let Some(value) = h.get(header::HOST) {
-            if !value.as_bytes().eq_ignore_ascii_case(authority.as_bytes()) {
-                return Err(bad);
-            }
-        } else {
-            h.insert(
-                header::HOST,
-                HeaderValue::from_str(authority).map_err(|_| bad)?,
-            );
-        }
-    }
-    if let Some(host) = h.get(header::HOST) {
-        let text = host.to_str().map_err(|_| bad)?;
-        let host = text.parse::<http::uri::Authority>().map_err(|_| bad)?;
-        if text.contains('@')
-            || host.host().is_empty()
-            || text.ends_with(':')
-            || (text[host.host().len()..].starts_with(':') && host.port_u16().is_none())
-        {
-            return Err(bad);
-        }
-    }
-    let version = match parts.version {
-        Version::HTTP_10 => 10,
-        Version::HTTP_11 => 11,
-        Version::HTTP_2 => 20,
-        Version::HTTP_3 => 30,
-        _ => return Err(bad),
-    };
-    let target = parts.uri.path_and_query().map_or("/", |v| v.as_str());
-    let mut state = [
-        version,
-        limits.body as u64,
-        limits.headers as u64,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-    ];
-    policy.incoming(
-        0,
-        parts.method.as_str().as_bytes(),
-        target.as_bytes(),
-        &mut state,
-    )?;
-    for (name, value) in h.iter() {
-        policy.incoming(1, name.as_str().as_bytes(), value.as_bytes(), &mut state)?;
-    }
-    policy.incoming(2, &[], &[], &mut state)?;
-    Ok((state[5] != 0).then_some(state[6] as usize))
+pub(super) struct Prepared {
+    pub expect_continue: bool,
+    version: u64,
+    expected: Option<usize>,
+    permit: OwnedSemaphorePermit,
 }
 
 impl State {
+    // All versions pass the same checks before accepting a request body or
+    // sending an interim response. Hold one slot through handler completion.
+    pub(super) fn prepare(&self, parts: &mut Parts) -> Result<Prepared, StatusCode> {
+        let bad = StatusCode::BAD_REQUEST;
+        let h = &mut parts.headers;
+        let policy = self.policy;
+        let limits = self.limits;
+        let version = match parts.version {
+            Version::HTTP_10 => 10,
+            Version::HTTP_11 => 11,
+            Version::HTTP_2 => 20,
+            Version::HTTP_3 => 30,
+            _ => return Err(bad),
+        };
+        let target = parts.uri.path_and_query().map_or("", |v| v.as_str());
+        let mut state = [
+            version,
+            limits.body as u64,
+            limits.headers as u64,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        policy.incoming(
+            0,
+            parts.method.as_str().as_bytes(),
+            target.as_bytes(),
+            &mut state,
+        )?;
+        let authority = parts.uri.authority().map(|a| a.as_str());
+        policy.incoming(
+            5,
+            h.get(header::HOST).map_or(&[], |v| v.as_bytes()),
+            authority.unwrap_or_default().as_bytes(),
+            &mut state,
+        )?;
+        if let Some(authority) = authority {
+            if !h.contains_key(header::HOST) {
+                h.insert(
+                    header::HOST,
+                    HeaderValue::from_str(authority).map_err(|_| bad)?,
+                );
+            }
+        }
+        // Leave URI syntax and bracketed address parsing to the HTTP library.
+        if let Some(value) = h.get(header::HOST) {
+            let text = value.to_str().map_err(|_| bad)?;
+            let host = text.parse::<http::uri::Authority>().map_err(|_| bad)?;
+            if host.host().is_empty()
+                || text.ends_with(':')
+                || (text[host.host().len()..].starts_with(':') && host.port_u16().is_none())
+            {
+                return Err(bad);
+            }
+        }
+        for (name, value) in h.iter() {
+            policy.incoming(1, name.as_str().as_bytes(), value.as_bytes(), &mut state)?;
+        }
+        // No interim response for a request that cannot be admitted.
+        // This snapshot never replaces the atomic claim after body reads.
+        state[2] = *self.stop.borrow() as u64;
+        state[3] = self
+            .remaining
+            .as_ref()
+            .map_or(u64::MAX, |n| n.load(Ordering::Acquire));
+        policy.incoming(2, &[], &[], &mut state)?;
+        let permit = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        Ok(Prepared {
+            version,
+            expected: (state[5] != 0).then_some(state[6] as usize),
+            expect_continue: state[7] != 0,
+            permit,
+        })
+    }
+
     fn reject(&self, status: StatusCode, version: Version) -> Reply {
         self.metrics.reject(status);
         let mut reply = Reply::error(status);
@@ -155,22 +212,26 @@ impl State {
 
     pub(super) async fn dispatch(
         self: &Arc<Self>,
-        mut parts: Parts,
+        parts: Parts,
         source: Source,
-        permit: OwnedSemaphorePermit,
+        prepared: Prepared,
         peer: crate::Peer,
     ) -> Reply {
         let version = parts.version;
-        let expected = match validate(&mut parts, self.limits, self.policy) {
-            Ok(n) => n,
-            Err(status) => return self.reject(status, version),
-        };
+        let Prepared {
+            expected, permit, ..
+        } = prepared;
         // Preserve HTTP/1 keep-alive and bodyless upgrades even when a
         // streaming handler replies without explicitly reading an empty body.
-        let empty = matches!(&source, Source::Tcp(body) if body.is_end_stream());
+        let empty = match &source {
+            Source::Tcp(body) => body.is_end_stream(),
+            Source::H2(body) => body.is_end_stream(),
+            _ => false,
+        };
         let mut body = Inbound::new(
             source,
             self.limits,
+            prepared.version,
             expected,
             parts.headers.len(),
             self.policy,

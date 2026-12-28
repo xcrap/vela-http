@@ -1,16 +1,22 @@
-// Hyper and h3 supply normalized fields. Evaluate each borrowed name and
+// Hyper, h2 and h3 supply normalized fields. Evaluate each borrowed name and
 // value directly, without rebuilding an HTTP/1 message or converting to text.
 // This callback runs on a transport thread. It never waits or retains input.
 //
 // Request state: version, body limit, remaining header bytes, field count,
 // Host seen, length seen, expected length, Expect seen, transfer coding seen.
 fn streamField(name: u8[], value: u8[], mut state: u64[], trailer: bool) -> u64 {
-    if state.len != 9 || name.len == 0 { return 400 }
+    if state.len != 9 || name.len == 0 || wireTokenEnd(name, 0, name.len) != name.len { return 400 }
+    // The bridge joins fields with CRLF. Each value must stay on one line.
+    for c in value { if (c < 32 && c != 9) || c == 127 { return 400 } }
+    if state[0] >= 20 && value.len != 0 {
+        last = value[value.len - 1]
+        if value[0] == ' ' || value[0] == 9 || last == ' ' || last == 9 { return 400 }
+    }
     field = WireField(0, name.len, 0, 0)
     if trailer {
         if forbiddenTrailer(name, field) { return 400 }
     } else if wireNamed(name, field, "host") {
-        if state[4] != 0 { return 400 }
+        if state[4] != 0 || value.len == 0 { return 400 }
         state[4] = 1
     } else if wireNamed(name, field, "content-length") {
         if state[5] != 0 || state[8] != 0 || value.len == 0 { return 400 }
@@ -25,10 +31,11 @@ fn streamField(name: u8[], value: u8[], mut state: u64[], trailer: bool) -> u64 
         state[5] = 1
         state[6] = n
     } else if wireNamed(name, field, "expect") {
-        if state[7] != 0 { return 400 }
+        if state[7] != 0 || !wireMatches(value, 0, value.len, "100-continue", true) { return 417 }
         state[7] = 1
     } else if wireNamed(name, field, "transfer-encoding") {
-        if state[0] >= 20 || state[5] != 0 { return 400 }
+        if state[0] >= 20 || state[5] != 0 || state[8] != 0 ||
+            !wireMatches(value, 0, value.len, "chunked", true) { return 400 }
         state[8] = 1
     } else if state[0] >= 20 {
         if wireNamed(name, field, "te") {
@@ -45,10 +52,55 @@ fn streamField(name: u8[], value: u8[], mut state: u64[], trailer: bool) -> u64 
     return 0
 }
 
+// Check the original Host before the transport fills it from :authority.
+// HTTP/1.1 requires its own field, even on an absolute-form request.
+fn streamAuthority(host: u8[], authority: u8[], version: u64) -> u64 {
+    if version == 11 && host.len == 0 { return 400 }
+    if host.len != 0 && authority.len != 0 {
+        if host.len != authority.len { return 400 }
+        for i in 0..host.len {
+            if lowerByte(host[i]) != lowerByte(authority[i]) { return 400 }
+        }
+    }
+    for c in authority { if c == '@' { return 400 } }
+    for c in host { if c == '@' { return 400 } }
+    return 0
+}
+
+// Only the transport acquires permits. Compute both budgets before it
+// consumes a listener, so an invalid worker count leaves the listener usable.
+fn workerBudget(mut state: u64[]) -> u64 {
+    if state.len < 3 || state[0] == 0 || state[0] > 32 { return 1 }
+    state[1] = state[0] * 2
+    if state[1] < 4 { state[1] = 4 }
+    if state[1] > 32 { state[1] = 32 }
+    state[2] = state[0]
+    if state[2] > 4 { state[2] = 4 }
+    return 0
+}
+
+// Limit, received, incoming size, known length, declared length and EOF.
+// Reject an overrun before the QUIC driver copies bytes out of its buffer.
+fn streamProgress(mut state: u64[]) -> u64 {
+    if state.len < 6 { return 400 }
+    if state[1] > state[0] || state[2] > state[0] - state[1] { return 413 }
+    total = state[1] + state[2]
+    if state[3] != 0 && (total > state[4] || (state[5] != 0 && total != state[4])) {
+        return 400
+    }
+    state[1] = total
+    return 0
+}
+
+fn responseHasBody(status: u64, head: bool) -> bool {
+    return !head && status >= 200 && status != 204 && status != 205 && status != 304
+}
+
 fn streamPolicy(first: u8[], second: u8[], mut state: u64[], operation: u64) -> u64 {
     if state.len != 9 { return 400 }
     if operation == 0 {
         // Method and path arrive separately for all HTTP versions.
+        if wireMatches(first, 0, first.len, "CONNECT", false) { return 501 }
         if second.len == 0 || (second[0] != '/' && !(wireMatches(second, 0, second.len, "*", false) &&
             wireMatches(first, 0, first.len, "OPTIONS", false))) { return 400 }
         cost = first.len + second.len
@@ -59,11 +111,23 @@ fn streamPolicy(first: u8[], second: u8[], mut state: u64[], operation: u64) -> 
     if operation == 1 { return streamField(first, second, mut state, false) }
     if operation == 2 {
         if state[0] != 10 && state[4] == 0 { return 400 }
+        // HTTP/1.0 ignores the expectation. With no body to invite, skip 100.
+        if state[0] == 10 || (state[5] != 0 && state[6] == 0) { state[7] = 0 }
+        // The header scan is complete. Slots 2 and 3 now carry the drain
+        // flag and the unclaimed request count (unlimited uses u64 max).
+        if state[2] != 0 || state[3] == 0 { return 503 }
         return 0
     }
     if operation == 3 { return streamField(first, second, mut state, true) }
     // Same body and framing checks as the direct server. The transport
     // selects DATA frames or chunks according to the negotiated version.
     if operation == 4 { return wireResponse(first, mut state) }
+    if operation == 5 { return streamAuthority(first, second, state[0]) }
+    if operation == 6 { return workerBudget(mut state) }
+    if operation == 7 { return streamProgress(mut state) }
+    if operation == 8 {
+        if responseHasBody(state[0], state[1] != 0) { return 1 }
+        return 0
+    }
     return 400
 }

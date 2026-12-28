@@ -2,6 +2,7 @@
 import base64
 from contextlib import contextmanager
 import hashlib
+import json
 from pathlib import Path
 import socket
 import ssl
@@ -67,6 +68,25 @@ fn main() {
         http.wsClose(id, 1000, "bye")?
         stale = http.wsSend(id, "")
         if stale.ok { fail("socket still active") }
+    } else if arg(1) == "limits" {
+        wait = http.wsWaitAny(300001)
+        dial = http.wsOpen(arg(2), "", 0, "", false)
+        upgrade = http.wsAccept("", 300001, "", false)
+        if wait.ok || dial.ok || upgrade.ok || !contains(upgrade.error, "timeout") {
+            fail("invalid deadline")
+        }
+        id = http.wsConnect(arg(2), "", 3000)?
+        reason = "12345678901234567890123456789012345678901"
+        reason = reason + reason + reason
+        poll = http.wsPoll(id, 18446744073709551615)
+        flush = http.wsFlush(id, 300001)
+        ping = http.wsPing(id, reason + "123")
+        close = http.wsClose(id, 1000, reason + "1")
+        large = heap(16777217)
+        queued = http.wsQueueBytes(id, large)
+        if poll.ok || flush.ok || ping.ok || close.ok || queued.ok { fail("limit ignored") }
+        http.wsPing(id, reason + "12")?
+        http.wsClose(id, 1000, reason)?
     } else if arg(1) == "bounds" {
         raw = http.textBytes("x")?
         last = 18446744073709551615
@@ -77,6 +97,16 @@ fn main() {
         }
         if http.wsSame(raw, last, raw, 0, 2) || http.wsSame(raw, 0, raw, last, 1) ||
             !http.wsSame(raw, 1, raw, 1, 0) { fail("invalid comparison bounds") }
+        short = array(1)
+        if http.wsReadiness(short) != 0 || http.wsComplete(raw, mut short, 4, 8, 0) != 1002 ||
+            http.wsClosePayload(raw, mut short, false) != 1002 { fail("invalid state bounds") }
+        header = heap(14)
+        if http.wsWireWrite(mut header, 9, 125, 0, 0, 0) != 2 ||
+            http.wsWireWrite(mut header, 10, 125, 0, 0, 1) != 6 ||
+            http.wsWireWrite(mut header, 9, 126, 0, 0, 0) != 0 ||
+            http.wsWireWrite(mut header, 8, 1, 0, 0, 0) != 0 ||
+            http.wsWireWrite(mut header, 10, 0, 0, 0, 2) != 0 ||
+            http.wsWireWrite(mut header, last, 0, 0, 0, 0) != 0 { fail("control frame bounds") }
         tiny = heap(1)
         slots = heap(2048)
         if http.wsHasProtocol(tiny, last, raw, 0, 1) ||
@@ -243,6 +273,36 @@ class WebSocket(unittest.TestCase):
             self.assertEqual(receive(stream, masked=True), (8, b"\x03\xe8bye"))
             sock.sendall(frame(8, b"\x03\xe8"))
 
+    def test_checked_socket_policies(self):
+        details = json.loads(subprocess.check_output(
+            [ROOT / "vela", "map", self.work / "main.vel", "--json"], cwd=ROOT))
+        symbols = {item["name"]: item for item in details["symbols"]}
+        for name in ("wsOpen", "wsAccept", "wsPoll", "wsFlush", "wsWaitAny"):
+            self.assertEqual(symbols["http." + name]["file"], "@std/http.vel")
+        for name in ("wsOpen", "wsAccept"):
+            self.assertIn("http.wsWireParse", symbols["http." + name]["calls"])
+        self.assertIn("http.wsReadiness", symbols["http.wsWireParse"]["calls"])
+        self.assertIn("http.wsComplete", symbols["http.wsWireParse"]["calls"])
+        self.assertIn("http.wsSendError", symbols["http.wsWireWrite"]["calls"])
+
+    def test_local_limits_leave_connection_usable(self):
+        reason = b"12345678901234567890123456789012345678901" * 3
+        with self.client("limits") as (sock, stream, accept):
+            sock.sendall(switch(accept))
+            self.assertEqual(receive(stream, masked=True), (9, reason + b"12"))
+            self.assertEqual(receive(stream, masked=True), (8, b"\x03\xe8" + reason))
+            # Complete incoming data after our close is consumed, not delivered.
+            sock.sendall(frame(1, b"late") + frame(8, b"\x03\xe8"))
+
+    def test_close_reason_and_client_only_code(self):
+        for payload, echo in [(b"\x03\xf2extension", b""), (b"\x03\xe8a\x00b", b"\x03\xe8a\x00b")]:
+            with self.subTest(payload=payload), self.server() as (sock, stream):
+                sock.sendall(frame(8, payload, masked=True))
+                self.assertEqual(receive(stream, masked=False), (8, echo))
+        with self.client("invalid") as (sock, stream, accept):
+            sock.sendall(switch(accept) + frame(8, b"\x03\xf2"))
+            self.assertEqual(receive(stream, masked=True), (8, b"\x03\xea"))
+
     def test_wire_helper_bounds(self):
         with self.program("bounds"):
             pass
@@ -261,6 +321,7 @@ class WebSocket(unittest.TestCase):
     def test_invalid_arguments(self):
         url = "ws://127.0.0.1:1/"
         for target, fields in [("file:///", ""), ("ws://user@127.0.0.1:1/", ""), (url + "#x", ""),
+                               ("wss://", ""), ("ws:///path", ""), (url + "x" * 8192, ""),
                                (url, "Host: x"), (url, "Connection: close"), (url, "Sec-WebSocket-Key: x"),
                                (url, "X: a\nb"), (url, "X: a\r\n\r\nbody")]:
             with self.subTest(target=target, fields=fields), self.program("reject", target, fields):

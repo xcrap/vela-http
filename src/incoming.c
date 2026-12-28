@@ -14,9 +14,9 @@ vx_result vx_http_body_chunk(const char *key) {
     if (!p) return vx_error(hs_expired);
     hs_message *m = &p->msg;
     if (!p->server->streaming) return vx_error("enable http.streaming before accepting requests");
-    while (m->state != HS_READY) {
+    while (m->flow[HS_PHASE] != HS_READY) {
         if (now_ms() >= p->deadline) {
-            hs_reject(p, 408);
+            hs_reject(p, hs_policy_status(m->flow[HS_EXPIRED]));
             return vx_error("request body timed out");
         }
         if (p->first == p->last) {
@@ -24,7 +24,7 @@ vx_result vx_http_body_chunk(const char *key) {
             if (n < 0 && errno == EINTR) continue;
             if (n < 0 && errno == EAGAIN) {
                 if (ready(p->fd, POLLIN, p->deadline)) continue;
-                hs_reject(p, 408);
+                hs_reject(p, hs_policy_status(m->flow[HS_EXPIRED]));
                 return vx_error("request body timed out");
             }
             if (n <= 0) {
@@ -34,21 +34,13 @@ vx_result vx_http_body_chunk(const char *key) {
             p->first = 0;
             p->last = (size_t)n;
         }
-        if (m->state == HS_LENGTH || m->state == HS_DATA) {
-            size_t n = p->last - p->first;
-            if (n > m->remaining) n = m->remaining;
-            vx_result bytes = vx_http_blob(p->input + p->first, n);
-            p->first += n;
-            m->received += n;
-            m->remaining -= n;
-            if (!m->remaining) m->state = m->state == HS_LENGTH ? HS_READY : HS_CRLF;
-            return bytes;
-        }
-        int error = hs_consume(p);
+        size_t piece = 0;
+        int error = hs_consume(p, &piece);
         if (error) {
             hs_reject(p, error);
             return vx_error(error == 413 ? "HTTP body limit exceeded" : "invalid chunk framing or trailers");
         }
+        if (piece) return vx_http_blob(p->input + p->first - piece, piece);
     }
     return vx_http_blob(NULL, 0);
 }

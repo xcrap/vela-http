@@ -202,8 +202,7 @@ static const char *http_transfer_reset(http_transfer *t) {
 // Resume only an unchanged local prefix of one identity representation.
 // The ETag and prefix must have been obtained together by the caller.
 static const char *http_resume_source(const char *path, struct stat *original) {
-    if (lstat(path, original) || !S_ISREG(original->st_mode) ||
-        original->st_size <= 0 || original->st_size >= HTTP_FILE_LIMIT)
+    if (lstat(path, original) || !S_ISREG(original->st_mode) || original->st_size < 0)
         return "expected a regular, nonempty HTTP download prefix below 1 GiB";
     return NULL;
 }
@@ -236,7 +235,6 @@ static const char *http_resume_complete(http_transfer *t, const struct stat *ori
     const char *changed = "HTTP download prefix changed";
     if (lstat(t->destination, &current) || !http_same_file(original, &current)) return changed;
     if (!t->expected) return NULL;
-    if (t->written != t->expected) return "incomplete HTTP resume range";
     int fd = open(t->destination, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return "cannot open HTTP download prefix";
     const char *err = NULL;

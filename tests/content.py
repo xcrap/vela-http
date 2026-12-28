@@ -39,7 +39,9 @@ fn main() {
                 http.respond(req, 400, "", value.error)?
             }
         } else if path == "/compressed" {
-            http.respondCompressed(req, 200, "Content-Type: text/plain", data)?
+            http.respondCompressed(req, 200, "Content-Type: text/plain\r\neTaG:\t\"v1\"", data)?
+        } else if path == "/weak" {
+            http.respondCompressed(req, 200, "ETag: W/\"v1\"", data)?
         } else if path == "/unsafe" {
             http.serveFile(req, arg(4), "text/plain")?
         } else {
@@ -93,6 +95,100 @@ class Content(unittest.TestCase):
             return reply.status, reply.headers, reply.read()
         finally:
             conn.close()
+
+    def test_reusable_asset_buffer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'data.bin'
+            path.write_bytes(b'\x00\xff123')
+            source = Path(tmp) / 'main.vel'
+            source.write_text(r'''
+import http
+fn main() {
+    file = http.openAsset(arg(1))?
+    data = bytes(3)
+    if http.readAssetInto(file, 0, mut data)? != 3 || data[0] != 0 || data[1] != 255 {
+        fail("lost binary data")
+    }
+    data[2] = 88
+    if http.readAssetInto(file, 3, mut data)? != 2 || data[1] != '3' || data[2] != 88 {
+        fail("last read")
+    }
+    if http.readAssetInto(file, 5, mut data)? != 0 { fail("EOF") }
+    empty = heap(0)
+    bad = http.readAssetInto(file, 6, mut data)
+    zero = http.readAssetInto(file, 0, mut empty)
+    if bad.ok || zero.ok { fail("invalid read") }
+    tag = http.assetTag(file)?
+    writeFile(arg(1), "x")?
+    short = http.readAssetInto(file, 0, mut data)
+    if short.ok || http.assetSize(file)? != 5 || http.assetTag(file)? != tag {
+        fail("changed representation")
+    }
+    http.closeAsset(file)?
+    stale = http.readAssetInto(file, 0, mut data)
+    if stale.ok { fail("stale handle") }
+}
+''')
+            subprocess.run([ROOT/'vela', 'run', source, '--', path], check=True, timeout=60)
+
+    def test_compress_into_bounds_and_reuse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'main.vel'
+            source.write_text(r'''
+import http
+fn main() {
+    input = [0, 255, 13, 10, 128]
+    tiny = bytes(1)
+    out = heap(2048)
+    empty = heap(0)
+    invalid = http.compressInto("unknown", input, mut out)
+    zero = http.compressInto("gzip", input, mut empty)
+    if invalid.ok || zero.ok { fail("invalid compression") }
+    if !http.hasCodec("gzip") { return }
+    short = http.compressInto("gzip", input, mut tiny)
+    if short.ok { fail("short buffer") }
+    n = http.compressInto("gzip", input, mut out)?
+    compressed = snapshot(out, 0, n)?
+    if compressed != http.compressBytes("gzip", input)? { fail("different outputs") }
+    m = http.compressInto("gzip", empty, mut out)?
+    last = snapshot(out, 0, m)?
+    print(http.encodeBytes(compressed)?)
+    print(http.encodeBytes(last)?)
+}
+''')
+            lines = subprocess.check_output([ROOT/'vela', 'run', source], timeout=60).splitlines()
+            if not lines:
+                self.skipTest("zlib unavailable")
+            import base64
+            self.assertEqual([gzip.decompress(base64.b64decode(b)) for b in lines],
+                             [b'\x00\xff\r\n\x80', b''])
+
+    def test_compression_cannot_overwrite_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'main.vel'
+            source.write_text('import http\nfn main() {\n    data = bytes(64)\n'
+                              '    print(http.compressInto("gzip", data, mut data)?)\n}\n')
+            check = subprocess.run([ROOT/'vela', 'check', source, '--json'],
+                                   capture_output=True, timeout=60, text=True)
+            self.assertNotEqual(check.returncode, 0)
+            self.assertRegex(check.stdout + check.stderr, 'borrow|alias|mutat|exclusive')
+
+    def test_encoding_keeps_distinct_validators(self):
+        self.assertEqual(self.encode('identity')[1]['ETag'], '"v1"')
+        status, headers, _ = self.encode('gzip')
+        if headers.get('Content-Encoding') != 'gzip':
+            self.skipTest("zlib unavailable")
+        self.assertEqual((status, headers['ETag']), (200, 'W/"v1"'))
+        self.assertEqual(self.encode('gzip', 'HEAD')[1]['ETag'], 'W/"v1"')
+        self.assertEqual(self.get('/weak', **{'Accept-Encoding': 'gzip'})[1]['ETag'], 'W/"v1"')
+
+    def test_stream_range_with_short_tail(self):
+        for size in (17 * 65536, 17 * 65536 + 13):
+            first = 41
+            code, headers, body = self.get(Range=f'bytes={first}-{first+size-1}')
+            self.assertEqual(code, 206)
+            self.assertEqual(headers['Transfer-Encoding'], 'chunked')
+            self.assertTrue(body == self.raw[first:first+size])
 
     def test_fixed_ranges(self):
         for spec, a, b in [('bytes=-3', -3, None), ('bytes=4-9', 4, 10),

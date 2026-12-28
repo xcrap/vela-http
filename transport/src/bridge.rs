@@ -127,6 +127,38 @@ fn field_bytes(h: &HeaderMap) -> Vec<u8> {
     buffer
 }
 
+// The output is a checked mutable loan from the calling handler. No
+// addresses or Vela allocations cross from the executor to this worker.
+#[no_mangle]
+pub unsafe extern "C" fn vx_transport_metrics(
+    key: *const c_char,
+    out: *mut u64,
+    count: usize,
+) -> VxResult {
+    let id = input(key);
+    if id.starts_with("@l") {
+        return LISTENERS.with(|v| {
+            if v.borrow().contains_key(id) {
+                error("expected an HTTP request")
+            } else {
+                error("unknown or closed HTTP listener")
+            }
+        });
+    }
+    CURRENT.with(|cell| {
+        let request = cell.borrow();
+        let Some(c) = request.as_ref().filter(|c| c.id == id) else {
+            return error("expired HTTP request");
+        };
+        let counters = c.state.snapshot();
+        if count != counters.len() {
+            return error("expected seven HTTP counters");
+        }
+        std::slice::from_raw_parts_mut(out, count).copy_from_slice(&counters);
+        ok(b"")
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn vx_transport_read(
     key: *const c_char,
@@ -163,7 +195,6 @@ pub unsafe extern "C" fn vx_transport_read(
                 c.state.stop.send_replace(true);
                 return ok(b"");
             }
-            "metrics" => return ok(c.state.snapshot().as_bytes()),
             "peer" => return ok(c.peer.ip.to_string().as_bytes()),
             "trace" => return ok(c.id.as_bytes()),
             "clientCertificate" => {

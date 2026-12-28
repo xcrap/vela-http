@@ -93,10 +93,19 @@ fn matchesTag(list: string, tag: string, weak: bool) -> bool {
 // mtime seconds/nanoseconds, ctime seconds/nanoseconds. They come from one
 // fstat of the open file and keep the original two's-complement bit patterns.
 fn assetSize(file: string) -> Result<u64> {
-    return assetInfo(file, 2)
+    fields = array(7)
+    assetInfo(file, mut fields)?
+    return success(fields[2])
 }
 
 fn assetTag(file: string) -> Result {
+    fields = array(7)
+    assetInfo(file, mut fields)?
+    return assetValidator(fields)
+}
+
+fn assetValidator(fields: u64[]) -> Result {
+    if fields.len != 7 { return failure("invalid HTTP asset fields") }
     out = heap(120) // 7 hexadecimal u64s, 6 hyphens and 2 quotes
     out[0] = '"'
     end = 1
@@ -105,8 +114,7 @@ fn assetTag(file: string) -> Result {
             out[end] = '-'
             end = end + 1
         }
-        n = assetInfo(file, field)?
-        end = wireNumber(mut out, end, n, 16)
+        end = wireNumber(mut out, end, fields[field], 16)
     }
     out[end] = '"'
     tag = snapshot(out, 0, end + 1)?
@@ -162,7 +170,9 @@ fn assetDate(seconds: u64) -> Result {
 }
 
 fn assetModified(file: string) -> Result {
-    return assetDate(assetInfo(file, 3)?)
+    fields = array(7)
+    assetInfo(file, mut fields)?
+    return assetDate(fields[3])
 }
 
 // Compare validated IMF-fixdates as ordered calendar fields at one-second
@@ -206,9 +216,11 @@ fn datePrecondition(stamp: string, field: string, modified: bool) -> bool {
 }
 
 fn assetReply(req: string, file: string, media: string) -> Result {
-    total = assetSize(file)?
-    tag = assetTag(file)?
-    stamp = assetModified(file)?
+    metadata = array(7)
+    assetInfo(file, mut metadata)?
+    total = metadata[2]
+    tag = assetValidator(metadata)?
+    stamp = assetDate(metadata[3])?
     fields = addHeader("", "Content-Type", media)?
     fields = addHeader(fields, "ETag", tag)?
     fields = addHeader(fields, "Last-Modified", stamp)?
@@ -248,12 +260,18 @@ fn assetReply(req: string, file: string, media: string) -> Result {
     }
     start(req, r.status, fields)?
     pos = r.first
-    while pos < r.stop {
-        count = r.stop - pos
-        if count > 65536 { count = 65536 }
-        part = readAsset(file, pos, count)?
-        chunkBytes(req, part)?
+    // Reuse one buffer for full chunks. A final short range may end
+    // before EOF, so request precisely its remaining bytes.
+    block = heap(65536)
+    while r.stop - pos >= block.len {
+        count = readAssetInto(file, pos, mut block)?
+        if count != block.len { return failure("short HTTP asset read") }
+        chunkBytes(req, block)?
         pos = pos + count
+    }
+    if pos < r.stop {
+        part = readAsset(file, pos, r.stop - pos)?
+        chunkBytes(req, part)?
     }
     return finish(req)
 }

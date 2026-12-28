@@ -6,17 +6,19 @@
 servers, TLS and WebSockets on Apple Silicon and [Linux ARM64](../../docs/linux.md).
 
 The [preview server](src/preview.vel) uses Vela sockets. Vela also
-[parses direct HTTP/1 requests and writes replies](src/direct.vel),
-[checks concurrent requests and responses](src/streams.vel) and
-[handles WebSocket handshakes and frames](src/websocket.vel).
-The [client](src/client.vel) validates requests and decides when to retry,
-redirect or resume a transfer. [Multipart encoding](src/multipart.vel)
+[reads fragmented HTTP/1 requests and writes replies](src/direct.vel),
+[checks concurrent requests, body lengths and worker limits](src/streams.vel)
+and [handles WebSocket handshakes, frames and send queues](src/websocket.vel).
+The [client](src/client.vel) checks response framing and decides when to
+retry, redirect, resume or publish a download. [Multipart encoding](src/multipart.vel)
 and [Base64](src/base64.vel) are written in Vela.
 
 The native runtime manages sockets, open files, transfer lifetimes,
 compression and platform cryptography. Outgoing requests use libcurl.
 Concurrent servers link the [Rust transport](CONCURRENT.md#building-the-native-transport)
-for dispatch, TLS with Rustls, HTTP/2 with Hyper and HTTP/3 with h3 and Quinn.
+for dispatch, TLS with Rustls, HTTP/1 with Hyper, HTTP/2 with h2 and
+HTTP/3 with h3 and Quinn. All three support
+[`Expect: 100-continue` for uploads](CONCURRENT.md#waiting-for-an-upload).
 Direct HTTP/1 and preview servers run without that archive.
 
 - [File transfers and forms](TRANSFERS.md) covers raw bytes, resumable
@@ -136,7 +138,15 @@ including time spent waiting for the application to drive the pool.
 - Allow up to five retries on transient connection errors or HTTP 408,
   429, 500, 502, 503 and 504. The initial delay is 0–60000 ms and doubles
   for each retry. Only GET, HEAD, PUT, DELETE and OPTIONS are retried.
+  A single `Retry-After` value of 0–60 seconds sets a minimum delay.
+  If the value is repeated, malformed, a date or over 60 seconds, the
+  client returns the original response. It also keeps a completed response
+  when the next retry would reach or exceed the request deadline.
   Use retries only when resending the operation is appropriate.
+
+The client rejects unexpected 101 protocol switches, duplicate Content-Length
+and conflicting Content-Length and Transfer-Encoding before exposing the
+response or publishing a download. Use the WebSocket API for upgrades.
 
 ## Concurrent transfers and sessions
 

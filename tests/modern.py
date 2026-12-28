@@ -154,6 +154,30 @@ def find_curl():
     return fallback, False
 
 
+def h2_field(name, value):
+    # Short HPACK literals without indexing or Huffman coding.
+    return b"\0" + bytes([len(name)]) + name + bytes([len(value)]) + value
+
+
+def h2_status(block):
+    # Our SETTINGS disable the dynamic table. The first field is :status,
+    # either a static index or a literal using index 8 for its name. Recognize
+    # just the RFC 7541 Appendix B Huffman strings used by these probes.
+    if block.startswith(b"\x20"):  # table size update to zero
+        block = block[1:]
+    if block and 0x88 <= block[0] <= 0x8e:
+        return (200, 204, 206, 304, 400, 404, 500)[block[0] - 0x88]
+    if block[:1] in (b"\x08", b"\x18", b"\x48"):
+        if block[1:2] == b"\x03":
+            return int(block[2:5])
+        coded = {b"\x82\x08\x01": 100, b"\x83\x68\x2c\xff": 413,
+                 b"\x83\x68\x2e\xff": 417, b"\x83\x69\x90\xff": 431}
+        for prefix, status in coded.items():
+            if block[1:].startswith(prefix):
+                return status
+    raise AssertionError(f"unrecognized HTTP/2 status in {block!r}")
+
+
 def certificates(openssl, directory):
     # The only extra trust anchor exists inside this test's temporary directory.
     (directory / "tls.cnf").write_text("""
@@ -196,7 +220,7 @@ class HandlerChecks(unittest.TestCase):
     def test_protocol_policy(self):
         # Exercise the callback directly, including fields that a particular
         # transport might reject before delivering them to the application.
-        self.source.write_text("""
+        self.source.write_text(r"""
 import http
 fn checkField(name: string, value: string, version: u64, trailer: bool) -> Result<u64> {
     state = array(9)
@@ -222,12 +246,76 @@ fn main() {
         print(checkField("content-length", "18446744073709551616", version, false)?)
         print(checkField("Content-Range", "bytes 0-1/2", version, true)?)
         print(checkField("X-End", "yes", version, true)?)
+        print(checkField("x", "a\rb", version, false)?)
+        print(checkField("x", "a\nb", version, true)?)
+        print(checkField("x", " hello", version, false)?)
+        print(checkField("x", "hello\t", version, true)?)
+        print(checkField("x", "a\tb", version, false)?)
+        print(checkField("x", "", version, true)?)
+        print(checkField("bad name", "field", version, false)?)
     }
 }
 """)
         out = subprocess.check_output([ROOT / "vela", "run", self.source], text=True, timeout=60)
         self.assertEqual(out.splitlines(), ["400", "false"] +
-                         ["0", "400", "400", "0", "413", "400", "400", "0"] * 2)
+                         ["0", "400", "400", "0", "413", "400", "400", "0",
+                          "400", "400", "400", "400", "0", "0", "400"] * 2)
+
+    def test_admission_and_stream_boundaries(self):
+        self.source.write_text(r'''
+import http
+fn main() {
+    state = array(9)
+    empty = heap(0)
+    connect = http.textBytes("CONNECT")?
+    print(http.streamPolicy(connect, empty, mut state, 0))
+    for workers in 0..34 {
+        state[0] = workers
+        if http.workerBudget(mut state) == 0 {
+            print(text(state[1]) + "/" + text(state[2]))
+        } else { print("invalid") }
+    }
+    host = http.textBytes("EXAMPLE.com:443")?
+    authority = http.textBytes("example.com:443")?
+    other = http.textBytes("example.com")?
+    user = http.textBytes("user@example.com")?
+    print(http.streamAuthority(host, authority, 20))
+    print(http.streamAuthority(host, other, 30))
+    print(http.streamAuthority(empty, authority, 11))
+    print(http.streamAuthority(empty, authority, 30))
+    print(http.streamAuthority(empty, user, 20))
+    progress = array(6)
+    progress[0] = 100
+    progress[1] = 99
+    progress[2] = 2
+    print(http.streamProgress(mut progress))
+    progress[2] = 1
+    progress[3] = 1
+    progress[4] = 99
+    print(http.streamProgress(mut progress))
+    progress[4] = 100
+    progress[5] = 1
+    progress[2] = 0
+    print(http.streamProgress(mut progress))
+    progress[2] = 1
+    print(http.streamProgress(mut progress))
+    print(progress[1])
+    progress[0] = 18_446_744_073_709_551_615
+    progress[1] = progress[0]
+    print(http.streamProgress(mut progress))
+    progress[0] = 10
+    progress[1] = 11
+    progress[2] = 0
+    print(http.streamProgress(mut progress))
+    progress[0] = 0
+    print(http.workerBudget(mut progress))
+}
+''')
+        out = subprocess.check_output([ROOT / 'vela', 'run', self.source], text=True, timeout=60)
+        budgets = [f'{max(4, min(32, 2*n))}/{min(4, n)}' for n in range(1, 33)]
+        self.assertEqual(out.splitlines(), ['501', 'invalid', *budgets, 'invalid',
+                         '0', '400', '400', '0', '400',
+                         '413', '400', '400', '0', '100', '413', '413', '1'])
 
     def test_handler_map(self):
         self.source.with_name("routes.vel").write_text("""
@@ -449,6 +537,179 @@ class Modern(unittest.TestCase):
                     self.assertEqual(self.request(version, "/second"), b"second")
                     self.assertEqual(first.result(), b"first")
 
+    def test_last_handler_blocks_new_continue(self):
+        with self.server(1, tls=False) as server:
+            release = self.port_file.with_suffix(".release")
+            os.mkfifo(release, 0o600)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                first = pool.submit(self.request, "1.1", "/first")
+                self.marker(self.port_file.with_suffix(".entered"), server)
+                try:
+                    with socket.create_connection((LOCAL, self.port), timeout=5) as conn:
+                        conn.sendall(b"POST / HTTP/1.1\r\nHost: localhost\r\n"
+                                     b"Expect: 100-continue\r\nContent-Length: 4\r\n\r\n")
+                        with conn.makefile("rb") as stream:
+                            self.assertEqual(stream.readline().split()[:2], [b"HTTP/1.1", b"503"])
+                finally:
+                    release.write_text("yes")
+                self.assertEqual(first.result(), b"first")
+
+    def test_expect_preflight(self):
+        versions = ["1.1", "2"] + (["3"] if self.http3 else [])
+        for version in versions:
+            with self.subTest(version=version), self.server(1):
+                args = self.curl_args(version, "/ok")
+                invalid = subprocess.check_output(args + ["-H", "Expect: other", "-d", "data"], timeout=12)
+                self.assertEqual(invalid.splitlines()[-1], f"{version} 417".encode())
+                headers = self.port_file.with_suffix(".headers")
+                reply = subprocess.check_output(args + ["-D", str(headers), "--expect100-timeout", "0.5",
+                                                         "-H", "Expect: 100-continue", "-d", "data"], timeout=12)
+                self.assertEqual(reply, f"POST /ok Pico data\n{version} 200".encode())
+                self.assertTrue(headers.read_bytes().startswith(f"HTTP/{version} 100".encode()))
+
+    @contextmanager
+    def h2_connection(self, window=65535):
+        # A curl timeout can mask a missing 100 by sending DATA anyway.
+        # Keep complete control of the stream and never retry a request.
+        with socket.create_connection((LOCAL, self.port), timeout=4) as raw:
+            sock = raw
+            if self.tls:
+                ctx = ssl.create_default_context(cafile=self.ca)
+                ctx.set_alpn_protocols(["h2"])
+                sock = ctx.wrap_socket(raw, server_hostname="localhost")
+            with sock, sock.makefile("rb") as reader:
+                if self.tls:
+                    self.assertEqual(sock.selected_alpn_protocol(), "h2")
+
+                def send(kind, flags, stream, payload=b""):
+                    sock.sendall(len(payload).to_bytes(3, "big") + bytes((kind, flags))
+                                 + stream.to_bytes(4, "big") + payload)
+
+                def response(stream, status, on_stall=None):
+                    body = bytearray()
+                    headers = False
+                    credit = window
+                    while True:
+                        head = reader.read(9)
+                        self.assertEqual(len(head), 9, (stream, status))
+                        size = int.from_bytes(head[:3], "big")
+                        data = reader.read(size)
+                        self.assertEqual(len(data), size)
+                        kind, flags = head[3:5]
+                        if kind == 4 and not flags:
+                            send(4, 1, 0)  # SETTINGS ACK
+                        if kind == 6 and not flags:
+                            send(6, 1, 0, data)  # PING ACK during graceful shutdown
+                        if kind == 7:  # graceful GOAWAY may precede the last reply
+                            self.assertEqual(data[4:8], bytes(4), data)
+                            self.assertGreaterEqual(int.from_bytes(data[:4], "big"), stream)
+                        self.assertNotEqual(kind, 3, data)  # RST_STREAM
+                        if kind not in (0, 1):
+                            continue
+                        self.assertEqual(int.from_bytes(head[5:], "big"), stream)
+                        if kind == 1:  # HEADERS
+                            self.assertFalse(headers)
+                            self.assertTrue(flags & 4)  # END_HEADERS
+                            self.assertEqual(h2_status(data), status)
+                            if status == 100:
+                                self.assertFalse(flags & 1)  # no END_STREAM
+                                return
+                            headers = True
+                        else:
+                            self.assertTrue(headers, "DATA before response headers")
+                            self.assertLessEqual(len(data), credit)
+                            credit -= len(data)
+                            body.extend(data)
+                            if credit == 0 and not (flags & 1):
+                                if on_stall:
+                                    on_stall()
+                                credit = 65535
+                                send(8, 0, stream, credit.to_bytes(4, "big"))  # WINDOW_UPDATE
+                        if flags & 1:
+                            return bytes(body)
+
+                sock.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+                # Disable dynamic HPACK and set each stream's initial response window.
+                send(4, 0, 0, b"\x00\x01" + bytes(4) + b"\x00\x04" + window.to_bytes(4, "big"))
+                # HPACK indexed POST and scheme, literal :authority and :path.
+                prefix = (b"\x83\x87" if self.tls else b"\x83\x86") + b"\x01\x09localhost\x04"
+
+                def post(path=b"/ok"):
+                    return prefix + bytes([len(path)]) + path + h2_field(b"x-name", b"Pico")
+
+                yield send, response, post
+
+    def test_h2_expect_continue(self):
+        expect = h2_field(b"expect", b"100-continue")
+        length = h2_field(b"content-length", b"4")
+        for tls in (False, True):
+            with self.subTest(tls=tls), self.server(5, tls), self.h2_connection() as wire:
+                send, response, post = wire
+                send(1, 4, 1, post() + expect + length)
+                response(1, 100)  # no DATA whatsoever has been sent yet
+
+                # A normal sibling stream can finish while the upload waits.
+                send(1, 4, 3, post() + length)
+                send(0, 1, 3, b"next")
+                self.assertEqual(response(3, 200), b"POST /ok Pico next")
+                send(0, 1, 1, b"data")
+                self.assertEqual(response(1, 200), b"POST /ok Pico data")
+
+                send(1, 5, 5, post() + expect)  # END_STREAM on HEADERS
+                self.assertEqual(response(5, 200), b"POST /ok Pico ")
+                send(1, 4, 7, post() + expect + h2_field(b"content-length", b"0"))
+                send(0, 1, 7)
+                self.assertEqual(response(7, 200), b"POST /ok Pico ")
+
+                send(1, 4, 9, post(b"/trailers") + expect)
+                response(9, 100)
+                send(0, 0, 9, b"hi")
+                send(1, 5, 9, h2_field(b"x-end", b"yes"))
+                self.assertEqual(response(9, 200), b"hi-yes")
+
+    def test_h2_expect_rejected_before_body(self):
+        expect = h2_field(b"expect", b"100-continue")
+        cases = [(h2_field(b"expect", b"other"), 417),
+                 (expect + expect, 417),
+                 (expect + h2_field(b"content-length", b"16777217"), 413),
+                 (expect + h2_field(b"x", b"a") * 100, 431)]
+        for tls in (False, True):
+            with self.subTest(tls=tls), self.server(1, tls):
+                for fields, status in cases:
+                    with self.subTest(status=status), self.h2_connection() as wire:
+                        send, response, post = wire
+                        send(1, 4, 1, post() + fields)
+                        response(1, status)  # no interim response and no upload
+                self.assertEqual(self.request("2", "/ok"), b"GET /ok Pico ")
+
+    def test_h2_reset_pending_upload(self):
+        # Both streams are admitted, but only the completed upload should
+        # consume the listener's single allowed handler invocation.
+        for tls in (False, True):
+            with self.subTest(tls=tls), self.server(1, tls), self.h2_connection() as wire:
+                send, response, post = wire
+                fields = post() + h2_field(b"expect", b"100-continue") + h2_field(b"content-length", b"4")
+                for stream in (1, 3):
+                    send(1, 4, stream, fields)
+                    response(stream, 100)
+                send(3, 0, 1, b"\x00\x00\x00\x08")  # RST_STREAM CANCEL before DATA
+                send(0, 1, 3, b"live")
+                self.assertEqual(response(3, 200), b"POST /ok Pico live")
+
+    def test_h2_response_window(self):
+        for tls in (False, True):
+            with self.subTest(tls=tls), self.server(2, tls), self.h2_connection(window=2) as wire:
+                send, response, post = wire
+
+                def sibling():
+                    # Stream 1 has exhausted its two bytes. Stream 3 must
+                    # finish before we grant stream 1 any more credit.
+                    send(1, 5, 3, post(b"/other"))
+                    self.assertEqual(response(3, 200), b"POST /other Pico ")
+
+                send(1, 5, 1, post())
+                self.assertEqual(response(1, 200, on_stall=sibling), b"POST /ok Pico ")
+
     def test_tls_disconnect_during_handler(self):
         # The first client exits before its handler is allowed to write.
         # Neither the late response nor TLS shutdown may terminate the server.
@@ -555,6 +816,15 @@ class Modern(unittest.TestCase):
                 reply = runpy.run_path(str(Path(__file__).with_name("server.py")))["reply"]
                 status, fields, body = reply(stream)
                 self.assertEqual((status, fields[b"x-protocol"], body), (200, b"HTTP/1.1", b"hi-yes"))
+
+    def test_http10_ignores_continue(self):
+        with self.server(1, tls=False), socket.create_connection((LOCAL, self.port), timeout=5) as conn:
+            conn.sendall(b"POST /ok HTTP/1.0\r\nExpect: 100-continue\r\nContent-Length: 4\r\n"
+                         b"X-Name: Pico\r\n\r\ndata")
+            with conn.makefile("rb") as stream:
+                reply = runpy.run_path(str(Path(__file__).with_name("server.py")))["reply"]
+                status, _, body = reply(stream)
+                self.assertEqual((status, body), (200, b"POST /ok Pico data"))
 
     def test_secure_websocket(self):
         wire = runpy.run_path(str(Path(__file__).with_name("websocket.py")))

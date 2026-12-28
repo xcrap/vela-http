@@ -3,6 +3,7 @@
 mod bridge;
 mod config;
 mod dispatch;
+mod h2_server;
 mod h3_server;
 mod handoff;
 mod inbound;
@@ -214,7 +215,9 @@ fn run(
     handler: Handler,
     policy: dispatch::Policy,
 ) -> Result<String, String> {
-    if !(1..=32).contains(&workers) {
+    let mut budget = [0; 9];
+    budget[0] = workers;
+    if policy.check(6, &[], &[], &mut budget) != 0 {
         return Err("expected 1..32 HTTP handler workers".into());
     }
     let listener = LISTENERS
@@ -236,7 +239,7 @@ fn run(
         limits: listener.limits,
         worker_count: n,
         connections: Arc::new(Semaphore::new(listener.limits.connections)),
-        slots: Arc::new(Semaphore::new((2 * n).clamp(4, 32))),
+        slots: Arc::new(Semaphore::new(budget[1] as usize)),
         workers: Arc::new(Semaphore::new(n)),
         stop: watch::channel(false).0,
         remaining: (limit != 0).then(|| AtomicU64::new(limit)),
@@ -245,7 +248,7 @@ fn run(
         advertised,
     });
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(n.min(4))
+        .worker_threads(budget[2] as usize)
         .max_blocking_threads(n)
         .thread_stack_size(4 * 1024 * 1024)
         .enable_all()
@@ -273,7 +276,7 @@ unsafe extern "C" fn vx_http_listen_concurrent(addr: *const c_char, port: u64) -
 }
 
 #[no_mangle]
-unsafe extern "C" fn vx_http_run_policy(
+unsafe extern "C" fn vx_http_run_policy_v2(
     id: *const c_char,
     workers: u64,
     limit: u64,

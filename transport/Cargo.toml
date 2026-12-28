@@ -12,7 +12,9 @@ bytes = "1"
 http = "1"
 libc = "0.2"
 http-body-util = "0.1"
-hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper = { version = "1", features = ["server", "http1"] }
+h2 = "0.4.21"
+httpdate = "1"
 hyper-util = { version = "0.1", features = ["tokio"] }
 h3 = "0.0.9"
 h3-quinn = "0.0.12"

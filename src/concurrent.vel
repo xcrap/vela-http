@@ -96,3 +96,14 @@ fn clientCA(server: string, path: string) -> Result {
 fn reloadTLS(req: string) -> Result {
     return configure(req, "reloadTLS", "")
 }
+
+// Both transports snapshot seven counters in this order. Format only on
+// the calling Vela thread, after the native borrow has ended.
+fn metrics(key: string) -> Result {
+    counts = array(7)
+    metricSnapshot(key, mut counts)?
+    return success("{\"connections\":" + text(counts[0]) + ",\"accepted\":" + text(counts[1]) +
+        ",\"requests\":" + text(counts[2]) + ",\"active\":" + text(counts[3]) +
+        ",\"rejected\":" + text(counts[4]) + ",\"timeouts\":" + text(counts[5]) +
+        ",\"errors\":" + text(counts[6]) + "}")
+}

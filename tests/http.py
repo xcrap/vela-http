@@ -26,6 +26,28 @@ class Fixture(socketserver.StreamRequestHandler):
             key, value = line.split(b":", 1)
             headers[key.lower()] = value.strip()
         status = 200
+        if path == b"/interim":
+            self.wfile.write(b"HTTP/1.1 103 Early Hints\r\nX-Interim: only\r\n\r\n"
+                             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                             b"2\r\nok\r\n0\r\nX-Trailer: ignored\r\n\r\n")
+            return
+        if path in (b"/at-limit", b"/over-limit"):
+            fields = b"Content-Length: 2\r\nX-Long: "
+            padding = 65536 - len(fields) - 2 + (path == b"/over-limit")
+            self.wfile.write(b"HTTP/1.1 200 OK\r\n" + fields + b"x" * padding + b"\r\n\r\nok")
+            return
+        if path in (b"/duplicate", b"/ambiguous", b"/switch", b"/invalid-field"):
+            if method == b"POST":
+                self.rfile.read(int(headers[b"content-length"]))
+            if path == b"/switch":
+                self.wfile.write(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: chat\r\n\r\n")
+            elif path == b"/invalid-field":
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nX-Field: \xff\r\nContent-Length: 2\r\n\r\nok")
+            else:
+                more = b"content-length: 2\r\n\r\nok" if path == b"/duplicate" else (
+                    b"Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n")
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n" + more)
+            return
         if path == b"/echo" and method == b"POST":
             body = self.rfile.read(int(headers[b"content-length"]))
             body = headers[b"content-type"] + b"\n" + body
@@ -80,6 +102,8 @@ fn main() { print(42) }
         self.assertIn("http.get:", asm)
         self.assertNotIn("http.serve:", asm)
         self.assertNotIn("http.queue:", asm)
+        self.assertNotIn("http.clientRetryDelay:", asm)
+        self.assertNotIn("http.resumeDecision:", asm)
 
     def test_client(self):
         exe = self.build("""
@@ -114,6 +138,41 @@ fn main() { print(42) }
                 thread.join(5)
         self.assertEqual(actual, "São Miguel 🌊\ntext/plain; charset=utf-8\nPico ✨\ntrue\n"
                          "HTTP status 404\nHTTP status 302\ntrue\nHTTP response exceeds 16 MiB\n")
+
+    def test_one_shot_response_framing(self):
+        exe = self.build("""
+            fn main() {
+                base = arg(1)
+                for i in 0..3 {
+                    duplicate = http.get(base + "/duplicate")
+                    ambiguous = http.post(base + "/ambiguous", "body")
+                    upgrade = http.get(base + "/switch")
+                    invalid = http.get(base + "/invalid-field")
+                    large = http.get(base + "/over-limit")
+                    print(duplicate.error)
+                    print(ambiguous.error)
+                    print(upgrade.error)
+                    print(invalid.error)
+                    print(large.error)
+                    print(http.get(base + "/at-limit")?)
+                    print(http.get(base + "/interim")?)
+                }
+            }
+        """)
+        with socketserver.TCPServer((LOCAL, 0), Fixture) as server:
+            thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+            thread.start()
+            try:
+                url = "http://%s:%d" % server.server_address
+                actual = subprocess.check_output([exe, url], timeout=20, text=True)
+            finally:
+                server.shutdown()
+                thread.join(5)
+        self.assertEqual(actual.splitlines(), [
+            "conflicting HTTP response framing", "conflicting HTTP response framing",
+            "unexpected HTTP protocol switch", "invalid HTTP response header or headers exceed 64 KiB",
+            "invalid HTTP response header or headers exceed 64 KiB", "ok", "ok"
+        ] * 3)
 
     def test_binary_codecs(self):
         exe = self.build(r"""
@@ -165,7 +224,11 @@ fn main() { print(42) }
             port = probe.getsockname()[1]
         exe = self.build(f'fn main() {{ http.serve({port}, "Pico", 1)? }}')
         for raw, status in [(b"GET / HTTP/1.0\r\n\r\n", b"200"),
-                            (b"GET / HTTP/1.1\r\nX-Test: \0", b"400")]:
+                            (b"GET / HTTP/1.1\r\nX-Test: \0", b"400"),
+                            (b"GET / HTTP/1.1\n", b"400"),
+                            (b"GET / HTTP/1.1\rX", b"400"),
+                            (b"GET / HTTP/1.1\r\nHost: localhost\n", b"400"),
+                            (b"GET / HTTP/1.1\r\nHost: localhost\r\r", b"400")]:
             with subprocess.Popen([exe], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
                 try:
                     deadline = time.monotonic() + 5
@@ -211,6 +274,8 @@ fn main() { print(42) }
         cases = [
             ("GET / HTTP/1.1\r\n" + host, 200),
             ("HEAD / HTTP/1.0\r\n", 200),
+            ("GET / HTTP/1.0\r\nExpect: 100-continue\r\n", 200),
+            ("GET / HTTP/1.0\r\nExpect: other\r\n", 417),
             ("GET /?query=1 HTTP/1.1\r\n" + host, 200),
             ("GET /missing HTTP/1.1\r\n" + host, 404),
             ("POST / HTTP/1.1\r\n" + host, 405),

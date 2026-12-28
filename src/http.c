@@ -85,16 +85,48 @@ static size_t receive_body(char *ptr, size_t width, size_t count, void *ctx) {
     return n;
 }
 
+// A one-shot transfer borrows each line synchronously. A failed policy
+// transfers its diagnostic directly to the result after libcurl cleanup.
+typedef vx_count (*fetch_policy)(const uint8_t *, size_t, uint64_t *, size_t, uint64_t);
+typedef struct {
+    CURL *easy;
+    fetch_policy check;
+    uint64_t state[4];
+    const char *error;
+} fetch_head;
+
+static size_t fetch_header(char *p, size_t width, size_t count, void *ctx) {
+    fetch_head *head = ctx;
+    if (head->error || !width || count > 65536 / width) return 0;
+    size_t n = count * width, len = n;
+    if (len && p[len-1] == '\n') --len;
+    if (len && p[len-1] == '\r') --len;
+    long status = 0;
+    if (!len && curl_easy_getinfo(head->easy, CURLINFO_RESPONSE_CODE, &status) != CURLE_OK) return 0;
+    vx_count result = head->check((const uint8_t *)p, len, head->state, 4, status);
+    if (*result.error) {
+        head->error = result.error;
+        return 0;
+    }
+    vx_release(result.error);
+    if (result.value && !vx_utf8(p, len)) {
+        head->error = vx_error("invalid HTTP response header or headers exceed 64 KiB").error;
+        return 0;
+    }
+    return n;
+}
+
 // The media field is fixed by the bundled Vela client. An empty field
 // selects GET. Return a status only when the full transfer completed.
-vx_result vx_http_fetch_native(const char *url, const char *data, const char *media,
-        uint64_t connect_ms, uint64_t timeout_ms, uint64_t *out, uint64_t words) {
+vx_result vx_http_fetch_checked(const char *url, const char *data, const char *media,
+        uint64_t connect_ms, uint64_t timeout_ms, uint64_t *out, uint64_t words, fetch_policy check) {
     if (words != 1) return vx_error("expected one HTTP status word");
     out[0] = 0;
     CURL *handle = curl_easy_init();
     if (!handle) return vx_error("HTTP client initialization failed");
     struct curl_slist *headers = NULL;
     response body = {.easy = handle};
+    fetch_head head = {.easy = handle, .check = check};
     CURLcode code;
     long status = 0;
     vx_result result;
@@ -115,6 +147,11 @@ vx_result vx_http_fetch_native(const char *url, const char *data, const char *me
     SET(CURLOPT_TIMEOUT_MS, (long)timeout_ms);
     SET(CURLOPT_WRITEFUNCTION, receive_body);
     SET(CURLOPT_WRITEDATA, &body);
+    if (check) {
+        SET(CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
+        SET(CURLOPT_HEADERFUNCTION, fetch_header);
+        SET(CURLOPT_HEADERDATA, &head);
+    }
     if (*media) {
         headers = curl_slist_append(NULL, media);
         if (!headers) {
@@ -131,12 +168,16 @@ vx_result vx_http_fetch_native(const char *url, const char *data, const char *me
 done:
     curl_easy_cleanup(handle);
     curl_slist_free_all(headers);
-    if (body.failure) {
+    if (head.error) {
+        result = (vx_result){VX_EMPTY, head.error};
+    } else if (body.failure) {
         result = vx_error(body.failure);
     } else if (code != CURLE_OK) {
         result = vx_error(curl_easy_strerror(code));
     } else if (!status) {
         result = vx_error("HTTP status 0");
+    } else if (check && head.state[3] != (uint64_t)status) {
+        result = vx_error("invalid HTTP status");
     } else {
         out[0] = (uint64_t)status;
         if (!body.len) result = vx_ok("", 0);
@@ -149,6 +190,11 @@ done:
 }
 
 // Standalone C callers have no embedded Vela module.
+vx_result vx_http_fetch_native(const char *url, const char *data, const char *media,
+        uint64_t connect_ms, uint64_t timeout_ms, uint64_t *out, uint64_t words) {
+    return vx_http_fetch_checked(url, data, media, connect_ms, timeout_ms, out, words, NULL);
+}
+
 static vx_result request(const char *url, const char *data) {
     if (strncasecmp(url, "http://", 7) && strncasecmp(url, "https://", 8))
         return vx_error("expected an http:// or https:// URL");

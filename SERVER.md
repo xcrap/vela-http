@@ -151,6 +151,9 @@ to make progress and enforce receive deadlines.
 
 HTTP/1.1 requires a single Host field. The server accepts Content-Length,
 chunked requests with extensions and trailers, and `Expect: 100-continue`.
+HTTP/1.0 ignores this expectation. Other or repeated expectations receive
+417. Header lines must end with CRLF. A bare LF or a CR followed by a
+different byte receives 400 as soon as the server sees it.
 It validates and ignores chunk extensions. It rejects ambiguous framing,
 folded fields and trailers that would change framing, routing or credentials.
 A rejection closes the connection. With streaming enabled, a bad body

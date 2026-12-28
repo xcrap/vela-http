@@ -53,29 +53,27 @@ uint64_t vx_http_has_codec(const char *coding) {
     return 1;
 }
 
-vx_result vx_http_compress_bytes(const char *coding, const uint8_t *input, size_t n) {
-    if (n > BODY_LIMIT) return vx_error("HTTP compression input exceeds 16 MiB");
+// The checked Vela caller supplies distinct borrowed buffers and the
+// selected codec level. Keep ABI width checks at the provider boundary.
+vx_count vx_http_compress_into(const char *coding, const uint8_t *input, size_t n,
+                               uint8_t *data, size_t cap, uint64_t level) {
+    if (!cap || cap > UINT_MAX || n > UINT_MAX || level > INT_MAX)
+        return (vx_count){0, vx_error("invalid HTTP compression arguments").error};
     http_codec c = {0};
-    if (!http_load_codec(coding, &c)) return vx_error("HTTP codec unavailable");
-    size_t cap = n + n / 8 + 1024;
-    if (cap > BODY_LIMIT) cap = BODY_LIMIT;
-    uint8_t *data = malloc(cap);
-    if (!data) {
-        dlclose(c.lib);
-        return vx_error("HTTP compression allocation failed");
-    }
+    if (!http_load_codec(coding, &c))
+        return (vx_count){0, vx_error("HTTP codec unavailable").error};
     if (!n) input = (const uint8_t *)"";
     size_t written = 0;
     if (c.zstd) {
         // Zstd errors are negative size_t values outside the output range.
-        written = c.zstd(data, cap, input, n, 3);
+        written = c.zstd(data, cap, input, n, (int)level);
     } else if (c.brotli) {
         size_t used = cap;
-        if (c.brotli(4, 22, 0, n, input, &used, data)) written = used;
+        if (c.brotli((int)level, 22, 0, n, input, &used, data)) written = used;
 #ifdef HTTP_HAVE_ZLIB
     } else {
         z_stream stream = {0};
-        if (c.init(&stream, 5, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY,
+        if (c.init(&stream, (int)level, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY,
                    ZLIB_VERSION, sizeof stream) == Z_OK) {
             stream.next_in = (Bytef *)input;
             stream.avail_in = (uInt)n;
@@ -87,8 +85,7 @@ vx_result vx_http_compress_bytes(const char *coding, const uint8_t *input, size_
 #endif
     }
     dlclose(c.lib);
-    vx_result result = written && written <= cap ? vx_http_blob(data, written)
-        : vx_error("HTTP compression failed or output exceeded 16 MiB");
-    free(data);
-    return result;
+    // Zero lets the Vela caller distinguish an unsuccessful codec run
+    // from an unavailable provider. A valid compressed frame is nonempty.
+    return (vx_count){written <= cap ? written : 0, VX_EMPTY};
 }

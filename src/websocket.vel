@@ -11,6 +11,54 @@ fn wsOptions() -> WsOptions {
     return WsOptions("", 5000, "", false)
 }
 
+// Validate the WebSocket URL before translating only its scheme. libcurl
+// then parses the authority and target used for both dialing and Host.
+fn wsTransportURL(url: string) -> Result {
+    start = 5
+    scheme = "http://"
+    if clientNamed(url, 0, 6, "wss://") {
+        start = 6
+        scheme = "https://"
+    } else if !clientNamed(url, 0, 5, "ws://") {
+        return failure("expected a ws:// or wss:// URL")
+    }
+    if url.len <= start || url.len > 8192 || url[start] == '/' { return failure("invalid WebSocket URL") }
+    for c in url {
+        if c == '#' || c == 92 { return failure("invalid WebSocket URL") }
+        if c <= 32 || c >= 127 { return failure("expected a percent-encoded WebSocket URL") }
+    }
+    return success(scheme + slice(url, start, url.len)?)
+}
+
+// A connection always gets a positive deadline. Polling with zero waits
+// for no I/O but still makes one bounded pass over staged data.
+fn wsOpen(url: string, headers: string, timeout: u64, protocols: string, deflate: bool) -> Result {
+    if timeout == 0 || timeout > 300_000 { return failure("WebSocket timeout must be 1..300000 ms") }
+    target = wsTransportURL(url)?
+    if headers.len >= 16384 { return failure("invalid or reserved WebSocket request header") }
+    return wsOpenNative(target, headers, timeout, protocols, deflate)
+}
+
+fn wsAccept(request: string, timeout: u64, protocols: string, deflate: bool) -> Result {
+    if timeout == 0 || timeout > 300_000 { return failure("WebSocket timeout must be 1..300000 ms") }
+    return wsAcceptNative(request, timeout, protocols, deflate)
+}
+
+fn wsPoll(id: string, ms: u64) -> Result {
+    if ms > 300_000 { return failure("WebSocket wait must be 0..300000 ms") }
+    return wsPollNative(id, ms)
+}
+
+fn wsFlush(id: string, ms: u64) -> Result {
+    if ms > 300_000 { return failure("WebSocket wait must be 0..300000 ms") }
+    return wsFlushNative(id, ms)
+}
+
+fn wsWaitAny(ms: u64) -> Result {
+    if ms > 300_000 { return failure("WebSocket wait must be 0..300000 ms") }
+    return wsWaitAnyNative(ms)
+}
+
 fn wsDial(url: string, options: WsOptions) -> Result {
     return wsOpen(url, options.headers, options.timeoutMs, options.protocols, options.deflate)
 }
@@ -355,23 +403,99 @@ fn wsValidClose(code: u64, fromClient: bool) -> bool {
         (code >= 3000 && code <= 4999)
 }
 
-// Parse a complete close payload or a frame header. Flags indicate client
-// role (1), negotiated deflate (2), open fragment (4), close payload (8).
-// Return zero for incomplete headers, a close status on failure or the
-// number of header bytes. Never consume a partial header or trust its size.
-fn wsWireParse(input: u8[], mut frame: u64[], flags: u64, size: u64, fragments: u64) -> u64 {
-    if frame.len < 5 { return 1002 }
+// A complete, already unmasked payload. The first two words carry the
+// peer's close code and the number of bytes to echo. A close reason is raw
+// UTF-8, while a delivered text message must also be a valid Vela string.
+fn wsClosePayload(input: u8[], mut result: u64[], client: bool) -> u64 {
+    if result.len < 2 || input.len == 1 || input.len > 125 { return 1002 }
+    result[0] = 0
+    result[1] = 0
+    if input.len == 0 { return 0 }
+    code = input[0] * 256 + input[1]
+    if !wsValidClose(code, !client) { return 1002 }
+    if !scan.utf8(input, 2, input.len) { return 1007 }
+    result[0] = code
+    // A server cannot send 1010, even when acknowledging a client close.
+    if code != 1010 { result[1] = input.len }
+    return 0
+}
+
+// Completion uses the opcode of this frame and that of the initial data
+// frame. Control frames never consume an unfinished message. Actions are
+// ignore (0), deliver (1), discard (2), inflate and retry (3), peer closed
+// (4), reply close (8), reply pong (10), or a protocol error close code.
+fn wsComplete(data: u8[], mut result: u64[], flags: u64, opcode: u64, message: u64) -> u64 {
+    if result.len < 2 { return 1002 }
     client = (flags & 1) != 0
-    if (flags & 8) != 0 {
-        if input.len == 1 || input.len > 125 { return 1002 }
-        frame[0] = 0
-        if input.len > 0 {
-            code = input[0] * 256 + input[1]
-            if !wsValidClose(code, !client) { return 1002 }
-            frame[0] = code
-        }
-        return 0
+    compressed = (flags & 2) != 0
+    final = (flags & 4) != 0
+    closing = (flags & 8) != 0
+    if opcode >= 8 {
+        if !final || data.len > 125 { return 1002 }
+        if opcode == 9 { return 10 }
+        if opcode == 10 { return 0 }
+        if opcode != 8 { return 1002 }
+        error = wsClosePayload(data, mut result, client)
+        if error != 0 { return error }
+        if closing { return 4 }
+        return 8
     }
+    if (message != 1 && message != 2) || (opcode != 0 && opcode != message) { return 1002 }
+    if data.len > 16_777_216 { return 1009 }
+    if !final { return 0 }
+    if compressed { return 3 }
+    if message == 1 {
+        if !scan.utf8(data, 0, data.len) { return 1007 }
+        for c in data {
+            if c == 0 { return 1003 }
+        }
+    }
+    if closing { return 2 }
+    return 1
+}
+
+// Readiness is independent of poll's platform-specific event numbers.
+// Return bits for reading, writing, a consumable event, immediate work,
+// control reply priority, permission to hand off and terminal state.
+fn wsReadiness(state: u64[]) -> u64 {
+    if state.len < 10 { return 0 }
+    output = state[0] != 0
+    reply = state[1] != 0
+    started = state[2] != 0
+    callback = state[3] != 0
+    closing = state[4] != 0
+    complete = state[5] != 0
+    terminal = state[6] != 0 || state[7] != 0
+    fresh = state[8] != 0
+    probe = state[9] != 0
+    ready = 0
+    if terminal { ready = ready | 64 }
+    if terminal || complete {
+        ready = ready | 4
+    } else if !reply && !(callback && output) {
+        ready = ready | 1
+    }
+    if output || reply { ready = ready | 2 }
+    if probe || complete || terminal { ready = ready | 8 }
+    // A control reply can overtake an unsent message, but never interrupt
+    // a frame in progress or overtake a callback's final queued message.
+    if reply && !started && (!closing || !output) { ready = ready | 16 }
+    if fresh && !callback && !closing && !terminal && !complete && !output && !reply {
+        ready = ready | 32
+    }
+    return ready
+}
+
+// One static callback handles frame headers (0..7), close payloads (8),
+// completed frames (16..31) and readiness (32). For a header, flags indicate
+// client role (1), negotiated deflate (2) and an open fragment (4). Return
+// zero for a partial header, a close code on failure or the header length.
+fn wsWireParse(input: u8[], mut frame: u64[], flags: u64, size: u64, fragments: u64) -> u64 {
+    if flags == 32 { return wsReadiness(frame) }
+    if flags >= 32 || frame.len < 5 { return 1002 }
+    if (flags & 16) != 0 { return wsComplete(input, mut frame, flags, size, fragments) }
+    client = (flags & 1) != 0
+    if (flags & 8) != 0 { return wsClosePayload(input, mut frame, client) }
     if input.len < 2 { return 0 }
     opcode = input[0] & 15
     final = input[0] >> 7
@@ -410,10 +534,35 @@ fn wsWireParse(input: u8[], mut frame: u64[], flags: u64, size: u64, fragments: 
     return pos
 }
 
+// Check local arguments and callback eligibility before touching queued I/O.
+// The native adapter copies this diagnostic into a bounded scratch buffer.
+fn wsSendError(opcode: u64, size: u64, flags: u64) -> string {
+    queue = (flags & 1) != 0
+    callback = (flags & 2) != 0
+    closing = (flags & 4) != 0
+    unread = (flags & 8) != 0
+    pending = (flags & 32) != 0
+    if closing { return "WebSocket closing" }
+    if opcode == 8 {
+        if size > 123 { return "WebSocket close reason exceeds 123 bytes" }
+        if callback && unread { return "read the WebSocket callback message before closing" }
+        return ""
+    }
+    if callback && !queue { return "use wsQueue or wsQueueBytes in a WebSocket callback" }
+    if opcode == 9 && size > 125 { return "WebSocket ping exceeds 125 bytes" }
+    if size > 16_777_216 { return "WebSocket message exceeds 16 MiB" }
+    if queue && pending { return "WebSocket send queue full" }
+    return ""
+}
+
 // A mask starts at byte zero of each frame. The caller preserves offset
 // across partial reads. For output it supplies a fresh random 32-bit mask.
 // Modes 4 and 8 transform a payload and write a close code respectively.
+// Mode 16 returns the length of a send diagnostic, zero for success.
 fn wsWireWrite(mut data: u8[], opcode: u64, size: u64, mask: u64, offset: u64, flags: u64) -> u64 {
+    if (flags & 16) != 0 {
+        return wireLiteral(mut data, 0, wsSendError(opcode, size, flags))
+    }
     client = (flags & 1) != 0
     if (flags & 4) != 0 {
         if offset > 16_777_216 || data.len > 16_777_216 - offset { return 0 }
@@ -430,6 +579,10 @@ fn wsWireWrite(mut data: u8[], opcode: u64, size: u64, mask: u64, offset: u64, f
         return 2
     }
     if data.len < 14 || size > 16_777_216 { return 0 }
+    if opcode != 1 && opcode != 2 {
+        if opcode < 8 || opcode > 10 || size > 125 || (flags & 2) != 0 { return 0 }
+        if opcode == 8 && size == 1 { return 0 }
+    }
     data[0] = 128 | opcode | ((flags & 2) << 5)
     extra = 0
     marker = size

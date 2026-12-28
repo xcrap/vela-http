@@ -6,7 +6,7 @@
 #include <CommonCrypto/CommonDigest.h>
 #endif
 
-enum { WS_SLOTS = 1024, WS_HEAD = 16384, WS_TIMEOUT = 300000,
+enum { WS_SLOTS = 1024, WS_HEAD = 16384,
        WS_SHARED = 64 * 1024 * 1024, WS_STEP = 64 * 1024 };
 // Named Vela functions have static lifetime. Store only code addresses, never
 // borrowed Vela data, including when a socket moves to the callback thread.
@@ -16,7 +16,11 @@ typedef uint64_t (*ws_parse_fn)(const uint8_t *, uint64_t, uint64_t *, uint64_t,
                                 uint64_t, uint64_t, uint64_t);
 typedef uint64_t (*ws_write_fn)(uint8_t *, uint64_t, uint64_t, uint64_t,
                                 uint64_t, uint64_t, uint64_t);
+// Operation-specific flags shared with wsWireParse and wsWireWrite.
 enum { WS_CLIENT = 1, WS_COMPRESSED = 2, WS_CONTINUE = 4, WS_MASK = 4, WS_CLOSE = 8 };
+enum { WS_FINISH = 16, WS_FINAL = 4, WS_CLOSING = 8, WS_READY = 32 };
+enum { WS_VALIDATE = 16, WS_QUEUED = 1, WS_CALLBACK = 2, WS_SEND_CLOSING = 4,
+       WS_UNREAD = 8, WS_PENDING = 32 };
 
 typedef struct {
     unsigned char *data;
@@ -335,7 +339,6 @@ vx_result vx_http_ws_accept(const char *request, uint64_t timeout,
                             const char *protocols, uint64_t compression,
                             ws_handshake_fn handshake, ws_parse_fn parse, ws_write_fn write) {
     if (ws_active) return vx_error("cannot upgrade inside a WebSocket callback");
-    if (!timeout || timeout > WS_TIMEOUT) return vx_error("WebSocket timeout must be 1..300000 ms");
     if (compression && !ws_has_deflate()) return vx_error("WebSocket compression unavailable");
     ws_socket *s = ws_new(timeout, parse, write);
     if (!s) return vx_error("WebSocket limit reached");
@@ -408,21 +411,12 @@ static const char *ws_dial(ws_socket *s, const char *url) {
 // libcurl lacks its own WebSocket engine.
 static const char *ws_open(ws_socket *s, const char *url, const char *headers,
                            const char *protocols, ws_handshake_fn handshake, bool compression) {
-    bool secure = !strncasecmp(url, "wss://", 6);
-    if (!secure && strncasecmp(url, "ws://", 5)) return "expected a ws:// or wss:// URL";
-    const char *authority = url + (secure ? 6 : 5);
-    if (!*authority || *authority == '/' || strpbrk(url, "#\\") || strlen(url) > 8192)
-        return "invalid WebSocket URL";
-    for (const unsigned char *p = (const unsigned char *)url; *p; ++p)
-        if (*p <= 32 || *p >= 127) return "expected a percent-encoded WebSocket URL";
-    if (strlen(headers) >= WS_HEAD) return "invalid or reserved WebSocket request header";
-    char target[8196], head[WS_HEAD + 1];
-    snprintf(target, sizeof target, "%s://%s", secure ? "https" : "http", authority);
+    char head[WS_HEAD + 1];
     CURLU *parsed = curl_url();
     char *host = NULL, *port = NULL, *path = NULL, *query = NULL;
     char key[25], expected[29];
     const char *error = "invalid WebSocket URL";
-    if (!parsed || curl_url_set(parsed, CURLUPART_URL, target, CURLU_DISALLOW_USER)
+    if (!parsed || curl_url_set(parsed, CURLUPART_URL, url, CURLU_DISALLOW_USER)
         || curl_url_get(parsed, CURLUPART_HOST, &host, 0)
         || curl_url_get(parsed, CURLUPART_PATH, &path, 0)) goto done;
     CURLUcode rc = curl_url_get(parsed, CURLUPART_QUERY, &query, 0);
@@ -452,7 +446,7 @@ static const char *ws_open(ws_socket *s, const char *url, const char *headers,
     n += (size_t)prefix;
 
     int64_t deadline = now_ms() + s->timeout;
-    error = ws_dial(s, target);
+    error = ws_dial(s, url);
     if (error) goto done;
     error = "WebSocket handshake failed or timed out";
     if (!ws_write(s, head, (size_t)n, deadline)) goto done;
@@ -478,7 +472,6 @@ vx_result vx_http_ws_open(const char *url, const char *headers, uint64_t timeout
                           const char *protocols, uint64_t compression,
                           ws_handshake_fn handshake, ws_parse_fn parse, ws_write_fn write) {
     if (ws_active) return vx_error("cannot connect inside a WebSocket callback");
-    if (!timeout || timeout > WS_TIMEOUT) return vx_error("WebSocket timeout must be 1..300000 ms");
     if (compression && !ws_has_deflate()) return vx_error("WebSocket compression unavailable");
     ws_socket *s = ws_new(timeout, parse, write);
     if (!s) return vx_error("WebSocket limit reached");
@@ -503,10 +496,10 @@ static size_t ws_packet(ws_socket *s, unsigned char *dst, unsigned opcode,
     uint32_t mask = 0;
     if (s->client) arc4random_buf(&mask, sizeof mask);
     unsigned flags = (s->client ? WS_CLIENT : 0) | (compressed ? WS_COMPRESSED : 0);
-    size_t header = s->io->write(dst, 14, opcode, n, mask, 0, flags);
-    if (header < 2 || header > 14 || (opcode >= 8 && header > 6)) return 0;
+    uint64_t header = s->io->write(dst, 14, opcode, n, mask, 0, flags);
+    if (header < 2 || header > 14 || (opcode >= 8 && header != (s->client ? 6 : 2))) return 0;
     if (n) memmove(dst + header, buf, n);
-    if (s->client) s->io->write(dst + header, n, 0, 0, mask, 0, WS_MASK);
+    if (s->client && s->io->write(dst + header, n, 0, 0, mask, 0, WS_MASK) != n) return 0;
     return header + n;
 }
 
@@ -514,14 +507,35 @@ static bool ws_pending(ws_live *io) {
     return io->output.len || io->reply_len;
 }
 
-// Control replies may overtake an unsent message, but never interrupt a frame.
+// Supply facts about native queues and descriptors. Vela chooses which
+// operations are eligible independently of the platform's poll constants.
+enum { WS_READ = 1, WS_WRITE = 2, WS_EVENT = 4, WS_IMMEDIATE = 8,
+       WS_REPLY_FIRST = 16, WS_HANDOFF = 32, WS_TERMINAL = 64 };
+static unsigned ws_readiness(ws_live *io) {
+    uint64_t state[] = {
+        io->output.len, io->reply_len, io->sent, io->handler != NULL,
+        io->closing, io->complete, *io->error != 0, io->peer_closed, io->can_handoff, io->probe
+    };
+    uint64_t ready = io->parse((const uint8_t *)"", 0, state, sizeof state / sizeof *state, WS_READY, 0, 0);
+    if (ready > 127 || !(ready & (WS_READ | WS_WRITE | WS_EVENT))) {
+        strcpy(io->error, "invalid WebSocket readiness");
+        return WS_TERMINAL | WS_EVENT | WS_IMMEDIATE;
+    }
+    return (unsigned)ready;
+}
+
+static short ws_interest(unsigned state) {
+    return ((state & WS_READ) ? POLLIN : 0) | ((state & WS_WRITE) ? POLLOUT : 0);
+}
+
 static bool ws_pump_output(ws_socket *s, size_t *quota) {
     ws_live *io = s->io;
     while (*quota && ws_pending(io)) {
-        bool reply = io->reply_len && !io->sent && (!io->closing || !io->output.len);
+        bool reply = io->reply_len && (ws_readiness(io) & WS_REPLY_FIRST);
         unsigned char *buf = reply ? io->reply : io->output.data;
         size_t *offset = reply ? &io->reply_sent : &io->sent;
         size_t len = reply ? io->reply_len : io->output.len;
+        if (*offset >= len) return false;
         size_t left = len - *offset;
         ssize_t n = ws_try_io(s, true, buf + *offset, left < *quota ? left : *quota);
         if (n < 0) return false;
@@ -553,14 +567,13 @@ vx_result vx_http_ws_flush(const char *id, uint64_t ms) {
     ws_socket *s = ws_get(id);
     if (!s) return vx_error(ws_invalid);
     if (ws_active && ms) return vx_error("use wsFlush(id, 0) in a WebSocket callback");
-    if (ms > WS_TIMEOUT) return vx_error("WebSocket wait must be 0..300000 ms");
     if (*s->io->error) return ws_fail(s, s->io->error);
     int status = ws_flush_until(s, now_ms() + ms);
     if (status < 0) return ws_fail(s, "WebSocket connection interrupted");
     return http_number(status);
 }
 
-static bool ws_enqueue(ws_socket *s, unsigned opcode, const void *buf, size_t n) {
+static const char *ws_enqueue(ws_socket *s, unsigned opcode, const void *buf, size_t n) {
     ws_buffer *out = &s->io->output;
     bool compressed = s->io->compressed && opcode < 8 && ws_deflate(out, buf, n);
     if (compressed) {
@@ -568,23 +581,36 @@ static bool ws_enqueue(ws_socket *s, unsigned opcode, const void *buf, size_t n)
         n = out->len;
     } else if (!ws_reserve(out, n + 14)) {
         ws_free(out);
-        return false;
+        return "WebSocket buffer limit reached";
     }
     out->len = ws_packet(s, out->data, opcode, buf, n, compressed);
-    return true;
+    if (out->len) return NULL;
+    ws_free(out);
+    return "WebSocket frame encoding failed";
+}
+
+// Use a caller-owned diagnostic buffer. A rejected local operation does not
+// consume a message, invalidate the socket or modify an outstanding write.
+static bool ws_can_send(ws_live *io, unsigned opcode, size_t n, bool queue, char reason[80]) {
+    unsigned flags = WS_VALIDATE | (queue ? WS_QUEUED : 0) | (ws_active ? WS_CALLBACK : 0)
+                   | (io->closing ? WS_SEND_CLOSING : 0) | (io->complete ? WS_UNREAD : 0)
+                   | (io->output.len && !*io->error ? WS_PENDING : 0);
+    size_t len = io->write((uint8_t *)reason, 80, opcode, n, 0, 0, flags);
+    if (!len) return true;
+    if (len >= 80) strcpy(reason, "invalid WebSocket operation");
+    else reason[len] = 0;
+    return false;
 }
 
 static vx_result ws_send(ws_socket *s, unsigned opcode, const void *buf, size_t n, bool queue) {
     if (!s) return vx_error(ws_invalid);
-    if (s->io->closing) return vx_error("WebSocket closing");
-    if (ws_active && !queue) return vx_error("use wsQueue or wsQueueBytes in a WebSocket callback");
-    if (opcode == 9 && n > 125) return vx_error("WebSocket ping exceeds 125 bytes");
-    if (n > BODY_LIMIT) return vx_error("WebSocket message exceeds 16 MiB");
+    char reason[80];
+    if (!ws_can_send(s->io, opcode, n, queue, reason)) return vx_error(reason);
     if (*s->io->error) return ws_fail(s, s->io->error);
     int64_t deadline = now_ms() + s->timeout;
-    if (queue && s->io->output.len) return vx_error("WebSocket send queue full");
     if (!queue && ws_flush_until(s, deadline) != 1) return ws_io_failure(s, deadline);
-    if (!ws_enqueue(s, opcode, buf, n)) return vx_error("WebSocket buffer limit reached");
+    const char *error = ws_enqueue(s, opcode, buf, n);
+    if (error) return vx_error(error);
     if (!queue && ws_flush_until(s, deadline) != 1) return ws_io_failure(s, deadline);
     return vx_ok("", 0);
 }
@@ -623,8 +649,10 @@ static void ws_consume(ws_live *io) {
     io->probe = true;
 }
 
-static void ws_reply(ws_socket *s, unsigned opcode, const void *buf, size_t n) {
+static bool ws_reply(ws_socket *s, unsigned opcode, const void *buf, size_t n) {
+    if (n > sizeof s->io->frame.control || s->io->reply_len) return false;
     s->io->reply_len = ws_packet(s, s->io->reply, opcode, buf, n, false);
+    return s->io->reply_len != 0;
 }
 
 // Terminal errors are retained until the caller can identify their socket.
@@ -634,7 +662,7 @@ static void ws_stop(ws_socket *s, unsigned code, const char *why) {
     snprintf(io->error, sizeof io->error, "%s", why);
     if (!io->closing && code && !io->sent) {
         unsigned char data[2];
-        if (io->write(data, 2, code, 0, 0, 0, WS_CLOSE | (s->client ? WS_CLIENT : 0)))
+        if (io->write(data, 2, code, 0, 0, 0, WS_CLOSE | (s->client ? WS_CLIENT : 0)) == 2)
             ws_reply(s, 8, data, 2);
     }
     if (!io->sent && io->reply_len) {
@@ -643,53 +671,74 @@ static void ws_stop(ws_socket *s, unsigned code, const char *why) {
     }
 }
 
+// A borrowed message is valid until inflation replaces its allocation.
+// Ask again with the uncompressed bytes before exposing the message.
+enum { WS_IGNORE, WS_DELIVER, WS_DISCARD, WS_INFLATE, WS_PEER_CLOSED,
+       WS_ACK = 8, WS_PONG = 10 };
 static void ws_end_frame(ws_socket *s) {
     ws_live *io = s->io;
     ws_frame *f = &io->frame;
     f->active = false;
-    if (f->opcode == 8) {
-        unsigned char *data = f->control;
-        uint64_t close[5] = {0};
-        unsigned flags = WS_CLOSE | (s->client ? WS_CLIENT : 0);
-        if (io->parse(data, f->len, close, 5, flags, 0, 0)) goto protocol;
-        unsigned code = (unsigned)close[0];
-        if (f->len && !vx_validate_utf8(data + 2, f->len - 2, 0)) goto utf8;
-        io->peer_closed = true;
-        if (!io->closing) {
-            char reason[48];
-            snprintf(reason, sizeof reason, "WebSocket peer closed (%u)", code);
-            ws_reply(s, 8, data, code == 1010 ? 0 : f->len);
-            ws_stop(s, 0, code ? reason : "WebSocket peer closed");
-        }
-        return;
-    }
-    if (f->opcode == 9) ws_reply(s, 10, f->control, f->len);
-    if (f->opcode >= 8 || !f->final) return;
-    ws_buffer *m = &io->message;
-    if (io->inflate_message) {
-        unsigned code = ws_inflate(m);
+    bool control = f->opcode >= 8;
+    unsigned flags = WS_FINISH | (s->client ? WS_CLIENT : 0) | (f->final ? WS_FINAL : 0)
+                   | (io->closing ? WS_CLOSING : 0) | (io->inflate_message ? WS_COMPRESSED : 0);
+    uint64_t result[5] = {0};
+    uint64_t action = io->parse(control ? f->control : io->message.data,
+                                 control ? f->len : io->message.len,
+                                 result, 5, flags, f->opcode, io->opcode);
+    // Only completed data frames can transfer ownership of the message.
+    bool data = !control && f->final;
+    if (action == WS_INFLATE) {
+        if (!data || !io->inflate_message) goto invalid;
+        unsigned code = ws_inflate(&io->message);
         if (code) {
             ws_stop(s, code, code == 1009 ? "WebSocket message limit exceeded" :
                     code == 1011 ? "WebSocket decompression unavailable" :
                                    "invalid WebSocket compressed data");
             return;
         }
+        action = io->parse(io->message.data, io->message.len, result, 5,
+                           flags & ~WS_COMPRESSED, f->opcode, io->opcode);
+    } else if (data && io->inflate_message) goto invalid;
+    switch (action) {
+    case WS_IGNORE:
+        if ((!control && !f->final) || f->opcode == 10) return;
+        break;
+    case WS_DELIVER:
+        if (!data || io->closing) break;
+        io->complete = true;
+        return;
+    case WS_DISCARD:
+        if (!data || !io->closing) break;
+        ws_consume(io);
+        return;
+    case WS_PEER_CLOSED:
+        if (f->opcode != 8 || !io->closing) break;
+        io->peer_closed = true;
+        return;
+    case WS_ACK: {
+        if (f->opcode != 8 || io->closing || result[0] > UINT16_MAX ||
+            (result[1] && result[1] != f->len)) break;
+        if (!ws_reply(s, 8, f->control, result[1])) goto unencodable;
+        io->peer_closed = true;
+        char reason[48];
+        snprintf(reason, sizeof reason, "WebSocket peer closed (%u)", (unsigned)result[0]);
+        ws_stop(s, 0, result[0] ? reason : "WebSocket peer closed");
+        return;
     }
-    if (io->opcode == 1) {
-        if (!vx_validate_utf8(m->data, m->len, 0)) goto utf8;
-        if (memchr(m->data, 0, m->len)) {
-            ws_stop(s, 1003, "WebSocket text contains NUL");
-            return;
-        }
+    case WS_PONG:
+        if (f->opcode != 9) break;
+        if (!ws_reply(s, 10, f->control, f->len)) goto unencodable;
+        return;
+    case 1003: ws_stop(s, 1003, "WebSocket text contains NUL"); return;
+    case 1007: ws_stop(s, 1007, "invalid WebSocket UTF-8"); return;
+    case 1009: ws_stop(s, 1009, "WebSocket message limit exceeded"); return;
     }
-    if (io->closing) ws_consume(io);
-    else io->complete = true;
-    return;
-protocol:
+invalid:
     ws_stop(s, 1002, "invalid WebSocket frame");
     return;
-utf8:
-    ws_stop(s, 1007, "invalid WebSocket UTF-8");
+unencodable:
+    ws_stop(s, 0, "WebSocket control frame encoding failed");
 }
 
 // Vela validates the header and fragmentation rules before the runtime
@@ -700,15 +749,18 @@ static bool ws_start_frame(ws_socket *s) {
     uint64_t fields[5] = {0};
     unsigned flags = (s->client ? WS_CLIENT : 0) | (io->compressed ? WS_COMPRESSED : 0)
                    | (io->opcode ? WS_CONTINUE : 0);
-    size_t header = io->parse(io->input + io->pos, available, fields, 5, flags,
+    uint64_t header = io->parse(io->input + io->pos, available, fields, 5, flags,
                               io->message.len, io->fragments);
     if (!header) return false;
     if (header == 1009) {
         ws_stop(s, 1009, "WebSocket message limit exceeded");
         return false;
     }
-    if (header > 14 || header > available || fields[2] > BODY_LIMIT ||
-        (fields[0] >= 8 && fields[2] > sizeof io->frame.control)) {
+    if (header < 2 || header > 14 || header > available || fields[1] > 1 ||
+        fields[3] > 1 || fields[4] > UINT32_MAX || fields[0] > 10 ||
+        (fields[0] > 2 && fields[0] < 8) ||
+        (fields[0] >= 8 ? !fields[1] || fields[2] > sizeof io->frame.control
+                        : fields[2] > BODY_LIMIT - io->message.len)) {
         ws_stop(s, 1002, "invalid WebSocket frame");
         return false;
     }
@@ -749,38 +801,36 @@ static bool ws_parse_frame(ws_socket *s) {
     }
     const unsigned char *src = io->input + io->pos;
     memcpy(dst, src, take);
-    if (!s->client) io->write(dst, take, 0, 0, f->mask, f->offset, WS_MASK);
+    if (!s->client && io->write(dst, take, 0, 0, f->mask, f->offset, WS_MASK) != take) {
+        ws_stop(s, 1011, "WebSocket mask failed");
+        return false;
+    }
     io->pos += take;
     f->offset += take;
     if (f->offset == f->len) ws_end_frame(s);
     return true;
 }
 
-static bool ws_event(ws_live *io) {
-    return io->complete || *io->error || io->peer_closed;
-}
-
-static short ws_interest(ws_live *io) {
-    if (io->reply_len || (io->handler && io->output.len)) return POLLOUT;
-    return POLLIN | (io->output.len ? POLLOUT : 0);
-}
-
-// Limit work per socket, including empty frames and interleaved controls.
-// True means try again before sleeping, as TLS or staging may hold more data.
-static bool ws_step(ws_socket *s) {
+// Bound each pass even when receiving empty frames or interleaved controls.
+// A probe asks the caller to try staged or TLS-buffered data before sleeping.
+static unsigned ws_step(ws_socket *s) {
     ws_live *io = s->io;
-    if (*io->error || io->peer_closed) return false;
+    io->probe = false;
+    unsigned state = ws_readiness(io);
+    if (state & WS_TERMINAL) return state;
     size_t reads = WS_STEP, writes = WS_STEP;
-    if (!ws_pump_output(s, &writes)) goto broken;
-    if (io->handler && io->output.len) return false;
+    if ((state & WS_WRITE) && !ws_pump_output(s, &writes)) goto broken;
     for (unsigned steps = 0; steps < 128; ++steps) {
-        if (ws_event(io) || io->reply_len) return false;
+        state = ws_readiness(io);
+        if (!(state & WS_READ)) return state;
         if (ws_parse_frame(s)) {
-            if (!ws_event(io) && io->reply_len && !ws_pump_output(s, &writes)) goto broken;
+            if (io->reply_len && !(ws_readiness(io) & WS_EVENT) && !ws_pump_output(s, &writes))
+                goto broken;
             continue;
         }
-        if (ws_event(io)) return false;
-        if (!reads) return true;
+        state = ws_readiness(io);
+        if (!(state & WS_READ)) return state;
+        if (!reads) break;
         size_t keep = io->end - io->pos;
         if (keep) memmove(io->input, io->input + io->pos, keep);
         io->pos = 0;
@@ -788,24 +838,24 @@ static bool ws_step(ws_socket *s) {
         size_t left = sizeof io->input - keep;
         ssize_t n = ws_try_io(s, false, io->input + keep, left < reads ? left : reads);
         if (n < 0) goto broken;
-        if (!n) return false;
+        if (!n) return state;
         io->can_handoff = false;
         reads -= n;
         io->end += n;
     }
-    return true;
+    io->probe = true;
+    return ws_readiness(io);
 broken:
     ws_stop(s, 0, "WebSocket connection interrupted");
-    return false;
+    return ws_readiness(io);
 }
 
 static bool ws_until(ws_socket *s, int64_t deadline) {
-    ws_live *io = s->io;
     for (;;) {
-        io->probe = ws_step(s);
-        if (ws_event(io)) return true;
+        unsigned state = ws_step(s);
+        if (state & WS_EVENT) return true;
         if (now_ms() >= deadline) return false;
-        if (!io->probe && !ready(s->fd, ws_interest(io), deadline)) {
+        if (!(state & WS_IMMEDIATE) && !ready(s->fd, ws_interest(state), deadline)) {
             if (now_ms() >= deadline) return false;
             ws_stop(s, 0, "WebSocket connection interrupted");
             return true;
@@ -818,7 +868,6 @@ vx_result vx_http_ws_poll(const char *id, uint64_t ms) {
     if (!s) return vx_error(ws_invalid);
     if (ws_active) return ms ? vx_error("cannot wait in a WebSocket callback")
                             : http_number(s->io->complete);
-    if (ms > WS_TIMEOUT) return vx_error("WebSocket wait must be 0..300000 ms");
     if (!ws_until(s, now_ms() + ms)) return http_number(0);
     if (*s->io->error) return ws_fail(s, s->io->error);
     return http_number(1);
@@ -828,9 +877,9 @@ vx_result vx_http_ws_poll(const char *id, uint64_t ms) {
 // frames and sockets which exhausted a work quota even if the fd is idle.
 vx_result vx_http_ws_wait_any(uint64_t ms) {
     if (ws_active) return vx_error("cannot wait in a WebSocket callback");
-    if (ms > WS_TIMEOUT) return vx_error("WebSocket wait must be 0..300000 ms");
     struct pollfd fds[WS_SLOTS];
     ws_socket *sockets[WS_SLOTS];
+    bool probe[WS_SLOTS];
     int64_t deadline = now_ms() + ms;
     for (;;) {
         size_t count = 0;
@@ -838,8 +887,10 @@ vx_result vx_http_ws_wait_any(uint64_t ms) {
         for (size_t j = 0; j < WS_SLOTS; ++j) {
             ws_socket *s = &ws_sockets[(ws_cursor + j) % WS_SLOTS];
             if (!s->id) continue;
-            if (s->io->probe || ws_event(s->io)) immediate = true;
-            fds[count] = (struct pollfd){s->fd, ws_interest(s->io), 0};
+            unsigned state = ws_readiness(s->io);
+            probe[count] = (state & WS_IMMEDIATE) != 0;
+            if (probe[count]) immediate = true;
+            fds[count] = (struct pollfd){s->fd, ws_interest(state), 0};
             sockets[count++] = s;
         }
         if (!count) break;
@@ -848,9 +899,8 @@ vx_result vx_http_ws_wait_any(uint64_t ms) {
         if (rc < 0 && errno != EINTR) return vx_error("WebSocket poll failed");
         if (rc >= 0) for (size_t j = 0; j < count; ++j) {
             ws_socket *s = sockets[j];
-            if (!fds[j].revents && !s->io->probe && !ws_event(s->io)) continue;
-            s->io->probe = ws_step(s);
-            if (ws_event(s->io)) {
+            if (!fds[j].revents && !probe[j]) continue;
+            if (ws_step(s) & WS_EVENT) {
                 ws_cursor = (s - ws_sockets + 1) % WS_SLOTS;
                 return http_number(s->id);
             }
@@ -885,7 +935,7 @@ vx_result vx_http_ws_handoff(const char *id, ws_handler handler) {
 #ifdef VX_service
     ws_socket *s = ws_get(id);
     if (!s) return vx_error(ws_invalid);
-    if (!handler || !s->io->can_handoff || ws_pending(s->io) || *s->io->error)
+    if (!handler || !(ws_readiness(s->io) & WS_HANDOFF))
         return vx_error("handoff requires a fresh concurrent WebSocket upgrade with no queued output");
     // At this point only the relay descriptor and empty native state move.
     // Detach first, as the receiving thread may adopt before send returns.
@@ -969,24 +1019,25 @@ vx_result vx_http_ws_close(const char *id, uint64_t code, const char *reason) {
     ws_socket *s = ws_get(id);
     if (!s) return vx_error(ws_invalid);
     unsigned char data[125];
-    if (!s->io->write(data, sizeof data, code, 0, 0, 0, WS_CLOSE | (s->client ? WS_CLIENT : 0)))
+    if (s->io->write(data, 2, code, 0, 0, 0, WS_CLOSE | (s->client ? WS_CLIENT : 0)) != 2)
         return vx_error("invalid WebSocket close code");
     size_t n = vx_len(reason);
-    if (n > 123) return vx_error("WebSocket close reason exceeds 123 bytes");
+    char error[80];
+    if (!ws_can_send(s->io, 8, n, false, error)) return vx_error(error);
+    if (n > sizeof data - 2) return vx_error("invalid WebSocket close payload");
     ws_live *io = s->io;
     if (*io->error) return ws_fail(s, io->error);
     memcpy(data + 2, reason, n);
     int64_t deadline = now_ms() + s->timeout;
     if (ws_active) {
-        if (io->closing) return vx_error("WebSocket closing");
-        if (io->complete) return vx_error("read the WebSocket callback message before closing");
+        if (!ws_reply(s, 8, data, n + 2)) return ws_fail(s, "WebSocket control frame encoding failed");
         io->closing = true;
         io->close_by = deadline;
-        ws_reply(s, 8, data, n + 2);
         return vx_ok("", 0);
     }
     if (ws_flush_until(s, deadline) != 1) return ws_io_failure(s, deadline);
-    if (!ws_enqueue(s, 8, data, n + 2)) return ws_fail(s, "WebSocket buffer limit reached");
+    const char *failure = ws_enqueue(s, 8, data, n + 2);
+    if (failure) return ws_fail(s, failure);
     if (ws_flush_until(s, deadline) != 1) return ws_io_failure(s, deadline);
     io->closing = true;
     if (io->complete) ws_consume(io);

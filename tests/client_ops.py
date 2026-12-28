@@ -145,6 +145,49 @@ fn main() {
         raw = http.send(q)?
         print(http.responseVersion(raw))
         print(http.responseBody(raw))
+    } else if mode == "retryPolicy" || mode == "retryDeadline" {
+        q.options = http.options(2000, 8000, 0, 2, 0)
+        if mode == "retryDeadline" { q.options = http.options(2000, 2000, 0, 1, 2500) }
+        reply = http.response(http.send(q)?)
+        print(reply.status)
+        print(reply.body)
+    } else if mode == "pause" || mode == "retryBudget" || mode == "trailer" {
+        input = arg(3)
+        fields = heap(input.len)
+        for i in 0..input.len { fields[i] = input[i] }
+        if mode == "trailer" {
+            print(http.clientResponseLine(fields, true, 4)? == 2)
+            return
+        }
+        if mode == "retryBudget" {
+            for remaining in 249..252 { print(http.clientRetryDelay(fields, 125, 1, remaining)) }
+            print(http.clientRetryDelay(fields, 0, 0, 0))
+            print(http.clientRetryDelay(fields, 0, 0, 1))
+            return
+        }
+        print(http.clientRetryDelay(fields, 250, 0, 60001))
+        print(http.clientRetryDelay(fields, 250, 4, 60001))
+        print(http.clientRetryDelay(fields, 0, 1, 2000))
+    } else if mode == "badStream" {
+        q.session = http.session()?
+        id = http.stream(q)?
+        head = http.streamHead(id)
+        print(!head.ok)
+        http.closeSession(q.session)?
+    } else if mode == "headPolicy" {
+        q.session = http.session()?
+        result = http.send(q)
+        if result.ok {
+            reply = http.response(result.value)
+            print(reply.status)
+            print(http.responseVersion(result.value))
+            print(http.findHeader(reply.headers, "x-test")?)
+            print(!contains(reply.headers, "Interim") && !contains(reply.headers, "Trailer-Only"))
+            print(reply.body)
+        } else {
+            print("rejected")
+        }
+        http.closeSession(q.session)?
     } else if mode == "auto" {
         raw = http.send(q)?
         print(http.responseVersion(raw))
@@ -180,6 +223,9 @@ fn main() {
         q.method = "POST"
         q.options = http.options(2000, 8000, 2, 1, 0)
         q.headers = http.addHeader("", "Content-Language", "pt")?
+        q.headers = http.addHeader(q.headers, "dIgEsT", "old")?
+        q.headers = http.addHeader(q.headers, "Repr-Digest", "")?
+        q.headers = http.addHeader(q.headers, "X-Digest", "keep:yes")?
         data = [0, 255, 0, 128]
         id = http.submitBytes(q, data)?
         data[1] = 9
@@ -305,10 +351,46 @@ class Peer(socketserver.StreamRequestHandler):
                 code, data = 503, b"busy"
             else:
                 data = b"\xff\x01"
+        elif path.startswith(b"/delay/"):
+            if sum(url == path for _, url, _ in self.server.requests) == 1:
+                code, data = 429, b"busy"
+                if path == b"/delay/duplicate":
+                    extra = [b"Retry-After: 0", b"retry-after: 0"]
+                else:
+                    extra = [b"rEtRy-AfTeR:\t" + path[7:] + b" \t"]
         elif path in (b"/301", b"/302", b"/303"):
             code, extra = int(path[1:]), [b"Location: /resolved"]
         elif path == b"/loop":
             code, extra = 308, [b"Location: /loop"]
+        elif path in (b"/interim", b"/status-trailer"):
+            trailer = b"HTTP/1.1 404 fake: yes" if path == b"/status-trailer" else b"X-Trailer-Only: ignore"
+            self.wfile.write(b"HTTP/1.1 103 Early Hints\r\nX-Interim: only\r\nX-Test: no\r\n\r\n"
+                             b"HTTP/1.1 200 OK\r\nX-Test: yes\r\nTransfer-Encoding: chunked\r\n"
+                             b"Connection: close\r\n\r\n2\r\nok\r\n0\r\n" + trailer + b"\r\n\r\n")
+            return
+        elif path == b"/switch":
+            self.wfile.write(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: chat\r\nConnection: Upgrade\r\n\r\nxyz")
+            return
+        elif path in (b"/cl-te", b"/te-cl"):
+            fields = [b"content-LENGTH: 2", b"Transfer-Encoding: chunked"]
+            if path == b"/te-cl":
+                fields.reverse()
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nX-Test: yes\r\n" + b"\r\n".join(fields) +
+                             b"\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\n\r\n")
+            return
+        elif path == b"/same-cl":
+            extra.append(b"content-LENGTH: 11")
+        elif path == b"/other-cl":
+            extra.append(b"content-LENGTH: 8")
+        elif path == b"/list-cl":
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2, 2\r\nConnection: close\r\n\r\nok")
+            return
+        elif path == b"/bad-key":
+            extra.append(b"Invalid Name: bad")
+        elif path == b"/bad-value":
+            extra.append(b"X-Bad: a\x01b")
+        elif path == b"/bad-status":
+            code = 600
         elif path == b"/pair":
             try:
                 self.server.barrier.wait(timeout=5)
@@ -374,6 +456,8 @@ class Peer(socketserver.StreamRequestHandler):
         data = PAYLOAD[start:end]
         if path == b"/range/short":
             data = data[:-1]
+        if path == b"/range/long":
+            data += b"\x00"
         if path == b"/range/offset":
             start -= 1
         if path == b"/range/partial":
@@ -464,6 +548,7 @@ class ClientOps(unittest.TestCase):
         for name in ("http.queue", "http.queueBytes"):
             self.assertIn("http.transferDecision", symbols[name]["calls"])
             self.assertIn("http.resumeDecision", symbols[name]["calls"])
+            self.assertIn("http.clientPolicy", symbols[name]["calls"])
             self.assertIn("http.clientFields", symbols[name]["calls"])
         self.assertIn("http.decodeBlob", symbols["http.queue"]["calls"])
         self.assertIn("http.encodeBytes", symbols["http.wait"]["calls"])
@@ -515,6 +600,56 @@ class ClientOps(unittest.TestCase):
         self.invoke("protocol", "/old", "HTTP/1.1", error=True)
         self.invoke("protocol", "/", "HTTP/3", error=True)
 
+    def test_final_headers_and_failed_head_release(self):
+        self.assertEqual(self.invoke("headPolicy", "/interim"), ["200", "HTTP/1.1", "yes", "true", "ok"])
+        for route in ("/bad-key", "/bad-value", "/bad-status"):
+            with self.subTest(route=route):
+                self.assertEqual(self.invoke("headPolicy", route), ["rejected"])
+
+    def test_conflicting_framing_and_upgrade_are_never_exposed(self):
+        self.dest.write_bytes(b"untouched")
+        for route in ("/switch", "/cl-te", "/te-cl", "/same-cl", "/other-cl", "/list-cl"):
+            with self.subTest(route=route):
+                self.assertEqual(self.invoke("headPolicy", route), ["rejected"])
+                self.assertEqual(self.invoke("badStream", route), ["true"])
+                self.invoke("ordinary", route, error=True)
+                self.assertEqual(self.dest.read_bytes(), b"untouched")
+
+    def test_status_like_trailers_cannot_replace_the_final_head(self):
+        self.assertEqual(self.invoke("trailer", arg="HTTP/1.1 404 fake: yes"), ["true"])
+        # Some libcurl versions reject this malformed trailer before the callback.
+        self.assertIn(self.invoke("headPolicy", "/status-trailer"),
+                      (["200", "HTTP/1.1", "yes", "true", "ok"], ["rejected"]))
+
+    def test_retry_backoff(self):
+        # Test the policy directly without waiting for real backoff intervals.
+        # A nonzero retry result encodes delay + 1, including immediate retries.
+        for value, expected in (("", [251, 4001, 1]), ("0", [251, 4001, 1]),
+                                ("0002", [2001, 4001, 0]), ("60", [60001, 60001, 0]),
+                                ("61", [0, 0, 0]), ("Wed, 21 Oct 2015 07:28:00 GMT", [0, 0, 0])):
+            fields = "Accept: text/plain\r\n"
+            if value:
+                fields += f"reTRY-after:\t{value} \r\n"
+            with self.subTest(value=value):
+                self.assertEqual(self.invoke("pause", arg=fields), list(map(str, expected)))
+        self.assertEqual(self.server.requests, [])
+
+    def test_retry_requires_time_after_backoff(self):
+        for fields in ("", "Retry-After: 0\r\n"):
+            with self.subTest(fields=fields):
+                self.assertEqual(self.invoke("retryBudget", arg=fields), ["0", "0", "251", "0", "1"])
+        self.assertEqual(self.invoke("retryDeadline", "/retry-get"), ["503", "busy"])
+        self.assertEqual(len(self.server.requests), 1)
+
+    def test_retry_after_on_retryable_response(self):
+        self.assertEqual(self.invoke("retryPolicy", "/delay/0"), ["200", "from origin"])
+        self.assertEqual(len(self.server.requests), 2)
+        for value in ("9", "61", "18446744073709551616", "duplicate", "bad", "-1"):
+            with self.subTest(value=value):
+                before = len(self.server.requests)
+                self.assertEqual(self.invoke("retryPolicy", "/delay/" + value), ["429", "busy"])
+                self.assertEqual(len(self.server.requests), before + 1)
+
     def test_envelope_offsets_and_version(self):
         for suffix, version in (("", ""), (" 10", "HTTP/1.0"), (" 11", "HTTP/1.1"),
                                 (" 20", "HTTP/2"), (" 30", "HTTP/3")):
@@ -562,8 +697,13 @@ class ClientOps(unittest.TestCase):
         for _, _, headers in self.server.requests[:2]:
             self.assertEqual(headers[b"content-language"], b"pt")
             self.assertEqual(headers[b"content-type"], b"application/octet-stream")
+            self.assertEqual(headers[b"digest"], b"old")
+            self.assertEqual(headers[b"repr-digest"], b"")
         for _, _, headers in self.server.requests[2:]:
             self.assertFalse(any(key.startswith(b"content-") for key in headers))
+            self.assertNotIn(b"digest", headers)
+            self.assertNotIn(b"repr-digest", headers)
+            self.assertEqual(headers[b"x-digest"], b"keep:yes")
 
     def test_redirect_methods_and_maximum_hops(self):
         for route, original, final in (("/301", "POST", b"GET"), ("/302", "POST", b"GET"),
@@ -618,7 +758,7 @@ class ClientOps(unittest.TestCase):
 
     def test_resume_validation(self):
         self.dest.write_bytes(PAYLOAD[:PREFIX])
-        for route in ("tag", "duplicate", "missing", "short", "offset", "partial", "encoded", "large",
+        for route in ("tag", "duplicate", "missing", "short", "long", "offset", "partial", "encoded", "large",
                       "repeated", "multipart", "wildcard", "overflow", "whole"):
             with self.subTest(route=route):
                 self.invoke("resume", "/range/"+route, error=True)
@@ -637,6 +777,11 @@ class ClientOps(unittest.TestCase):
 
     def test_resume_conflicts(self):
         self.invoke("resume", "/range", error=True)
+        for size in (0, 1 << 30):
+            with self.dest.open("wb") as file:
+                file.truncate(size)
+            self.invoke("resume", "/range", error=True)
+            self.assertEqual(self.dest.stat().st_size, size)
         self.dest.write_bytes(PAYLOAD[:PREFIX])
         for mode in ("method", "follow", "conflict"):
             self.invoke(mode, "/range", error=True)

@@ -47,8 +47,11 @@ vx_result vx_http_trace(const char *key) {
     return p ? http_number(p->msg.id) : vx_error(hs_expired);
 }
 
-vx_result vx_http_metrics(const char *key) {
-    HTTP_READ(key, "metrics", "");
+vx_result vx_http_metric_snapshot(const char *key, uint64_t *out, size_t count) {
+    if (count != 7) return vx_error("expected seven HTTP counters");
+#ifdef VX_service
+    if (*key == '@') return vx_transport_metrics(key, out, count);
+#endif
     hs_server *s = hs_find_server(key);
     if (!s) {
         hs_peer *p = hs_find_request(key);
@@ -61,14 +64,11 @@ vx_result vx_http_metrics(const char *key) {
         connections++;
         active += s->peers[i]->msg.id != 0;
     }
-    char json[320];
-    int n = snprintf(json, sizeof json,
-        "{\"connections\":%d,\"accepted\":%llu,\"requests\":%llu,\"active\":%d,"
-        "\"rejected\":%llu,\"timeouts\":%llu,\"errors\":%llu}",
-        connections, (unsigned long long)s->accepted, (unsigned long long)s->requests,
-        active, (unsigned long long)s->rejected, (unsigned long long)s->timeouts,
-        (unsigned long long)s->errors);
-    return vx_ok(json, (size_t)n);
+    const uint64_t counters[] = {
+        connections, s->accepted, s->requests, active, s->rejected, s->timeouts, s->errors
+    };
+    memcpy(out, counters, sizeof counters);
+    return vx_ok("", 0);
 }
 
 vx_result vx_http_client_certificate(const char *key) {

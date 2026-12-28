@@ -196,6 +196,29 @@ second terminal, `curl --data-binary 'Pico' http://127.0.0.1:8080/` prints
   between reads. Individual chunks do not reset it. A streaming request
   counts toward the `run` limit at dispatch, even if a later read fails.
 
+### Waiting for an upload
+
+With `Expect: 100-continue`, a client can wait for the server to check
+the headers, declared length and available capacity before sending the
+body. HTTP/1.1, HTTP/2 and HTTP/3 support this handshake. On HTTP/2 the
+interim response leaves the stream open for the upload and final reply.
+Other streams can proceed while the client waits. HTTP/1.0 ignores the
+expectation.
+
+Try the upload example with a curl build that supports HTTP/2. Look for
+`HTTP/2 100`, then `HTTP/2 200` and the byte count `4`.
+
+```sh
+curl -i --http2-prior-knowledge -H 'Expect: 100-continue' \
+  --data-binary 'Pico' http://127.0.0.1:8080/
+```
+
+An oversized declared body receives 413, an unsupported or repeated
+expectation receives 417, and a request rejected for lack of capacity
+receives 503. These responses skip the interim 100. A 100 permits
+the transfer to start. Handlers should still check the body through EOF
+before committing an upload.
+
 ## Observe a running server
 
 `http.peer(req)?` returns the socket peer's numeric IP without a port. A
@@ -281,14 +304,14 @@ cooperatively. A handler stuck in application code or blocking I/O can keep
 
 `./vela build` and `./vela run` use Cargo for programs containing these
 concurrent server calls. Cargo builds the [locked transport](transport/Cargo.toml)
-with Rustls, AWS-LC, Tokio, Hyper, Quinn and h3. The first build needs the
+with Rustls, AWS-LC, Tokio, Hyper, h2, Quinn and h3. The first build needs the
 locked sources from the Cargo cache or registry. The transport is linked
 into the executable. Existing clients, direct HTTP/1 servers, `check`, `map`
 and `asm` do not invoke Cargo. Outgoing requests still use system libcurl.
 
 If you set `VELA_LINUX_HTTP_ARCHIVE` or link a prebuilt archive manually,
-rebuild it from the same checkout as the compiler. The native callback
-interface for HTTP and WebSockets has changed.
+rebuild it from the same checkout as the compiler. Concurrent servers now
+link against the `vx_http_run_policy_v2` entry point.
 
 On [GNU Linux ARM64](../../docs/linux.md), install Cargo, libcurl and OpenSSL
 development packages. Linux uses system libcrypto for the WebSocket handshake.

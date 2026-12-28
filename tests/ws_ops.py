@@ -39,6 +39,8 @@ import http
 fn message(id: string) -> Result {
     if http.wsProtocol(id)? != "chat.v2" { return failure("protocol lost") }
     if http.wsPoll(id, 0)? != "1" { return failure("missing message") }
+    early = http.wsClose(id, 1000, "unread")
+    if early.ok || !contains(early.error, "read the WebSocket") { return failure("closed before read") }
     incoming = http.wsReadBlob(id)?
     extra = http.wsReadBlob(id)
     if extra.ok { return failure("read two messages") }
@@ -46,7 +48,11 @@ fn message(id: string) -> Result {
     if invalid.ok { return failure("synchronous send in callback") }
     if incoming.len == 0 { return failure("private callback error") }
     http.wsQueueBytes(id, incoming)?
-    if http.wsBinary(id)? == "0" { return http.wsClose(id, 1000, "done") }
+    if http.wsBinary(id)? == "0" {
+        http.wsClose(id, 1000, "done")?
+        late = http.wsQueue(id, "late")
+        if late.ok || late.error != "WebSocket closing" { return failure("queued after close") }
+    }
     return success("")
 }
 

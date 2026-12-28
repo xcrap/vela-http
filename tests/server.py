@@ -346,6 +346,47 @@ class Server(unittest.TestCase):
             self.assertEqual(reply(stream)[1][b"connection"], b"close")
             self.assertEqual(stream.read(), b"")
 
+    def test_buffered_fragment_limits(self):
+        start = b"POST / HTTP/1.1\r\n" + self.host + b"Transfer-Encoding: chunked\r\n\r\n"
+        # A bad terminator or an unfinished size line at capacity cannot be
+        # repaired by waiting for the next byte. Reject before the client closes.
+        for data, code in [(b"1\r\naX", 400), (b'1;v=' + b'a' * 8188, 431)]:
+            with self.subTest(code=code):
+                self.assertEqual(self.fetch(start + data)[0], code)
+        with self.connect() as c, c.makefile("rb") as stream:
+            payload = b"a" * 32769
+            c.sendall(start + b"8001\r\n" + payload + b"\r\n0\r\n\r\n"
+                      b"GET / HTTP/1.1\r\n" + self.host + b"Connection: close\r\n\r\n")
+            self.assertEqual(reply(stream)[2], b"POST /  " + payload)
+            self.assertEqual(reply(stream)[2], b"GET /  ")
+            self.assertEqual(stream.read(), b"")
+
+    def test_early_line_errors_and_opaque_payload(self):
+        # Keep the sending side open. A malformed line already determines
+        # the answer, even when no blank line has arrived yet.
+        for raw in (b"GET / HTTP/1.1\n", b"GET / HTTP/1.1\rX",
+                    b"GET / HTTP/1.1\r\nHost: x\n", b"GET / HTTP/1.1\r\nHost: x\r\r"):
+            with self.subTest(raw=raw):
+                self.assertEqual(self.fetch(raw)[0], 400)
+        start = b"POST / HTTP/1.1\r\n" + self.host
+        payload = b"\rX\n\r"
+        for framed in (b"Content-Length: 4\r\n\r\n" + payload,
+                       b"Transfer-Encoding: chunked\r\n\r\n4\r\n" + payload + b"\r\n0\r\n\r\n"):
+            with self.subTest(framed=framed):
+                self.assertEqual(self.fetch(start + framed)[2], b"POST /  " + payload)
+
+    def test_http10_expectation(self):
+        start = b"POST / HTTP/1.0\r\nContent-Length: 3\r\n"
+        with self.connect() as conn, conn.makefile("rb") as stream:
+            conn.sendall(start + b"Expect: 100-CoNtInUe\r\n\r\nabc")
+            # The first response must be final and include the uploaded body.
+            status, _, body = reply(stream)
+            self.assertEqual((status, body), (200, b"POST /  abc"))
+            self.assertEqual(stream.read(), b"")
+        for expect in (b"Expect: other", b"Expect: 100-continue\r\nExpect: 100-continue"):
+            with self.subTest(expect=expect):
+                self.assertEqual(self.fetch(start + expect + b"\r\n\r\n")[0], 417)
+
     def test_invalid_framing(self):
         start = b"POST / HTTP/1.1\r\n" + self.host
         for fields, code in [

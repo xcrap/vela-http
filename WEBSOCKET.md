@@ -233,6 +233,10 @@ errors, blocking timeouts and malformed frames invalidate the ID. A poll
 or flush returning `"0"` leaves it open. An invalid local send argument
 leaves a live socket available to retry.
 
+`http.wsPoll`, `http.wsFlush` and `http.wsWaitAny` accept waits of
+0–300000 ms. Vela checks this range before looking up a socket ID,
+so an invalid wait takes precedence over a stale ID.
+
 Each caller has up to 1024 WebSockets and 64 MiB of shared payload buffer
 capacity, subject to OS limits. Messages may use up to 4096 fragments
 and 16 MiB of payload, enforced on both wire and decompressed data before

@@ -43,9 +43,9 @@ vx_result vx_http_close_asset(const char *key) {
 
 // Supply the seven raw fstat fields in validator order. The Vela caller
 // handles formatting and the HTTP calendar, including pre-epoch timestamps.
-vx_count vx_http_asset_info(const char *key, uint64_t field) {
+vx_result vx_http_asset_info(const char *key, uint64_t *out, size_t count) {
     http_asset *a = hs_asset(key);
-    if (!a) return (vx_count){0, vx_error("unknown HTTP asset").error};
+    if (!a) return vx_error("unknown HTTP asset");
     const struct stat *info = &a->info;
 #ifdef __APPLE__
     struct timespec modified = info->st_mtimespec, changed = info->st_ctimespec;
@@ -56,9 +56,34 @@ vx_count vx_http_asset_info(const char *key, uint64_t field) {
         info->st_dev, info->st_ino, info->st_size, modified.tv_sec,
         modified.tv_nsec, changed.tv_sec, changed.tv_nsec
     };
-    if (field >= sizeof fields / sizeof fields[0])
-        return (vx_count){0, vx_error("unknown HTTP asset field").error};
-    return (vx_count){fields[field], VX_EMPTY};
+    if (count != sizeof fields / sizeof fields[0]) return vx_error("invalid HTTP asset fields");
+    memcpy(out, fields, sizeof fields);
+    return vx_ok("", 0);
+}
+
+// File offsets are relative to the pinned descriptor. Never return an early
+// EOF as a successful read if the representation has been truncated.
+static bool http_asset_read(http_asset *a, uint64_t start, uint8_t *data, size_t count) {
+    size_t read = 0;
+    while (read < count) {
+        ssize_t got = pread(a->fd, data + read, count - read, (off_t)(start + read));
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return false;
+        read += (size_t)got;
+    }
+    return true;
+}
+
+vx_count vx_http_read_asset_into(const char *key, uint64_t start, uint8_t *data, size_t capacity) {
+    http_asset *a = hs_asset(key);
+    if (!a) return (vx_count){0, vx_error("unknown HTTP asset").error};
+    uint64_t size = a->info.st_size;
+    if (start > size || !capacity || capacity > BODY_LIMIT)
+        return (vx_count){0, vx_error("invalid HTTP asset range").error};
+    size_t count = size - start < capacity ? size - start : capacity;
+    if (!http_asset_read(a, start, data, count))
+        return (vx_count){0, vx_error("asset changed or read failed").error};
+    return (vx_count){count, VX_EMPTY};
 }
 
 vx_result vx_http_read_asset(const char *key, uint64_t start, uint64_t count) {
@@ -69,15 +94,9 @@ vx_result vx_http_read_asset(const char *key, uint64_t start, uint64_t count) {
         return vx_error("invalid HTTP asset range");
     if (!count) return vx_http_blob(NULL, 0);
     char *data = vx_alloc(count);
-    size_t read = 0;
-    while (read < count) {
-        ssize_t got = pread(a->fd, data + read, count - read, (off_t)(start + read));
-        if (got < 0 && errno == EINTR) continue;
-        if (got <= 0) {
-            vx_release(data);
-            return vx_error("asset changed or read failed");
-        }
-        read += (size_t)got;
+    if (!http_asset_read(a, start, (uint8_t *)data, count)) {
+        vx_release(data);
+        return vx_error("asset changed or read failed");
     }
     return (vx_result){data, VX_EMPTY};
 }

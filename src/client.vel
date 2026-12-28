@@ -336,6 +336,40 @@ fn transferDecision(method: string, status: u64, transient: u64, retries: u64, r
     return 0
 }
 
+// Zero keeps the current response. A scheduled retry returns its delay in
+// milliseconds plus one, so an immediate retry remains distinguishable.
+fn clientRetryDelay(fields: u8[], backoff: u64, attempt: u64, remaining: u64) -> u64 {
+    if backoff > 60000 || attempt >= 5 { return 0 }
+    delay = backoff
+    for i in 0..attempt { delay = delay * 2 }
+    found = false
+    first = 0
+    while first < fields.len {
+        stop = wireLine(fields, first)
+        if stop == fields.len { return 0 }
+        field = wireField(fields, first, stop)
+        if wireNamed(fields, field, "retry-after") {
+            // Only delta seconds are supported. A duplicate, HTTP-date,
+            // malformed or excessive delay cannot authorize an early retry.
+            if found || field.value == field.stop { return 0 }
+            found = true
+            seconds = 0
+            i = field.value
+            while i < field.stop {
+                if fields[i] < '0' || fields[i] > '9' { return 0 }
+                seconds = seconds * 10 + fields[i] - '0'
+                if seconds > 60 { return 0 }
+                i = i + 1
+            }
+            if seconds * 1000 > delay { delay = seconds * 1000 }
+        }
+        first = stop + 2
+    }
+    // The next attempt needs time to start, even without Retry-After.
+    if delay >= remaining { return 0 }
+    return delay + 1
+}
+
 // Compare the name in place. Header values can be long and a request can
 // contain 128 fields, so policy checks never allocate a string per field.
 fn clientNamed(s: string, first: u64, stop: u64, lower: string) -> bool {
@@ -500,4 +534,108 @@ fn resumeDecision(fields: string, status: u64, etag: string, prefix: u64) -> Res
         return failure("missing HTTP resume ETag or Content-Range")
     }
     return success(total)
+}
+
+// The transport strips the line ending and borrows one line at a time.
+// Return the protocol code on a status line, 0 at the end of the headers,
+// 1 for an ordinary field, 2 for an ignored trailer, 3 for Content-Length
+// or 4 for Transfer-Encoding. Framing state belongs to this head only.
+fn clientResponseLine(data: u8[], complete: bool, framing: u64) -> Result<u64> {
+    if complete { return success(2) }
+    if wireMatches(data, 0, 5, "HTTP/", false) {
+        stop = 5
+        while stop < data.len && data[stop] != ' ' { stop = stop + 1 }
+        if wireMatches(data, 5, stop, "1.0", false) { return success(10) }
+        if wireMatches(data, 5, stop, "1.1", false) { return success(11) }
+        if wireMatches(data, 5, stop, "2", false) { return success(20) }
+        if wireMatches(data, 5, stop, "3", false) { return success(30) }
+        return failure("server did not use the requested HTTP version")
+    }
+    if data.len == 0 { return success(0) }
+    field = wireField(data, 0, data.len)
+    if field.value == 0 { return failure("invalid HTTP response header or headers exceed 64 KiB") }
+    if wireNamed(data, field, "content-length") {
+        if framing != 0 { return failure("conflicting HTTP response framing") }
+        if field.value == field.stop { return failure("invalid HTTP response Content-Length") }
+        i = field.value
+        while i < field.stop {
+            if data[i] < '0' || data[i] > '9' { return failure("invalid HTTP response Content-Length") }
+            i = i + 1
+        }
+        return success(3)
+    }
+    if wireNamed(data, field, "transfer-encoding") {
+        if framing == 3 { return failure("conflicting HTTP response framing") }
+        return success(4)
+    }
+    return success(1)
+}
+
+// Informational responses never expose a usable head. For a final
+// response, enforce the protocol before any body bytes reach the caller.
+fn clientResponseHead(status: u64, requested: u64, negotiated: u64,
+    downloading: bool, ranged: bool, resuming: bool) -> Result<u64> {
+    if status < 100 || status > 599 { return failure("invalid HTTP status") }
+    if status == 101 { return failure("unexpected HTTP protocol switch") }
+    if status < 200 { return success(0) }
+    if negotiated == 0 || (requested != 0 && negotiated != requested) {
+        return failure("server did not use the requested HTTP version")
+    }
+    if resuming && status < 300 { return success(2) }
+    if status == 206 && downloading && !ranged { return failure("unexpected partial HTTP download") }
+    return success(1)
+}
+
+// A GET redirect drops the old entity and its metadata. Empty fields use
+// a trailing semicolon in the libcurl list. Only examine the field name.
+fn keepRedirectField(data: u8[]) -> bool {
+    stop = wireTokenEnd(data, 0, data.len)
+    if stop == 0 || stop == data.len || (data[stop] != ':' && data[stop] != ';') { return false }
+    return !wireMatches(data, 0, 8, "content-", true) && !wireMatches(data, 0, stop, "expect", true) &&
+        !wireMatches(data, 0, stop, "digest", true) && !wireMatches(data, 0, stop, "repr-digest", true)
+}
+
+// Called synchronously by the native transfer loop. The borrowed wire data
+// and transfer state are only valid for the duration of this call.
+fn clientPolicy(data: u8[], info: u64[], event: u64) -> Result<u64> {
+    if event == 0 && info.len == 2 { return clientResponseLine(data, info[0] != 0, info[1]) }
+    if event == 1 && info.len == 6 {
+        return clientResponseHead(info[0], info[1], info[2], info[3] != 0, info[4] != 0, info[5] != 0)
+    }
+    if event == 2 && info.len == 5 {
+        // Compare the wire head with the final status and transport version.
+        ready = info[0] != 0
+        status = info[1]
+        headerStatus = info[2]
+        headerVersion = info[3]
+        version = info[4]
+        if !ready || status < 200 || status > 599 || status != headerStatus {
+            return failure("invalid HTTP status")
+        }
+        if version == 0 || version != headerVersion { return failure("unexpected negotiated HTTP version") }
+        return success(1)
+    }
+    if event == 3 && info.len == 0 {
+        if keepRedirectField(data) { return success(1) }
+        return success(0)
+    }
+    if event == 4 && info.len == 3 {
+        // Publish only a completed success. A restarted whole download has
+        // no expected size. Both totals include the prefix for a valid 206.
+        status = info[0]
+        expected = info[1]
+        written = info[2]
+        if status < 200 || status >= 300 { return success(0) }
+        if expected != 0 && written != expected { return failure("incomplete HTTP resume range") }
+        return success(1)
+    }
+    if event == 5 && info.len == 1 {
+        prefix = info[0]
+        if prefix == 0 || prefix >= 1_073_741_824 {
+            return failure("expected a regular, nonempty HTTP download prefix below 1 GiB")
+        }
+        return success(1)
+    }
+    if event == 6 && info.len == 3 { return success(clientRetryDelay(data, info[0], info[1], info[2])) }
+    return failure("invalid HTTP transfer event")
 }

@@ -13,6 +13,7 @@ fn previewStatus(data: u8[], port: u64) -> u64 {
     if line.end == 0 || data[line.methodEnd + 1] != '/' { return 400 }
     host = false
     sized = false
+    expect = false
     i = line.end + 2
     while i < data.len {
         end = wireLine(data, i)
@@ -33,6 +34,9 @@ fn previewStatus(data: u8[], port: u64) -> u64 {
         } else if wireNamed(data, f, "content-length") {
             if sized || !wireMatches(data, f.value, f.stop, "0", false) { return 400 }
             sized = true
+        } else if wireNamed(data, f, "expect") {
+            if expect || !wireMatches(data, f.value, f.stop, "100-continue", true) { return 417 }
+            expect = true
         } else if wireNamed(data, f, "transfer-encoding") { return 400 }
         i = end + 2
     }
@@ -67,6 +71,7 @@ fn previewReply(mut peer: Socket, port: u64, page: u8[]) {
     deadline = net.now() + 5000
     input = bytes(8192)
     used = 0
+    matched = 0
     status = 431
     while used < input.len && status == 431 {
         if net.now() >= deadline { return }
@@ -75,17 +80,14 @@ fn previewReply(mut peer: Socket, port: u64, page: u8[]) {
         n = net.read(mut peer, mut input, used, input.len - used)
         if n.ok {
             if n.value == 0 { return }
-            i = used
+            boundary = wireBoundary(input, used, used + n.value, matched, 0)
             used = used + n.value
-            while i < used && status == 431 {
-                if input[i] == 0 { status = 400 }
-                if i >= 3 && input[i - 3] == 13 && input[i - 2] == 10 &&
-                    input[i - 1] == 13 && input[i] == 10 {
-                    block = snapshot(input, 0, used)
-                    if !block.ok { return }
-                    status = previewStatus(block.value, port)
-                }
-                i = i + 1
+            matched = boundary.matched
+            if boundary.end != used { status = 400 }
+            else if boundary.complete {
+                block = snapshot(input, 0, used)
+                if !block.ok { return }
+                status = previewStatus(block.value, port)
             }
         } else if n.error != "would block" { return }
     }

@@ -44,7 +44,7 @@ survives replacement, but in-place edits can change its contents during a read.
   Last-Modified value. A stale validator selects the full file. A satisfied
   range returns 206 and Content-Range. A valid range that cannot be
   satisfied returns 416. Malformed and multi-range fields are ignored.
-- Responses up to 1 MiB are buffered. Larger ones use 64 KiB reads and
+- Responses up to 1 MiB are buffered. Larger ones reuse a 64 KiB buffer and
   require HTTP/1.1, HTTP/2 or HTTP/3. Each read waits for the previous
   chunk to be accepted. A failed read or write ends the operation. Close
   a direct listener or return the error from a concurrent handler if a
@@ -53,6 +53,14 @@ survives replacement, but in-place edits can change its contents during a read.
 The [range and validator code](src/content.vel) runs in Vela. For a custom
 HEAD response, `http.headLength(req, status, headers, byteCount)?` sets
 the length without allocating a body.
+
+For custom reads, open a trusted path with `file = http.openAsset(path)?`.
+`n = http.readAssetInto(file, offset, mut data)?` fills up to `data.len`
+bytes and returns zero at the original end of the file. Only the first
+`n` bytes belong to this read. An offset past the end or an unexpected
+short read fails. Close the handle with `http.closeAsset(file)` even on
+error. Use a mutable buffer of 1 byte to 16 MiB and discard its contents
+after a failed read.
 
 ## Choose a content encoding
 
@@ -67,11 +75,16 @@ together with user-controlled content.
 explicit exclusions and installed encoders. Equal weights favor Zstandard,
 then Brotli, then gzip. An absent field selects identity. Replies vary on
 Accept-Encoding. If every available representation is excluded the client
-receives 406.
+receives 406. Compression changes a strong ETag such as `"v1"` to
+`W/"v1"`. Identity replies keep the original tag.
 
 - `http.selectEncoding(offer)?` chooses a coding. `http.hasCodec(name)`
   tests runtime availability. `http.compressBytes(name, data)?` returns a Blob.
   Use `"gzip"`, `"br"` or `"zstd"` for an encoder.
+- `n = http.compressInto(name, data, mut output)?` writes into a separate
+  reusable buffer of 1 byte to 16 MiB. Keep the first `n` bytes or copy
+  them with `snapshot(output, 0, n)?`. A buffer that is too small returns
+  an error and may contain partial output.
 - `http.textBytes(value)?` converts a string to a Blob.
   `http.bytesText(data)?` requires NUL-free UTF-8.
 - Gzip requires zlib headers when building the runtime and a system zlib

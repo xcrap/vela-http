@@ -12,6 +12,7 @@ pub type H3 = h3::server::RequestStream<h3_quinn::RecvStream, Bytes>;
 
 pub enum Source {
     Tcp(Incoming),
+    H2(h2::RecvStream),
     Quic(Box<H3>),
     End,
 }
@@ -20,6 +21,7 @@ pub struct Inbound {
     source: Source,
     limit: Limits,
     pub deadline: Instant,
+    version: u64,
     expected: Option<usize>,
     fields: usize,
     policy: Policy,
@@ -35,6 +37,7 @@ impl Inbound {
     pub fn new(
         source: Source,
         limit: Limits,
+        version: u64,
         expected: Option<usize>,
         fields: usize,
         policy: Policy,
@@ -42,6 +45,7 @@ impl Inbound {
         Self {
             source,
             deadline: Instant::now() + limit.read,
+            version,
             limit,
             expected,
             fields,
@@ -76,7 +80,15 @@ impl Inbound {
                     None => None,
                     Some(Err(_)) => return Err(bad),
                     Some(Ok(frame)) => match frame.into_data() {
-                        Ok(data) => Some(data),
+                        Ok(data) => {
+                            self.received = self.policy.progress(
+                                self.limit.body,
+                                self.received,
+                                self.expected,
+                                Some(data.len()),
+                            )?;
+                            Some(data)
+                        }
                         Err(frame) => {
                             self.trailers = frame.into_trailers().map_err(|_| bad)?;
                             if body.frame().await.is_some() {
@@ -86,12 +98,40 @@ impl Inbound {
                         }
                     },
                 },
+                Source::H2(stream) => match stream.data().await {
+                    Some(data) => {
+                        let data = data.map_err(|_| bad)?;
+                        self.received = self.policy.progress(
+                            self.limit.body,
+                            self.received,
+                            self.expected,
+                            Some(data.len()),
+                        )?;
+                        // Return credit only when the application consumes a frame.
+                        stream
+                            .flow_control()
+                            .release_capacity(data.len())
+                            .map_err(|_| bad)?;
+                        Some(data)
+                    }
+                    None => {
+                        self.trailers = stream
+                            .trailers()
+                            .await
+                            .map_err(|_| bad)?
+                            .unwrap_or_default();
+                        None
+                    }
+                },
                 Source::Quic(stream) => match stream.recv_data().await.map_err(|_| bad)? {
                     Some(mut chunk) => {
                         let n = chunk.remaining();
-                        if n > self.limit.body - self.received {
-                            return Err(StatusCode::PAYLOAD_TOO_LARGE);
-                        }
+                        self.received = self.policy.progress(
+                            self.limit.body,
+                            self.received,
+                            self.expected,
+                            Some(n),
+                        )?;
                         Some(chunk.copy_to_bytes(n))
                     }
                     None => {
@@ -105,21 +145,17 @@ impl Inbound {
                 },
             };
             let Some(data) = bytes else {
-                if self.expected.is_some_and(|n| n != self.received) {
-                    return Err(bad);
-                }
                 self.policy
-                    .trailers(&self.trailers, self.fields, self.limit.headers)?;
+                    .progress(self.limit.body, self.received, self.expected, None)?;
+                self.policy.trailers(
+                    &self.trailers,
+                    self.version,
+                    self.fields,
+                    self.limit.headers,
+                )?;
                 self.source = Source::End;
                 return Ok(None);
             };
-            if data.len() > self.limit.body - self.received {
-                return Err(StatusCode::PAYLOAD_TOO_LARGE);
-            }
-            self.received += data.len();
-            if self.expected.is_some_and(|n| self.received > n) {
-                return Err(bad);
-            }
             self.pending = data;
         }
     }

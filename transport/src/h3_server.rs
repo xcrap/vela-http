@@ -171,26 +171,12 @@ async fn request(resolver: Resolver, state: Arc<State>, peer: crate::Peer) {
         }
     };
     let (mut stream, input) = stream.split();
-    let (parts, _) = request.into_parts();
-    if parts.method == Method::CONNECT {
-        return reject(&state, &mut stream, StatusCode::NOT_IMPLEMENTED).await;
-    }
-    let Ok(permit) = state.slots.clone().try_acquire_owned() else {
-        return reject(&state, &mut stream, StatusCode::SERVICE_UNAVAILABLE).await;
+    let (mut parts, _) = request.into_parts();
+    let prepared = match state.prepare(&mut parts) {
+        Ok(prepared) => prepared,
+        Err(status) => return reject(&state, &mut stream, status).await,
     };
-    if parts
-        .headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
-        .is_some_and(|n| n > state.limits.body as u64)
-    {
-        return reject(&state, &mut stream, StatusCode::PAYLOAD_TOO_LARGE).await;
-    }
-    let mut expects = parts.headers.get_all(header::EXPECT).iter();
-    if let Some(expect) = expects.next() {
-        if !expect.as_bytes().eq_ignore_ascii_case(b"100-continue") || expects.next().is_some() {
-            return reject(&state, &mut stream, StatusCode::EXPECTATION_FAILED).await;
-        }
+    if prepared.expect_continue {
         let mut interim = Response::new(());
         *interim.status_mut() = StatusCode::CONTINUE;
         if !matches!(
@@ -202,12 +188,13 @@ async fn request(resolver: Resolver, state: Arc<State>, peer: crate::Peer) {
     }
     let head = parts.method == Method::HEAD;
     let reply = state
-        .dispatch(parts, Source::Quic(Box::new(input)), permit, peer)
+        .dispatch(parts, Source::Quic(Box::new(input)), prepared, peer)
         .await;
     if reply.upgrade.is_some() || reply.status == StatusCode::SWITCHING_PROTOCOLS {
         return reject(&state, &mut stream, StatusCode::NOT_IMPLEMENTED).await;
     }
-    if let Err(e) = respond(&mut stream, reply, head, state.limits.write).await {
+    let send_body = state.policy.has_body(reply.status, head);
+    if let Err(e) = respond(&mut stream, reply, send_body, state.limits.write).await {
         state.metrics.errors.fetch_add(1, Ordering::Relaxed);
         if e.is::<tokio::time::error::Elapsed>() {
             state.metrics.timeouts.fetch_add(1, Ordering::Relaxed);
@@ -234,19 +221,14 @@ async fn reject(state: &State, stream: &mut Stream, status: StatusCode) {
 async fn respond(
     stream: &mut Stream,
     mut reply: Reply,
-    head: bool,
+    send_body: bool,
     write: Duration,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut response = Response::new(());
     *response.status_mut() = reply.status;
     *response.headers_mut() = reply.headers;
     timeout(write, stream.send_response(response)).await??;
-    if !head
-        && !matches!(
-            reply.status,
-            StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED
-        )
-    {
+    if send_body {
         loop {
             match reply.body.recv().await {
                 Some(BodyPart::Data(data)) => timeout(write, stream.send_data(data)).await??,

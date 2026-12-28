@@ -1,5 +1,30 @@
 import net
+import scan
 import json
+
+// Use the structured client's line and final-head checks without retaining
+// headers. State holds the version, framing, header bytes and final status.
+// Only ordinary fields require the transport's UTF-8 check.
+fn textResponseLine(data: u8[], mut state: u64[], status: u64) -> Result<u64> {
+    if state.len != 4 { return failure("invalid HTTP header state") }
+    line = clientResponseLine(data, state[3] != 0, state[1])?
+    if line >= 10 {
+        state[0] = line
+        state[1] = 0
+        state[2] = 0
+    } else if line == 0 {
+        final = clientResponseHead(status, 0, state[0], false, false, false)?
+        if final != 0 { state[3] = status }
+    } else if line != 2 {
+        if data.len > 65534 || state[2] > 65534 - data.len {
+            return failure("invalid HTTP response header or headers exceed 64 KiB")
+        }
+        state[2] = state[2] + data.len + 2
+        if line == 3 || line == 4 { state[1] = line }
+        return success(1)
+    }
+    return success(0)
+}
 
 // Keep the small one-shot client independent of sessions and transfer jobs.
 // The native adapter owns libcurl and the response allocation. Status takes
