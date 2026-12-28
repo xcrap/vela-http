@@ -129,6 +129,17 @@ locked sources from the Cargo cache or registry. The transport is linked
 into the executable. Existing clients, direct HTTP/1 servers, `check`, `map`
 and `asm` do not invoke Cargo. Outgoing requests still use system libcurl.
 
+On [GNU Linux ARM64](../../docs/linux.md), install Cargo, libcurl and OpenSSL
+development packages. Linux uses system libcrypto for the WebSocket handshake.
+For cross-builds supply an ARM64 sysroot and the Linux Rust target. Test locally
+with `python3 packages/vela-http/tests/modern.py`. The tests use loopback,
+temporary credentials and a curl CLI with HTTP/2 and optionally HTTP/3.
+With curl versions lacking `--parallel-max-host`, the test compiles a
+[small client](tests/multiplex.c) against libcurl 8.2 or newer. Both paths
+cap each host at one connection, compare the two connection IDs and check
+the negotiated protocol, response status and bodies. Two handlers signal each
+other through a FIFO so they must overlap.
+
 For manual assembly linking on Apple Silicon, use the same archive and
 frameworks as the compiler. Transport programs keep Vela functions other
 than `main` local to the assembly unit to avoid overriding native imports.

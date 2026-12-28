@@ -270,7 +270,8 @@ fn main() { http.run("", 4, 1, routes.len)? }
 class Modern(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        if not shutil.which("cargo") and not os.access(Path.home() / ".cargo/bin/cargo", os.X_OK):
+        if not (shutil.which("cargo") or os.access(Path.home() / ".cargo/bin/cargo", os.X_OK)
+                or (os.uname().sysname == "Linux" and "VELA_LINUX_HTTP_ARCHIVE" in os.environ)):
             raise unittest.SkipTest("optional native HTTP transport needs Cargo")
         cls.curl, cls.http3 = find_curl()
         if not cls.curl:
@@ -410,23 +411,50 @@ class Modern(unittest.TestCase):
                     self.assertEqual(self.request(version, "/second"), b"second")
                     self.assertEqual(first.result(), b"first")
 
+    def test_tls_disconnect_during_handler(self):
+        # The first client exits before its handler is allowed to write.
+        # Neither the late response nor TLS shutdown may terminate the server.
+        for version in ("1.1", "2"):
+            with self.subTest(protocol=version), self.server(0) as server:
+                os.mkfifo(self.port_file.with_suffix(".release"), 0o600)
+                with subprocess.Popen(self.curl_args(version, "/first"),
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as client:
+                    try:
+                        self.marker(self.port_file.with_suffix(".entered"), server)
+                        self.assertIsNone(client.poll())
+                    finally:
+                        client.kill()
+                        client.communicate(timeout=5)
+                self.assertEqual(self.request(version, "/second"), b"second")
+                self.assertEqual(self.request(version, "/stop"), b"stopped")
+
     def test_multiplexed_handlers(self):
         help_text = subprocess.check_output([self.curl, "--disable", "--help", "all"], timeout=5)
+        helper = None
         if b"--parallel-max-host" not in help_text:
-            self.skipTest("curl cannot cap parallel transfers at one connection per host")
+            helper = self.work / "multiplex"
+            prefix = Path(self.curl).parent.parent
+            subprocess.run(["cc", "-I", prefix / "include", "-L", prefix / "lib",
+                            Path(__file__).with_name("multiplex.c"), "-lcurl", "-o", helper],
+                           check=True, timeout=30)
         for version in (["2", "3"] if self.http3 else ["2"]):
             with self.subTest(protocol=version), self.server(2):
                 os.mkfifo(self.port_file.with_suffix(".release"), 0o600)
                 # The two sides of the FIFO must run at once on a single
                 # TLS connection. Check the client's connection ID as well.
                 url = f"https://{LOCAL}:{self.port}"
-                flag = "--http2" if version == "2" else "--http3-only"
-                cmd = [self.curl, "--disable", "--noproxy", "*", "--silent", "--show-error",
-                       "--parallel", "--parallel-max-host", "1", "--max-time", "8",
-                       "--cacert", self.ca, flag, "--write-out", "%{conn_id} %{http_version} %{http_code}\n"]
-                for name in ("first", "second"):
-                    cmd.extend(["--output", self.work / name, f"{url}/{name}"])
-                result = subprocess.run(cmd, capture_output=True, timeout=12)
+                if helper:
+                    cmd = [helper, version, url, self.ca]
+                else:
+                    flag = "--http2" if version == "2" else "--http3-only"
+                    cmd = [self.curl, "--disable", "--noproxy", "*", "--silent", "--show-error",
+                           "--parallel", "--parallel-max-host", "1", "--max-time", "8",
+                           "--cacert", self.ca, flag, "--write-out", "%{conn_id} %{http_version} %{http_code}\n"]
+                    for name in ("first", "second"):
+                        cmd.extend(["--output", self.work / name, f"{url}/{name}"])
+                result = subprocess.run(cmd, cwd=self.work, capture_output=True, timeout=12)
+                if helper and result.returncode == 77:
+                    self.skipTest("multiplexing proof requires libcurl 8.2 or newer")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 lines = result.stdout.decode().splitlines()
                 self.assertEqual(len(lines), 2)

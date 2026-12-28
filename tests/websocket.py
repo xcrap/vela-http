@@ -246,7 +246,10 @@ class WebSocket(unittest.TestCase):
 
     def test_untrusted_certificate(self):
         cert, key = self.work / "cert.pem", self.work / "key.pem"
-        subprocess.run(["/usr/bin/openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+        # A minimal Linux root filesystem may not ship a global openssl.cnf.
+        config = self.work / "local.cnf"
+        config.write_text("[req]\ndistinguished_name=subject\n[subject]\nCN=localhost\n")
+        subprocess.run(["/usr/bin/openssl", "req", "-config", config, "-x509", "-newkey", "rsa:2048", "-nodes",
                         "-subj", "/CN=localhost", "-days", "1", "-out", cert, "-keyout", key],
                        check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

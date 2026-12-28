@@ -4,6 +4,8 @@ mod bridge;
 mod dispatch;
 mod h3_server;
 mod tcp;
+#[cfg(target_os = "linux")]
+mod tcp_linux;
 
 use bridge::{input, result, Handler, VxResult};
 use bytes::Bytes;

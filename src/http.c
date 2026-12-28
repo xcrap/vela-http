@@ -1,4 +1,4 @@
-// HTTP text client and a single-page loopback preview server for Darwin.
+// HTTP text client and a single-page loopback preview server.
 #include "../../vela/src/vela.h"
 #include <arpa/inet.h>
 #ifndef VX_SERVER_ONLY
@@ -132,13 +132,19 @@ static bool ready(int fd, short events, int64_t deadline) {
     }
 }
 
+// Darwin configures SO_NOSIGPIPE on each socket. Linux needs a flag on
+// every send, including error responses and detached WebSockets.
+static ssize_t http_send_bytes(int fd, const void *data, size_t length) {
+#ifdef __linux__
+    return send(fd, data, length, MSG_NOSIGNAL);
+#else
+    return send(fd, data, length, 0);
+#endif
+}
+
 static void send_bytes(int fd, const char *data, size_t len, int64_t deadline) {
     while (len && ready(fd, POLLOUT, deadline)) {
-#ifdef __linux__
-        ssize_t n = send(fd, data, len, MSG_NOSIGNAL);
-#else
-        ssize_t n = send(fd, data, len, 0);
-#endif
+        ssize_t n = http_send_bytes(fd, data, len);
         if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
         if (n <= 0) break;
         data += n;
@@ -289,7 +295,7 @@ fail: {
     }
 }
 
-#if !defined(VX_SERVER_ONLY) && !defined(__linux__)
+#if !defined(VX_SERVER_ONLY) && !defined(VX_SIMPLE_CLIENT)
 #include "handlers.h"
 #include "common.c"
 #include "headers.c"

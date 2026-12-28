@@ -1,9 +1,11 @@
 // Handles are checked against bounded, per-service tables. Never expose an fd
 // or a pointer to a Vela program. All registry changes run on the caller.
+#include <stdatomic.h>
+
 static uint64_t http_new_id(void) {
 #ifdef VX_service
     static _Atomic uint64_t next;
-    uint64_t id = __c11_atomic_fetch_add(&next, 1, __ATOMIC_RELAXED);
+    uint64_t id = atomic_fetch_add_explicit(&next, 1, memory_order_relaxed);
     if (id == UINT64_MAX) vx_fail("HTTP identifier space exhausted");
     return id + 1;
 #else

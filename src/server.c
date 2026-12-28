@@ -69,10 +69,12 @@ static void hs_drop(hs_peer *p) {
 }
 
 static bool hs_setup(int fd) {
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) || fcntl(fd, F_SETFL, O_NONBLOCK)) return false;
+#ifdef __APPLE__
     int yes = 1;
-    return fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 &&
-           fcntl(fd, F_SETFL, O_NONBLOCK) == 0 &&
-           setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof yes) == 0;
+    if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof yes) < 0) return false;
+#endif
+    return true;
 }
 
 vx_result vx_http_listen(const char *address, uint64_t port) {
@@ -83,13 +85,16 @@ vx_result vx_http_listen(const char *address, uint64_t port) {
     if (!s) return vx_error("too many HTTP servers");
 
     if (!*address || !strcasecmp(address, "localhost")) address = "127.0.0.1";
-    struct sockaddr_in v4 = { .sin_len = sizeof v4, .sin_family = AF_INET, .sin_port = htons(port) };
-    struct sockaddr_in6 v6 = { .sin6_len = sizeof v6, .sin6_family = AF_INET6, .sin6_port = htons(port) };
+    struct sockaddr_in v4 = { .sin_family = AF_INET, .sin_port = htons(port) };
+    struct sockaddr_in6 v6 = { .sin6_family = AF_INET6, .sin6_port = htons(port) };
     bool ipv6 = inet_pton(AF_INET6, address, &v6.sin6_addr) == 1;
     if (!ipv6 && inet_pton(AF_INET, address, &v4.sin_addr) != 1)
         return vx_error("expected an IPv4 or IPv6 listen address");
     struct sockaddr *addr = ipv6 ? (struct sockaddr *)&v6 : (struct sockaddr *)&v4;
-    socklen_t len = addr->sa_len;
+    socklen_t len = ipv6 ? sizeof v6 : sizeof v4;
+#ifdef __APPLE__
+    addr->sa_len = len;
+#endif
     int fd = socket(addr->sa_family, SOCK_STREAM, 0), yes = 1;
     if (fd < 0) return vx_error(strerror(errno));
     if (!hs_setup(fd) ||
@@ -126,7 +131,7 @@ vx_result vx_http_shutdown(const char *key) {
 
 static bool hs_write(int fd, const char *data, size_t n, int64_t deadline) {
     while (n && now_ms() < deadline) {
-        ssize_t sent = send(fd, data, n, 0);
+        ssize_t sent = http_send_bytes(fd, data, n);
         if (sent < 0 && errno == EINTR) continue;
         if (sent < 0 && errno == EAGAIN && ready(fd, POLLOUT, deadline)) continue;
         if (sent <= 0) return false;
@@ -248,7 +253,7 @@ static int hs_parse_head(hs_peer *p) {
     m->state = chunked ? HS_SIZE : m->remaining ? HS_LENGTH : HS_READY;
     if (expect && m->state != HS_READY) {
         const char reply[] = "HTTP/1.1 100 Continue\r\n\r\n";
-        if (send(p->fd, reply, sizeof reply - 1, 0) != sizeof reply - 1) return -1;
+        if (http_send_bytes(p->fd, reply, sizeof reply - 1) != sizeof reply - 1) return -1;
     }
     return 0;
 }
@@ -427,7 +432,7 @@ static void hs_reject(hs_peer *p, int status) {
         int n = snprintf(reply, sizeof reply,
             "HTTP/1.1 %d %s\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
             status, hs_reason(status));
-        send(p->fd, reply, (size_t)n, 0);
+        http_send_bytes(p->fd, reply, (size_t)n);
     }
     hs_drop(p);
 }

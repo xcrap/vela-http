@@ -1,7 +1,8 @@
 # Vela HTTP
 
 `import http` provides a native HTTP client, HTTP/1, HTTP/2 and HTTP/3
-servers, TLS and WebSockets on macOS. The [Vela module](src/http.vel)
+servers, TLS and WebSockets on Apple Silicon and [Linux ARM64](../../docs/linux.md).
+The [Vela module](src/http.vel)
 defines request and response records. Outgoing requests use system libcurl.
 
 - [File transfers and forms](TRANSFERS.md) covers URL encoding, multipart

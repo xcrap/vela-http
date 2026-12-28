@@ -78,6 +78,8 @@ pub async fn serve(
 
 async fn connection(socket: TcpStream, tls: Option<TlsAcceptor>, state: Arc<State>) {
     if let Some(acceptor) = tls {
+        #[cfg(target_os = "linux")]
+        let socket = crate::tcp_linux::TlsSocket(socket);
         let stream = tokio::select! {
             _ = state.stopping() => return,
             result = timeout(READ, acceptor.accept(socket)) => match result {

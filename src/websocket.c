@@ -1,6 +1,10 @@
 // RFC 6455 over HTTP/1.1. Vela owns opaque ids. Each slot owns either one
 // libcurl connection (client) or a detached native server socket.
+#ifdef __linux__
+#include <openssl/sha.h>
+#else
 #include <CommonCrypto/CommonDigest.h>
+#endif
 
 enum { WS_SLOTS = 32, WS_HEAD = 16384, WS_TIMEOUT = 300000 };
 typedef struct {
@@ -52,7 +56,7 @@ static size_t ws_transfer(ws_socket *s, bool writing, void *p, size_t n, int64_t
             if (rc == CURLE_OK && (count || !writing)) return count;
             if (rc != CURLE_AGAIN && rc != CURLE_OK) return 0;
         } else {
-            ssize_t count = writing ? send(s->fd, p, n, 0) : recv(s->fd, p, n, 0);
+            ssize_t count = writing ? http_send_bytes(s->fd, p, n) : recv(s->fd, p, n, 0);
             if (count >= 0) return (size_t)count;
             if (errno == EINTR) continue;
             if (errno != EAGAIN && errno != EWOULDBLOCK) return 0;
@@ -124,9 +128,14 @@ static bool ws_accept_request(const char *upgrade, const char *connection,
 // The protocol fixes both the GUID and the digest for this handshake.
 static char *ws_accept_key(const char *key) {
     char input[61];
-    unsigned char digest[CC_SHA1_DIGEST_LENGTH];
+    unsigned char digest[20];
     int n = snprintf(input, sizeof input, "%s258EAFA5-E914-47DA-95CA-C5AB0DC85B11", key);
-    if (n != 60 || !CC_SHA1(input, 60, digest)) return NULL;
+    if (n != 60) return NULL;
+#ifdef __linux__
+    if (!SHA1((const unsigned char *)input, 60, digest)) return NULL;
+#else
+    if (!CC_SHA1(input, 60, digest)) return NULL;
+#endif
     return http_b64_encode(digest, sizeof digest);
 }
 
@@ -232,8 +241,10 @@ static const char *ws_dial(ws_socket *s, const char *url) {
     if (rc != CURLE_OK) return curl_easy_strerror(rc);
     if (curl_easy_getinfo(client, CURLINFO_ACTIVESOCKET, &s->fd) != CURLE_OK || s->fd < 0)
         return "WebSocket connection unavailable";
+#ifdef __APPLE__
     int yes = 1;
     if (setsockopt(s->fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof yes) < 0) return strerror(errno);
+#endif
     return NULL;
 }
 
