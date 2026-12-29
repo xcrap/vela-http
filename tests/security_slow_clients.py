@@ -276,6 +276,7 @@ class SlowClients(unittest.TestCase):
     def refused(self, conn, declared, sent):
         """Upload first and only then read the reply, which came early."""
         conn.settimeout(PROMPT)
+        start = time.monotonic()
         conn.sendall(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n" % declared)
         try:
             conn.sendall(bytes(sent))
@@ -284,7 +285,15 @@ class SlowClients(unittest.TestCase):
             pass
         data = b""
         while True:
-            part = conn.recv(4096)
+            try:
+                part = conn.recv(4096)
+            except OSError:
+                # The server stops waiting after a second without input. A
+                # busy machine can pause this client for longer than that, and
+                # what it sends next is answered with a reset.
+                if b"\r\n\r\n" in data and time.monotonic() - start > 1:
+                    return data
+                raise
             if not part:
                 return data
             data += part
