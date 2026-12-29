@@ -139,3 +139,47 @@ fn hqTicketDispatch(s: u64, id: u64, msg: u8[]) {
     miss = bytes(1)
     sock.kWrite(fd, miss, 0, 1)
 }
+
+// Public client settings: quicPreferredAddress
+// Permit one additional numeric endpoint for a specific HTTPS origin.
+// Changing this policy closes any cached QUIC channel so the next worker
+// inherits the new setting. Empty strings and port zero revoke permission.
+fn quicPreferredAddress(handle: string, origin: string, ip: string, port: u64) -> Result {
+    jar = slotID(handle, "", 4)
+    if jar == 0 || slotGet(jar, 0) != 0 { return failure("invalid or busy HTTP session") }
+    if origin == "" && ip == "" && port == 0 {
+        slotPut(jar, 13, "")
+        slotPut(jar, 14, "")
+    } else {
+        url = hostURL(origin)?
+        if !url.secure || url.target != "/" || ip == "" || port == 0 || hsLocalhost(ip) {
+            return failure("expected HTTPS origin and numeric preferred endpoint")
+        }
+        length = 16
+        if contains(ip, ":") { length = 28 }
+        addr = heap(length)
+        if !hsAddress(ip, port, mut addr) { return failure("invalid preferred endpoint") }
+        if length == 16 {
+            if addr[4] == 0 || addr[4] >= 224 { return failure("expected unicast address") }
+        } else {
+            zeros = 0
+            while zeros < 16 && addr[8 + zeros] == 0 { zeros = zeros + 1 }
+            if zeros == 16 || addr[8] == 255 || (zeros == 10 && addr[18] == 255 && addr[19] == 255) {
+                return failure("expected unicast IPv6 address")
+            }
+        }
+        slotPut(jar, 13, hcOrigin(url))
+        slotShare(jar, 14, freeze(addr))
+    }
+    if slotGet(jar, 9) != 0 { hcMuxClose(slotGet(jar, 9), true) }
+    if slotGet(jar, 4) == 30 { hcDropIdle(jar) }
+    return success("")
+}
+
+fn hcPreferred(id: u64, origin: HostURL, mut io: u64[]) {
+    jar = slotGet(id, 9)
+    if jar != 0 && slotText(jar, 13) == hcOrigin(origin) {
+        allowed = slotBlob(jar, 14)
+        quic.allowPreferred(mut io, allowed)
+    }
+}

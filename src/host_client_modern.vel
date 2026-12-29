@@ -246,6 +246,7 @@ fn hcQuicOpen(id: u64, origin: HostURL, method: string, fields: string, body: u8
         io[27] = 262144
     }
     data = heap(23000)
+    hcPreferred(id, origin, mut io)
     fd = hcUDP(origin, io[2], mut io)?
     if fd == ~0 { return failure("HTTP/3 connection failed") }
     slotSet(id, 29, 0)

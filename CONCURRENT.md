@@ -427,8 +427,17 @@ If an acknowledged handshake is followed by a stalled request, the client can
 try one new local socket with a spare connection ID when the peer permits
 migration. It retransmits pending stream bytes on the same connection.
 After confirmation, the hosted client can validate a preferred port on
-the same resolved IP address if at least 1.5 seconds remain. It keeps the
-original destination for other IPs or a failed probe. Each connection
+the same resolved IP address if at least 1.5 seconds remain. To allow one
+additional destination for an HTTPS origin, configure an idle session with
+`http.quicPreferredAddress(jar, "https://example.org", "2001:db8::1", 443)?`.
+The peer must advertise that exact numeric IPv4 or IPv6 address and port.
+The client keeps the original server name and trust policy and requires a
+successful path challenge before moving application traffic. A failed
+probe falls back to the original socket. Revoke the additional endpoint
+with `http.quicPreferredAddress(jar, "", "", 0)?`. Changing this setting
+closes an idle multiplexed channel.
+
+Each connection
 allows up to eight active connection IDs, with 16 rotating local slots
 and up to 20 retained peer records.
 QUIC v1 sends datagrams of up to 1,200 bytes and accepts up to 1,350 bytes.

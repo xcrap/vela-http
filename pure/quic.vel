@@ -64,7 +64,7 @@ struct Reply {
 // the encrypted application close packet during a transfer to the listener.
 // 4592..4596 are qrecovery's cancelled flights and loss-span timestamps.
 // qpath owns the listener key at 3574..3579, CID sequences at 3733..3749,
-// the private routing descriptor at 4599 and a preferred port at 4600.
+// the private routing descriptor at 4599 and preferred address state at 4600..4605.
 // ids: original destination at 0, local source at 20, peer source at 40.
 fn init(mut io: u64[], mut ids: u8[], server: bool) -> bool {
     pool = bytes(128)
@@ -128,6 +128,15 @@ fn rememberServer(mut io: u64[], address: u8[]) {
     if io[10] == 0 && (address.len == 16 || address.len == 28) {
         io[3440] = address.len
         qpath.pack(mut io, 3441, address, 0, address.len)
+    }
+}
+
+// Only the application can authorize a different server address. The
+// transport parameter must match this exact sockaddr, including its port.
+fn allowPreferred(mut io: u64[], address: u8[]) {
+    if io.len >= 4608 && io[10] == 0 && (address.len == 16 || address.len == 28) {
+        io[4600] = address.len
+        qpath.pack(mut io, 4601, address, 0, address.len)
     }
 }
 

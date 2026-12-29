@@ -90,6 +90,14 @@ fn main() {
         q = http.request("POST", "https://127.0.0.1:" + arg(2) + "/up")
         q.options = http.version(http.options(2000, 6000, 0, 0, 0), "HTTP/3")?
         q.options = http.trust(q.options, arg(3))?
+        if arg(4) != "" {
+            q.session = http.session()?
+            port = scan.integer(arg(5), 0)
+            origin = "https://127.0.0.1:" + arg(2)
+            if arg(6) == "other" { origin = "https://localhost:" + arg(2) }
+            http.quicPreferredAddress(q.session, origin, arg(4), u64(port.value))?
+            if arg(6) == "revoke" { http.quicPreferredAddress(q.session, "", "", 0)? }
+        }
         data = heap(300000)
         for mut b in data { b = 'x' }
         q.body = http.bytesText(data)?

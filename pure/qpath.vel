@@ -28,11 +28,12 @@ import h3
 // 3447 presence of the initial reset token, 3448 path frame error.
 // Hosted listeners additionally reserve 3574..3579 for the reset key,
 // 3733..3749 for local CID sequence numbers and 4599 for the routing
-// channel. Word 4600 stores a same-IP preferred port until confirmation.
+// channel. 4600..4604 store one approved sockaddr and 4605 a pending flag.
 const localSequence = 3733
 const resetKey = 3574
 const router = 4599
-const preferredPort = 4600
+const preferredSize = 4600
+const pendingPreferred = 4605
 
 fn pack(mut io: u64[], base: u64, addr: u8[], start: u64, length: u64) {
     for k in 0..length {
@@ -303,13 +304,14 @@ fn statelessReset(io: u64[], data: u8[], n: u64) -> bool {
     return false
 }
 
-// A hosted client can validate a preferred port on the very same IP it
-// resolved. Never let a peer redirect a connected socket to an unrelated
-// address or address family. Declining a suggestion retires its CID.
+// Use the original IP or one origin-bound endpoint explicitly authorized
+// by the caller. Never connect to a peer-selected arbitrary destination.
+// Prefer a matching application endpoint when both families are present.
 fn preferred(mut io: u64[], data: u8[], pos: u64, size: u64) -> bool {
     if io[10] != 0 || pos > data.len || size > data.len - pos || size < 42 ||
         size > 61 || data[pos + 24] + 41 != size || io[3274] == 0 || io[3433] != 1 { return false }
     port = 0
+    approved = false
     present = false
     for family in 0..2 {
         start = pos + 6 * family
@@ -320,6 +322,15 @@ fn preferred(mut io: u64[], data: u8[], pos: u64, size: u64) -> bool {
         if (value == 0) != (address == 0) { return false }
         if value != 0 {
             present = true
+            if io.len >= 4608 && io[preferredSize] == 16 + 12 * family {
+                allowed = bytes(28)
+                unpack(io, 4601, mut allowed, 0, io[preferredSize])
+                matches = value == allowed[2] * 256 + allowed[3]
+                for i in 0..count {
+                    if data[start + i] != allowed[4 + 4 * family + i] { matches = false }
+                }
+                if matches { approved = true }
+            }
             if io[3440] == 16 + 12 * family {
                 original = bytes(28)
                 unpack(io, 3441, mut original, 0, io[3440])
@@ -335,15 +346,25 @@ fn preferred(mut io: u64[], data: u8[], pos: u64, size: u64) -> bool {
     fields[0] = 1
     if !present || !linuxsys.copy(mut fields, 2, data, pos + 24, size - 24) ||
         accept(mut io, fields, size - 22, 0) != size - 22 { return false }
-    if port == 0 || io.len < 4608 { retire(mut io, 1) }
-    else { io[preferredPort] = port }
+    if io.len < 4608 || io[3440] == 0 || (!approved && port == 0) {
+        retire(mut io, 1)
+        return true
+    }
+    if !approved {
+        addr = heap(io[3440])
+        unpack(io, 3441, mut addr, 0, addr.len)
+        addr[2] = port / 256
+        addr[3] = port % 256
+        io[preferredSize] = addr.len
+        pack(mut io, 4601, addr, 0, addr.len)
+    }
+    io[pendingPreferred] = 1
     return true
 }
 
 fn tryPreferred(mut io: u64[], key: u8[]) {
-    if io[10] != 0 || io[preferredPort] == 0 || io[3436] == 0 || io[3238] != 0 { return }
-    port = io[preferredPort]
-    io[preferredPort] = 0
+    if io[10] != 0 || io[pendingPreferred] == 0 || io[3436] == 0 || io[3238] != 0 { return }
+    io[pendingPreferred] = 0
     if io[3433] < 2 || io[3288] != 0 || io[3234] == 1 { return }
     now = sock.now()
     // Leave time to fall back before the caller's deadline.
@@ -351,10 +372,8 @@ fn tryPreferred(mut io: u64[], key: u8[]) {
         retire(mut io, 1)
         return
     }
-    addr = heap(io[3440])
-    unpack(io, 3441, mut addr, 0, addr.len)
-    addr[2] = port / 256
-    addr[3] = port % 256
+    addr = heap(io[preferredSize])
+    unpack(io, 4601, mut addr, 0, addr.len)
     next = sock.socketDescriptor(linuxsys.osSocket(addr[0], 2 + 2048 + 524288, 0))
     if next == ~0 {
         retire(mut io, 1)

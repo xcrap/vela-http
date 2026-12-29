@@ -39,10 +39,34 @@ class Recovery(unittest.TestCase):
                 self.fixture.ordinary(peer, i * 4)
 
     def test_client_validates_preferred_port(self):
-        with socket.socket(type=socket.SOCK_DGRAM) as original, socket.socket(type=socket.SOCK_DGRAM) as alternate:
+        self.preferred("127.0.0.1", False, True)
+
+    def test_client_validates_approved_ipv4(self):
+        self.preferred("127.0.0.2", True, True)
+
+    def test_client_declines_unapproved_address(self):
+        self.preferred("127.0.0.2", False, False)
+
+    @unittest.skipUnless(socket.has_ipv6, "needs IPv6 loopback")
+    def test_client_validates_approved_ipv6(self):
+        self.preferred("::1", True, True)
+
+    def test_preferred_address_authority(self):
+        for mode in ("port", "other", "revoke"):
+            with self.subTest(mode=mode):
+                self.preferred("127.0.0.2", True, False, mode)
+
+    def preferred(self, host, authorize, expect_move, mode=""):
+        family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        with socket.socket(type=socket.SOCK_DGRAM) as original, socket.socket(family, socket.SOCK_DGRAM) as alternate:
             original.bind(("127.0.0.1", 0))
-            alternate.bind(("127.0.0.1", 0))
+            alternate.bind((host, 0))
             cmd = [self.fixture.binary, "client", str(original.getsockname()[1]), self.fixture.work / "ca.pem"]
+            if authorize:
+                allowed_port = alternate.getsockname()[1]
+                if mode == "port":
+                    allowed_port = 1 + allowed_port % 65535
+                cmd.extend([host, str(allowed_port), mode])
             with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as client:
                 try:
                     original.settimeout(4)
@@ -57,9 +81,10 @@ class Recovery(unittest.TestCase):
                         # advertise that exact ID later in NEW_CONNECTION_ID.
                         peer._replenish_connection_ids()
                         cid = peer._host_cids[1]
-                        ip, port = alternate.getsockname()
-                        preferred = (socket.inet_aton(ip) + port.to_bytes(2, "big") + bytes(18)
-                                     + bytes([len(cid.cid)]) + cid.cid + cid.stateless_reset_token)
+                        ip, port = alternate.getsockname()[:2]
+                        addr = socket.inet_pton(family, ip) + port.to_bytes(2, "big")
+                        both = bytes(6) + addr if family == socket.AF_INET6 else addr + bytes(18)
+                        preferred = both + bytes([len(cid.cid)]) + cid.cid + cid.stateless_reset_token
                         return serialize() + wire.frame(13, preferred)
 
                     peer._serialize_transport_parameters = parameters
@@ -95,7 +120,7 @@ class Recovery(unittest.TestCase):
                                                 http.send_headers(0, [(b":status", b"200")])
                                                 http.send_data(0, b"moved", end_stream=True)
                     output, err = client.communicate(timeout=1)
-                    self.assertTrue(moved)
+                    self.assertEqual(moved, expect_move)
                     self.assertEqual(size, 300000)
                     self.assertEqual((client.returncode, output), (0, b"200 moved\n"), err)
                 finally:
