@@ -113,13 +113,16 @@ return `00 ff 41 0d 0a`.
 
 * [tls](pure/tls.vel) and [tls12client](pure/tls12client.vel) support
   TLS 1.3 and TLS 1.2 over TCP with X25519, P-256 or P-384 key exchange,
-  AES-128-GCM and SHA-256. The application selects one ALPN protocol per
+  AES-128-GCM and SHA-256. TLS 1.3 over TCP also supports
+  [ChaCha20-Poly1305](pure/chacha.vel). The application selects one ALPN protocol per
   connection. A leaf may contain up to 16 KiB, 64 extensions and 128 subject
   alternative names. The authenticated entry points support mutual TLS.
-  TCP accepts one TLS 1.3 retry for a cookie or missing share. TCP has no
-  resumption or early data. QUIC uses TLS 1.3, offers all three key shares
-  together and uses QUIC Retry for address validation. [tickets](pure/tickets.vel)
-  and [qearly](pure/qearly.vel) implement opt-in QUIC resumption.
+  TCP accepts one TLS 1.3 retry for a cookie or missing share.
+  `import http` supports [opt-in TCP resumption](CONCURRENT.md#tls-13-resumption-over-tcp).
+  The standalone examples use full handshakes. TCP never enables early data.
+  QUIC uses TLS 1.3, offers all three key shares together and uses QUIC Retry
+  for address validation. [tickets](pure/tickets.vel) implements single-use
+  tickets for both transports. [qearly](pure/qearly.vel) handles QUIC early data.
 * [tlsio](pure/tlsio.vel) handles TCP records, post-handshake key updates and
   close alerts in a relay process. A successful handshake returns a plaintext
   channel over a local socket pair. Call `tlsio.finish` once and check its

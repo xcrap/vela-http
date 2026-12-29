@@ -79,6 +79,7 @@ fn hostIdentity(s: u64, certPath: string, keyPath: string) -> Result {
     }
     tickets = slotBlob(s, 13)
     if tickets.len != 0 { hqResetTickets(s)? }
+    if slotGet(s, 43) != 0 { hsResetTLS(s)? }
     // Commit the pair only after both files were read and matched.
     slotPut(s, 5, certPath)
     slotPut(s, 6, keyPath)
@@ -98,6 +99,7 @@ fn hostClientCA(s: u64, path: string) -> Result {
     trusted = hostAnchors(path)?
     anchor = policyTrust(trusted, true)?
     slotPut(s, 13, "")
+    hsForgetTLS(s)
     slotSave(s, 12, anchor)
     return success("")
 }
@@ -150,7 +152,7 @@ fn hostAcceptFD(s: u64, fd: u64, id: u64) -> u64 {
                 issuer = slotBlob(s, 12)
                 protocols = "http"
                 if slotGet(s, 23) == 0 { protocols = "http1" }
-                tlsio.serveChildFor(fd, remote, alive, protocols, seed, der, issuer, hsPatience(s))
+                tlsio.serveChildTickets(fd, remote, alive, protocols, seed, der, issuer, hsPatience(s), slotGet(s, 43))
             }
             sock.quit(1)
         }
@@ -178,8 +180,14 @@ fn hostReport(id: u64) -> u64 {
         size = 0
         if head.len >= 8 {
             size = sock.unpack(head, 0) >> 32
-            if head[0] != 1 || head[1] > 2 || size > 16384 { return 2 }
-            if head.len == 8 + size {
+            if (head[0] == 2 && size == 40) || (head[0] == 3 && size == 520) {
+                if head.len == 8 + size {
+                    if !hsTicketReport(s, id, head) { return 2 }
+                    slotPut(id, 0, "")
+                    return 0
+                }
+            } else if head[0] != 1 || head[1] > 2 || size > 16384 { return 2 }
+            else if head.len == 8 + size {
                 issuer = slotBlob(s, 12)
                 if (issuer.len != 0) != (size != 0) { return 2 }
                 if size != 0 && !slotAppend(id, 8, head, 8, size) { return 2 }

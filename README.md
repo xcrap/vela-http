@@ -56,7 +56,8 @@ use SHA-256, SHA-384 or SHA-512. TLS 1.3 uses RSA-PSS for CertificateVerify.
 Outbound HTTPS and WSS negotiate TLS 1.3 or 1.2 on the same TCP connection.
 The client offers X25519, P-256 and P-384. For TLS 1.3 it sends X25519 first
 and accepts one HelloRetryRequest for a cookie, a different offered group
-or both. TLS 1.2 requires extended master secret and secure negotiation.
+or both. TLS 1.3 over TCP supports AES-128-GCM and ChaCha20-Poly1305
+with SHA-256. TLS 1.2 requires extended master secret and secure negotiation.
 The client checks the certificate path, hostname and handshake signatures
 for both versions. It requires the requested HTTP
 version and reports a negotiation failure if the peer cannot provide it.
@@ -287,6 +288,13 @@ session can hold one idle connection. Direct HTTP/1.1 connections can be
 reused for up to 30 seconds. Plaintext HTTP/1.1 sockets can be shared across
 sessions. TLS connections stay with the session that authenticated them.
 
+For a new direct HTTPS connection after the previous TCP connection closed,
+enable [TLS 1.3 resumption](CONCURRENT.md#tls-13-resumption-over-tcp) with
+`http.tlsResumption(jar, true)?` on an idle HTTP session. The client can
+reuse one authenticated ticket for the same origin and protocol. It sends
+the request only after completing the handshake. `http.tlsResumed(jar)`
+reports whether the most recent eligible handshake resumed.
+
 For HTTP/2 or HTTP/3, select the same protocol and session for both URLs
 and submit both requests before waiting. Up to 32 requests to one origin
 can share a connection at once. The peer can advertise a lower limit.
@@ -417,7 +425,7 @@ The TLS and interop tests use OpenSSL and an independent curl executable
 with HTTP/2 and HTTP/3 support as test peers. Use Python with TLS 1.3 support.
 
 ```sh
-for suite in http client client_ops transfer server direct_ops content websocket ws_ops modern concurrent_ops interop host_client host_server https_proxy certificate_paths p384_sign cert_fetch ocsp early_data session_reuse h1_increment h2_increment h3_increment; do
+for suite in http client client_ops transfer server direct_ops content websocket ws_ops modern concurrent_ops interop host_client host_server https_proxy certificate_paths p384_sign cert_fetch ocsp early_data tls_resumption session_reuse h1_increment h2_increment h3_increment; do
     python3 "packages/vela-http/tests/$suite.py" || exit 1
 done
 if python3 -c "import aioquic" 2>/dev/null; then

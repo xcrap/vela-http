@@ -756,13 +756,20 @@ fn relayFor(fd: u64, local: u64, mut rx: u8[], mut tx: u8[], patience: u64) -> u
 // owner watches it, the descriptor that reports its exit. A copy of any
 // other one would keep unrelated peers and channels open.
 fn isolate(fd: u64, local: u64, alive: u64) {
+    isolateFor(fd, local, alive, ~0)
+}
+
+// An opted-in TLS 1.3 client also holds a private, one-shot ticket
+// channel. It must remain distinct from both plaintext and exit reports.
+fn isolateFor(fd: u64, local: u64, alive: u64, ticket: u64) {
     // A listener can have 4096 slots with several descriptors per slot.
     // Include the complete descriptor range allocated for this connection.
     limit = 16384
     if fd > limit && fd <= 2147483647 { limit = fd }
     if local > limit && local <= 2147483647 { limit = local }
     if alive > limit && alive <= 2147483647 { limit = alive }
-    for i in 3..limit { if i != fd && i != local && i != alive { linuxsys.osClose(i) } }
+    if ticket > limit && ticket <= 2147483647 { limit = ticket }
+    for i in 3..limit { if i != fd && i != local && i != alive && i != ticket { linuxsys.osClose(i) } }
 }
 
 // The first bytes from a process that handshakes and then relays. Byte 0

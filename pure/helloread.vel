@@ -10,7 +10,8 @@
 // most 64 extensions.
 //
 // The only parameters this endpoint negotiates are TLS 1.3 (0x0304),
-// TLS_AES_128_GCM_SHA256 (0x1301), X25519, secp256r1 or secp384r1 and Ed25519 (0x0807),
+// TLS_AES_128_GCM_SHA256 (0x1301) or TLS_CHACHA20_POLY1305_SHA256
+// (0x1303, TCP only), X25519, secp256r1 or secp384r1 and Ed25519 (0x0807),
 // P-256 (0x0403), P-384 (0x0503) or RSA-PSS signatures. ALPN names are compared byte by byte with the caller's alpn
 // text. QUIC transport parameters (type 57) are copied opaquely and limited
 // to 4096 bytes.
@@ -347,12 +348,16 @@ fn checkOffer(input: u8[], n: u64, alpn: string, scheme: u64, mut pub: u8[], mut
     info[0] = sessionSize
     pos = pos + sessionSize
 
-    // An even, non-empty cipher suite list containing TLS_AES_128_GCM_SHA256.
+    // Prefer AES-128-GCM. TCP callers can also negotiate ChaCha20-Poly1305.
     if n - pos < 2 { return false }
     suites = be16(input, pos)
     pos = pos + 2
     if suites < 2 || (suites & 1) != 0 || suites > n - pos { return false }
-    if !hasPair(input, pos, pos + suites, 19, 1) { return false }
+    if info.len >= 5 { info[4] = 1 }
+    if !hasPair(input, pos, pos + suites, 19, 1) {
+        if info.len < 5 || isH3(alpn) || !hasPair(input, pos, pos + suites, 19, 3) { return false }
+        info[4] = 3
+    }
     pos = pos + suites
 
     // Only the null compression method.
@@ -479,7 +484,7 @@ fn consistentRetry(first: u8[], n: u64, second: u8[], m: u64, group: u64) -> boo
 fn retryRequest(input: u8[], n: u64, mut request: u64[]) -> u64 {
     if request.len < 2 || n < 44 || n > input.len || input[0] != 2 || be24(input, 1) != n - 4 ||
         be16(input, 4) != 771 || !retryRandom(input, 6) || input[38] != 0 ||
-        be16(input, 39) != 4865 || input[41] != 0 || be16(input, 42) != n - 44 { return 0 }
+        (be16(input, 39) != 4865 && be16(input, 39) != 4867) || input[41] != 0 || be16(input, 42) != n - 44 { return 0 }
     pos = 44
     cookie = 0
     group = 0
@@ -510,7 +515,7 @@ fn retryRequest(input: u8[], n: u64, mut request: u64[]) -> u64 {
 
 // ServerHello (handshake type 2) for a client with an empty session ID.
 //   legacy_version 0x0303, random[32] (not the HelloRetryRequest value),
-//   an empty legacy_session_id_echo, cipher suite 0x1301, compression 0,
+//   an empty legacy_session_id_echo, cipher suite 0x1301 or 0x1303, compression 0,
 //   then extensions filling the message. Required supported_versions (43)
 //   with body 0x0304 and key_share (51) with a supported group and exact
 //   key length. A selected PSK (41) is valid only after an offer.
@@ -529,7 +534,9 @@ fn serverChoice(input: u8[], n: u64, mut pub: u8[], offeredPsk: bool, mut choice
     if n < 44 || input[0] != 2 || be24(input, 1) != n - 4 { return false }
     if input[4] != 3 || input[5] != 3 || retryRandom(input, 6) { return false }
     if input[38] != 0 { return false }
-    if input[39] != 19 || input[40] != 1 || input[41] != 0 { return false }
+    if input[39] != 19 || input[41] != 0 ||
+        (input[40] != 1 && (input[40] != 3 || choice.len < 3)) { return false }
+    if choice.len >= 3 { choice[2] = input[40] }
     if be16(input, 42) != n - 44 { return false }
 
     seen = array(64)

@@ -115,7 +115,7 @@ def full_suite():
     suites = ("http", "client", "client_ops", "transfer", "server", "direct_ops", "content",
               "websocket", "ws_ops", "modern", "concurrent_ops", "interop", "host_client",
               "host_server", "https_proxy", "certificate_paths", "p384_sign", "cert_fetch", "ocsp", "early_data",
-              "session_reuse", "h1_increment", "h2_increment", "h3_increment")
+              "tls_resumption", "session_reuse", "h1_increment", "h2_increment", "h3_increment")
     if find_spec("aioquic") is not None:
         suites += ("h3_reuse", "quic_limits", "quic_recovery", "quic_migration", "qpack_interop", "early_interop")
     else:

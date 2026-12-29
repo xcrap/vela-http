@@ -10,6 +10,10 @@ import hello
 import helloread
 import hkdf
 import gcm
+import chacha
+import tickets
+import cert
+import chain
 
 struct Channel {
     fd: u64
@@ -41,15 +45,30 @@ fn messageSize(data: u8[], at: u64) -> u64 {
 }
 
 // A direction holds key[0..16], iv[16..28] and a little-endian sequence
-// number. Each traffic secret change starts a fresh record sequence.
+// number. ChaCha's high 16 key bytes follow the sequence. Byte 52
+// identifies this longer key. Existing 36-byte AES-only directions
+// remain usable. A traffic secret change starts a fresh record sequence.
 fn epoch(state: u8[], server: bool, app: bool, mut traffic: u8[]) -> bool {
     secret = bytes(32)
     empty = bytes(1)
     iv = bytes(12)
-    ok = traffic.len == 36 && tls.secret(state, server, app, mut secret) &&
-        hkdf.label(secret, "key", empty, 0, mut traffic, 16) &&
+    if state.len != 131072 || (traffic.len != 36 && traffic.len != 53) { return false }
+    width = 16
+    if state[tls.base() + 16] == 3 {
+        if traffic.len != 53 { return false }
+        width = 32
+    }
+    ok = tls.secret(state, server, app, mut secret) &&
+        hkdf.label(secret, "key", empty, 0, mut traffic, width) &&
         hkdf.label(secret, "iv", empty, 0, mut iv, 12)
     if ok {
+        if traffic.len == 53 {
+            traffic[52] = 0
+            if width == 32 {
+                traffic[52] = 1
+                for i in 0..16 { traffic[36 + i] = traffic[16 + i] }
+            }
+        }
         for i in 0..12 { traffic[16 + i] = iv[i] }
         sock.pack(mut traffic, 28, 0, 8)
     }
@@ -59,12 +78,16 @@ fn epoch(state: u8[], server: bool, app: bool, mut traffic: u8[]) -> bool {
 }
 
 // Apply the RFC 8446 nonce construction. We seal at most 2^24 records per
-// AES-GCM epoch, including any KeyUpdate and close alerts. Section 5.5 binds
+// epoch, including any KeyUpdate and close alerts. Section 5.5 binds
 // the sender alone, so a peer's records open until the sequence would wrap.
 fn material(mut traffic: u8[], limit: u64, mut key: u8[], mut nonce: u8[]) -> bool {
-    if traffic.len != 36 { return false }
+    if (traffic.len != 36 && traffic.len != 53) || key.len < 16 || nonce.len < 12 { return false }
     sequence = sock.unpack(traffic, 28)
     if sequence >= limit { return false }
+    if traffic.len == 53 && traffic[52] == 1 {
+        if key.len < 32 { return false }
+        for i in 0..16 { key[16 + i] = traffic[36 + i] }
+    }
     for i in 0..16 { key[i] = traffic[i] }
     for i in 0..12 { nonce[i] = traffic[16 + i] }
     for i in 0..8 { nonce[11 - i] = nonce[11 - i] ^ traffic[28 + i] }
@@ -84,13 +107,16 @@ fn prefix(mut out: u8[], kind: u64, n: u64) {
 // and return a complete record ready for partial writes. No padding on send.
 fn seal(mut traffic: u8[], kind: u64, mut plain: u8[], n: u64, mut wire: u8[]) -> u64 {
     if n > 16384 || n >= plain.len || n + 22 > wire.len { return 0 }
-    key = bytes(16)
+    key = bytes(32)
     nonce = bytes(12)
     aad = bytes(5)
     prefix(mut aad, 23, n + 17)
     plain[n] = kind
-    ok = material(mut traffic, 16777216, mut key, mut nonce) &&
-        gcm.seal(key, nonce, aad, 5, plain, n + 1, mut wire)
+    if !material(mut traffic, 16777216, mut key, mut nonce) { return 0 }
+    ok = false
+    if traffic.len == 53 && traffic[52] == 1 {
+        ok = chacha.seal(key, nonce, aad, 5, plain, n + 1, mut wire)
+    } else { ok = gcm.seal(view(key, 0, 16), nonce, aad, 5, plain, n + 1, mut wire) }
     hkdf.wipe(mut key)
     if !ok { return 0 }
     for i in 0..n + 17 { wire[n + 21 - i] = wire[n + 16 - i] }
@@ -110,12 +136,15 @@ fn decrypt(mut traffic: u8[], header: u8[], wire: u8[], mut plain: u8[]) -> Fram
     if header.len != 5 || header[0] != 23 || header[1] != 3 || header[2] != 3 { return Frame(0, 10) }
     size = be16(header, 3)
     // The complete inner plaintext, including type and padding, is capped
-    // at 16385 bytes. AES-GCM contributes a further 16 tag bytes.
+    // at 16385 bytes. Both supported suites add 16 tag bytes.
     if size < 17 || size > 16401 || size > wire.len || size - 16 > plain.len { return Frame(0, 22) }
-    key = bytes(16)
+    key = bytes(32)
     nonce = bytes(12)
     if !material(mut traffic, ~0, mut key, mut nonce) { return Frame(0, 20) }
-    ok = gcm.open(key, nonce, header, 5, wire, size, mut plain)
+    ok = false
+    if traffic.len == 53 && traffic[52] == 1 {
+        ok = chacha.open(key, nonce, header, 5, wire, size, mut plain)
+    } else { ok = gcm.open(view(key, 0, 16), nonce, header, 5, wire, size, mut plain) }
     hkdf.wipe(mut key)
     if !ok {
         sock.pack(mut traffic, 28, sock.unpack(traffic, 28) - 1, 8)
@@ -330,21 +359,11 @@ fn receiveFlight(fd: u64, deadline: u64, server: bool, alpn: string, host: strin
     return 0
 }
 
-// NewSessionTicket is optional. Validate the structure but never store a
-// ticket or enable early data. The bridge only accepts full handshakes.
+// Validate each NewSessionTicket, even after filling an enabled cache.
+// A TCP early_data allowance never enables sending early records.
 fn ticket(data: u8[], start: u64, end: u64) -> bool {
-    if end - start < 18 { return false }
-    i = start + 13 + data[start + 12]
-    if i + 2 > end { return false }
-    n = be16(data, i)
-    i = i + 2 + n
-    if n == 0 || i + 2 > end || be16(data, i) != end - i - 2 { return false }
-    i = i + 2
-    while i < end {
-        if i + 4 > end { return false }
-        i = i + 4 + be16(data, i + 2)
-    }
-    return i == end
+    if start > end || end > data.len { return false }
+    return tickets.validateFor(view(data, start, end - start), end - start, false) != 0
 }
 
 struct Post {
@@ -352,9 +371,58 @@ struct Post {
     change: u64
 }
 
+// A TCP ticket binds a single authenticated session and both clocks.
+// The hosted layer separately enforces the origin and trust configuration.
+fn liveTicket(cache: u8[], alpn: string) -> bool {
+    return tickets.valid(cache, sock.now()) && cache[504] == 1 && cache[506] == alpn.len && liveClock(cache)
+}
+
+fn liveClock(cache: u8[]) -> bool {
+    if cache.len != 512 { return false }
+    initial = sock.unpack(cache, 342)
+    now = cert.utcNow()
+    return initial <= now && now - initial < 60 && now <= 253402300799
+}
+
+fn reportFD(state: u8[]) -> u64 {
+    if state.len != 131072 || state[tls.base() + 17] != 1 { return ~0 }
+    return (sock.unpack(state, tls.base() + 20) & 4294967295) - 1
+}
+
+// Publish at most one authenticated ticket before forwarding the first
+// application record. A missing ticket never delays delivery. The report
+// channel and resumption master secret are retired together.
+fn clientReport(mut state: u8[], input: u8[], n: u64) -> bool {
+    fd = reportFD(state)
+    if fd == ~0 { return true }
+    cache = bytes(512)
+    sock.pack(mut cache, 494, sock.unpack(state, tls.base() + 24), 8)
+    sock.pack(mut cache, 342, sock.unpack(state, tls.base() + 1128), 8)
+    cache[502] = 1
+    cache[503] = state[tls.base() + 12]
+    cache[504] = 1
+    cache[505] = state[tls.base() + 18]
+    cache[506] = state[tls.base() + 256]
+    if n != 0 {
+        result = tickets.receiveFor(view(state, tls.base() + 512, 32), input, n, mut cache, sock.now(), false)
+        if result == 0 { return false }
+    }
+    sock.kWrite(fd, cache, 0, 512)
+    hkdf.wipe(mut cache)
+    sock.close(fd)
+    sock.pack(mut state, tls.base() + 20, 0, 4)
+    for i in tls.base() + 512..tls.base() + 544 { state[i] = 0 }
+    return true
+}
+
 // A KeyUpdate must end its record. Reassemble other post-handshake
 // fragments without exposing them on the application descriptor.
 fn postHandshake(server: bool, plain: u8[], n: u64, mut pending: u8[], have: u64) -> Post {
+    empty = bytes(1)
+    return postFor(server, plain, n, mut pending, have, mut empty)
+}
+
+fn postFor(server: bool, plain: u8[], n: u64, mut pending: u8[], have: u64, mut state: u8[]) -> Post {
     bad = Post(0, 3)
     if !linuxsys.copy(mut pending, have, plain, 0, n) { return bad }
     used = have + n
@@ -366,7 +434,8 @@ fn postHandshake(server: bool, plain: u8[], n: u64, mut pending: u8[], have: u64
             if pending[at + 4] > 1 { return Post(0, 4) }
             return Post(0, 1 + pending[at + 4])
         }
-        if pending[at] != 4 || server || !ticket(pending, at, end) { return bad }
+        if pending[at] != 4 || server || !ticket(pending, at, end) ||
+            !clientReport(mut state, view(pending, at, end - at), end - at) { return bad }
         at = end
     }
     if used - at >= 4 && messageSize(pending, at) > 65536 { return bad }
@@ -429,7 +498,7 @@ fn receive(fd: u64, local: u64, server: bool, reader: Reader, mut state: u8[], m
     frame = decrypt(mut rx, head, wire, mut plain)
     if frame.kind == 0 { return readFailed(frame.size) }
     if frame.kind == 22 {
-        post = postHandshake(server, plain, frame.size, mut pending, r.post)
+        post = postFor(server, plain, frame.size, mut pending, r.post, mut state)
         if post.change == 4 { return readFailed(47) }
         if post.change == 3 { return readFailed(10) }
         r.post = post.used
@@ -446,6 +515,7 @@ fn receive(fd: u64, local: u64, server: bool, reader: Reader, mut state: u8[], m
         linuxsys.osShutdown(local, 1)
         r.closed = true
     } else {
+        if !server && !clientReport(mut state, plain, 0) { return readFailed(80) }
         r.first = 0
         r.end = frame.size
     }
@@ -572,6 +642,9 @@ fn relayFor(fd: u64, local: u64, server: bool, mut state: u8[], mut rx: u8[], mu
             return 1
         }
         now = sock.now()
+        if !server && reportFD(state) != ~0 && now - sock.unpack(state, tls.base() + 24) >= 60000 {
+            clientReport(mut state, decrypted, 0)
+        }
         if ready || w.progress != beforeWrite { written = now }
         if now - written > patience { return 1 }
         // An unfinished record or handshake message owes us more bytes.
@@ -608,7 +681,8 @@ fn bridge(fd: u64, server: bool, alive: u64, mut state: u8[], mut rx: u8[], mut 
 
 // Handshake and relay in the calling process, which the owner of the
 // listener forked right after accept. It never returns. The other end of
-// local receives tls12.announce or, after a failed handshake, only EOF.
+// local receives tls12.announce after any ticket control messages. A
+// failed handshake closes the socket without the final announcement.
 // alive stays open until this process ends, which tells the owner so. The
 // process that accepts connections never holds their traffic secrets.
 fn serveChild(fd: u64, local: u64, alive: u64, protocol: string, seed: u8[], der: u8[], issuer: u8[]) {
@@ -617,10 +691,16 @@ fn serveChild(fd: u64, local: u64, alive: u64, protocol: string, seed: u8[], der
 
 fn serveChildFor(fd: u64, local: u64, alive: u64, protocol: string, seed: u8[], der: u8[], issuer: u8[],
                  patience: u64) {
+    serveChildTickets(fd, local, alive, protocol, seed, der, issuer, patience, 0)
+}
+
+fn serveChildTickets(fd: u64, local: u64, alive: u64, protocol: string, seed: u8[], der: u8[], issuer: u8[],
+                      patience: u64, epoch: u64) {
     tls12.isolate(fd, local, alive)
-    selected = array(3)
+    selected = array(4)
     selected[1] = local
     selected[2] = patience
+    if issuer.len == 0 { selected[3] = epoch }
     peer = heap(16387)
     failed = negotiateAuth(fd, protocol, seed, der, der.len, mut selected, issuer, mut peer)
     sock.close(local)
@@ -632,8 +712,9 @@ fn attach(fd: u64, selected: u64[], peerDer: u8[], mut state: u8[], mut rx: u8[]
     if selected.len < 2 { return bridge(fd, true, ~0, mut state, mut rx, mut tx) }
     local = selected[1]
     code = 1
-    if epoch(state, false, true, mut rx) && epoch(state, true, true, mut tx) &&
-        tls12.announce(local, selected[0], peerDer) {
+    // The application write epoch is already installed. An optional
+    // NewSessionTicket used sequence zero. Never reinstall that key.
+    if epoch(state, false, true, mut rx) && tls12.announce(local, selected[0], peerDer) {
         code = relayFor(fd, local, true, mut state, mut rx, mut tx, tls12.writePatience(selected))
     }
     retire(mut state, mut rx, mut tx)
@@ -649,7 +730,8 @@ fn startRelay(fd: u64, server: bool, mut state: u8[], mut rx: u8[], mut tx: u8[]
     return forkRelay(fd, server, ~0, mut state, mut rx, mut tx)
 }
 
-// The relay keeps alive open until it exits, and nothing else of its owner.
+// The relay keeps alive open until it exits. An enabled ticket channel
+// lives only until the first ticket or application record, at most 60 s.
 fn forkRelay(fd: u64, server: bool, alive: u64, mut state: u8[], mut rx: u8[], mut tx: u8[]) -> Channel {
     pair = bytes(8)
     if linuxsys.osSocketPair(mut pair) != 0 { return unavailable() }
@@ -667,7 +749,7 @@ fn forkRelay(fd: u64, server: bool, alive: u64, mut state: u8[], mut rx: u8[], m
         sock.close(local)
         code = 1
         if linuxsys.osParentSignal(1, 9, 0, 0, 0) == 0 && linuxsys.osParent() == parent {
-            tls12.isolate(fd, remote, alive)
+            tls12.isolateFor(fd, remote, alive, reportFD(state))
             code = relayCode(fd, remote, server, mut state, mut rx, mut tx)
         }
         retire(mut state, mut rx, mut tx)
@@ -722,14 +804,21 @@ fn clientAuth(fd: u64, host: string, alpn: string, pin: u8[], seed: u8[], der: u
 // 257 + description for an alert read from the peer.
 fn clientAuthDetail(fd: u64, host: string, alpn: string, pin: u8[], seed: u8[], der: u8[],
                      deadline: u64, alive: u64, mut detail: u64[]) -> Channel {
+    empty = heap(0)
+    return clientWithTicket(fd, host, alpn, pin, seed, der, deadline, alive, mut detail, empty, ~0)
+}
+
+fn clientWithTicket(fd: u64, host: string, alpn: string, pin: u8[], seed: u8[], der: u8[],
+                     deadline: u64, alive: u64, mut detail: u64[], cache: u8[], report: u64) -> Channel {
     if detail.len == 0 { return unavailable() }
     detail[0] = 0
     if fd > 2147483647 || pin.len < 32 { return unavailable() }
     if (seed.len != 0 || der.len != 0) && !tls.keyMatches(seed, der, der.len) { return unavailable() }
     state = heap(131072)
-    rx = bytes(36)
-    tx = bytes(36)
-    channel = clientOpen(fd, host, alpn, pin, seed, der, deadline, alive, mut state, mut rx, mut tx, mut detail)
+    rx = bytes(53)
+    tx = bytes(53)
+    channel = clientOpen(fd, host, alpn, pin, seed, der, deadline, alive, mut state, mut rx, mut tx, mut detail,
+        cache, report)
     retire(mut state, mut rx, mut tx)
     return channel
 }
@@ -743,12 +832,17 @@ fn retire(mut state: u8[], mut rx: u8[], mut tx: u8[]) {
 }
 
 fn clientOpen(fd: u64, host: string, alpn: string, pin: u8[], seed: u8[], der: u8[],
-              deadline: u64, alive: u64, mut state: u8[], mut rx: u8[], mut tx: u8[], mut detail: u64[]) -> Channel {
+              deadline: u64, alive: u64, mut state: u8[], mut rx: u8[], mut tx: u8[], mut detail: u64[],
+              cache: u8[], report: u64) -> Channel {
     issuer = heap(0)
     unused = bytes(1)
     empty = bytes(1)
     msg = heap(32768)
-    sent = tls.clientHello(mut state, host, alpn, empty, 0, mut msg)
+    sent = 0
+    if report <= 2147483647 && report != fd && report != alive && seed.len == 0 && (alpn == "h2" || alpn == "http/1.1") &&
+        (pin.len == 32 || pin[0] != 254 || (pin[2] == 0 && pin[3] == 0)) {
+        sent = tls.clientTicketFor(mut state, host, alpn, empty, 0, cache, liveTicket(cache, alpn), mut msg)
+    } else { sent = tls.clientHello(mut state, host, alpn, empty, 0, mut msg) }
     if sent == 0 || !sendFlight(fd, deadline, mut tx, false, msg, 0, sent) { return unavailable() }
     tail = array(1)
     n = readOpening(fd, deadline, false, mut msg, mut detail, mut tail)
@@ -793,6 +887,19 @@ fn clientOpen(fd: u64, host: string, alpn: string, pin: u8[], seed: u8[], der: u
         alert(fd, result, true, mut tx)
         return unavailable()
     }
+    if tls.resuming(state) {
+        if !liveTicket(cache, alpn) { return unavailable() }
+        sock.pack(mut state, tls.base() + 24, sock.unpack(cache, 494), 8)
+        sock.pack(mut state, tls.base() + 1128, sock.unpack(cache, 342), 8)
+    }
+    if state[tls.base() + 17] == 1 && state[tls.base() + 11] == 1 {
+        master = bytes(32)
+        ready = tls.resumptionSecret(state, mut master) &&
+            linuxsys.copy(mut state, tls.base() + 512, master, 0, 32)
+        hkdf.wipe(mut master)
+        if !ready { return unavailable() }
+        sock.pack(mut state, tls.base() + 20, report + 1, 4)
+    }
     return bridge(fd, false, alive, mut state, mut rx, mut tx)
 }
 
@@ -818,7 +925,7 @@ fn refusal(msg: u8[], n: u64, alpn: string, scheme: u64) -> u64 {
     share = bytes(97)
     session = bytes(32)
     peer = bytes(4096)
-    parsed = array(4)
+    parsed = array(5)
     if !helloread.accepts(msg, n, alpn, scheme, mut share, mut session, mut peer, mut parsed) &&
         helloread.accepts(msg, n, "", scheme, mut share, mut session, mut peer, mut parsed) &&
         helloread.carries(msg, n, 16) { return 120 }
@@ -831,12 +938,82 @@ fn negotiateAuth(fd: u64, protocol: string, seed: u8[], der: u8[], dn: u64, mut 
     selected[0] = 0
     if fd > 2147483647 || seed.len < 32 || dn == 0 || dn > der.len || dn > 16384 { return unavailable() }
     state = heap(131072)
-    rx = bytes(36)
-    tx = bytes(36)
+    rx = bytes(53)
+    tx = bytes(53)
     channel = serverOpen(fd, protocol, seed, der, dn, mut selected, issuer, mut peerDer,
         mut state, mut rx, mut tx)
     retire(mut state, mut rx, mut tx)
     return channel
+}
+
+// Before the authenticated announcement the listener owns the other
+// end of this private socket. It serializes ticket claims across workers.
+// Type 2 claims one opaque identity. Type 3 publishes its replacement.
+// The generation belongs to this listener and changes on identity reload.
+fn ticketCall(selected: u64[], op: u64, data: u8[], deadline: u64) -> bool {
+    msg = heap(16 + data.len)
+    msg[0] = op
+    sock.pack(mut msg, 4, 8 + data.len, 4)
+    sock.pack(mut msg, 8, selected[3], 8)
+    ok = linuxsys.copy(mut msg, 16, data, 0, data.len) &&
+        sock.send(selected[1], msg, 0, msg.len, remaining(deadline)) == msg.len
+    hkdf.wipe(mut msg)
+    return ok
+}
+
+fn resumeServer(mut state: u8[], selected: u64[], ch: u8[], n: u64, deadline: u64) -> bool {
+    offer = helloread.offered(ch, n)
+    if !offer.modes { return true }
+    cache = bytes(512)
+    if offer.psk != 0 && offer.psk + 71 == n && !offer.early {
+        if !ticketCall(selected, 2, view(ch, offer.psk, 32), deadline) ||
+            !exact(selected[1], deadline, mut cache, 512) {
+            hkdf.wipe(mut cache)
+            return false
+        }
+        if cache[504] != 2 || cache[505] != selected[0] || !liveClock(cache) { cache[511] = 0 }
+    }
+    ok = tls.serverTicketFor(mut state, ch, n, cache, false, true)
+    if ok && tls.resuming(state) {
+        sock.pack(mut state, tls.base() + 24, sock.unpack(cache, 494), 8)
+        sock.pack(mut state, tls.base() + 1128, sock.unpack(cache, 342), 8)
+    }
+    hkdf.wipe(mut cache)
+    return ok
+}
+
+fn issueServer(fd: u64, selected: u64[], state: u8[], mut tx: u8[], ch: u8[], n: u64,
+               identity: u8[], deadline: u64) -> bool {
+    if state[tls.base() + 11] == 0 { return true }
+    cache = bytes(512)
+    if tls.resuming(state) {
+        sock.pack(mut cache, 494, sock.unpack(state, tls.base() + 24), 8)
+        sock.pack(mut cache, 342, sock.unpack(state, tls.base() + 1128), 8)
+        cache[502] = 1
+        if !liveClock(cache) || tickets.remaining(cache, sock.now()) == 0 { return false }
+    } else {
+        now = cert.utcNow()
+        if now > 253402300739 { return true }
+        valid = chain.localIdentity(identity, now + 60)
+        if !valid.ok { return true }
+        sock.pack(mut cache, 342, now, 8)
+    }
+    secret = bytes(32)
+    if !tls.resumptionSecret(state, mut secret) { return true }
+    cache[504] = 2
+    cache[505] = selected[0]
+    msg = bytes(65)
+    size = tickets.issue(secret, ch, n, mut cache, mut msg)
+    hkdf.wipe(mut secret)
+    ok = true
+    if size != 0 {
+        // TCP tickets contain an empty extension vector. No early_data.
+        hello.put24(mut msg, 1, 53)
+        hello.put16(mut msg, 55, 0)
+        ok = ticketCall(selected, 3, cache, deadline) && sendFlight(fd, deadline, mut tx, true, msg, 0, 57)
+    }
+    hkdf.wipe(mut cache)
+    return ok
 }
 
 fn serverOpen(fd: u64, protocol: string, seed: u8[], der: u8[], dn: u64, mut selected: u64[],
@@ -866,7 +1043,7 @@ fn serverOpen(fd: u64, protocol: string, seed: u8[], der: u8[], dn: u64, mut sel
         }
         share = bytes(97)
         session = bytes(32)
-        parsed = array(4)
+        parsed = array(5)
         // A full TCP handshake can request a supported group when the
         // first offer included a different share or an empty share list.
         if !helloread.carries(msg, n, 41) && !helloread.carries(msg, n, 57) &&
@@ -874,6 +1051,8 @@ fn serverOpen(fd: u64, protocol: string, seed: u8[], der: u8[], dn: u64, mut sel
             retry = bytes(88)
             requested = parsed[3]
             size = hello.retryFor(session, parsed[0], requested, mut retry)
+            if size == 0 { return unavailable() }
+            retry[40 + parsed[0]] = parsed[4]
             if !tls.retryTranscript(mut state, msg, n, retry, size) ||
                 !sendFlight(fd, deadline, mut tx, false, retry, 0, size) { return unavailable() }
             second = heap(65536)
@@ -900,6 +1079,11 @@ fn serverOpen(fd: u64, protocol: string, seed: u8[], der: u8[], dn: u64, mut sel
         }
     }
     if issuer.len != 0 && !tls.requestClientIdentity(mut state) { return unavailable() }
+    optIn = selected.len >= 4 && selected[3] != 0 && issuer.len == 0 && (h1 || h2)
+    if optIn && !resumeServer(mut state, selected, msg, n, deadline) {
+        alert(fd, 51, false, mut tx)
+        return unavailable()
+    }
     total = tls.serverFlight(mut state, msg, n, alpn, empty, 0, seed, der, dn, mut peer, mut flight, mut info)
     if total == 0 || !epoch(state, true, false, mut tx) || !epoch(state, false, false, mut rx) {
         alert(fd, refusal(msg, n, alpn, tls.identityScheme(seed, der, dn)), false, mut tx)
@@ -917,6 +1101,7 @@ fn serverOpen(fd: u64, protocol: string, seed: u8[], der: u8[], dn: u64, mut sel
         alert(fd, result, true, mut tx)
         return unavailable()
     }
+    if optIn && !issueServer(fd, selected, state, mut tx, msg, n, view(der, 0, dn), deadline) { return unavailable() }
     return attach(fd, selected, peerDer, mut state, mut rx, mut tx)
 }
 

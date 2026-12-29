@@ -56,6 +56,7 @@ fn clearCookies(handle: string) -> Result {
     if slotGet(id, 1) != 0 && (slotGet(id, 4) != 11 || slotGet(id, 5) != 0) { hcDropIdle(id) }
     if slotGet(id, 9) != 0 { hcMuxClose(slotGet(id, 9), true) }
     hcForgetTicket(id)
+    hcForgetTLS(id)
     slotPut(id, 15, "")
     slotPut(id, 2, "")
     slotPut(id, 3, "")
@@ -68,6 +69,7 @@ fn closeSession(handle: string) -> Result {
     if id == 0 || slotGet(id, 0) != 0 { return failure("invalid or busy HTTP session") }
     hcDropIdle(id)
     if slotGet(id, 9) != 0 { hcMuxClose(slotGet(id, 9), true) }
+    hcForgetTLS(id)
     slotFree(id)
     return success("")
 }

@@ -3,8 +3,9 @@
 // with its 1-byte type and 3-byte big-endian length. The caller wraps
 // these bytes in TLS records or QUIC CRYPTO frames.
 //
-// The full TCP offer also permits ECDHE-AES128-GCM-SHA256 with
-// TLS 1.2. QUIC stays on TLS 1.3. The minimal client() writer preserves
+// The full TCP offer also permits ChaCha20-Poly1305 with TLS 1.3 and
+// ECDHE-AES128-GCM-SHA256 with TLS 1.2. QUIC stays on TLS 1.3.
+// The minimal client() writer preserves
 // the X25519 and Ed25519 wire profile for low-level callers.
 //
 // Every writer checks its inputs and the room in out before writing, puts
@@ -115,11 +116,13 @@ fn multiOffer(random: u8[], share: u8[], host: string, alpn: string, params: u8[
         groups = 4
         ext = ext + groups
     }
-    legacy = 0
+    extraSuites = 0
+    versions = 2
     if tcp {
-        // Two additional suites, one additional supported_versions entry,
+        // Three additional suites, one additional supported_versions entry,
         // extended_master_secret, ec_point_formats and renegotiation_info.
-        legacy = 4
+        extraSuites = 6
+        versions = 4
         ext = ext + 2 + 4 + 6 + 5
     }
     extra = 0
@@ -131,7 +134,7 @@ fn multiOffer(random: u8[], share: u8[], host: string, alpn: string, params: u8[
     if a > 0 { ext = ext + a + 7 }
     if pn > 0 { ext = ext + pn + 4 }
     // version 2, random 32, session id 1, suites 4, compression 2, ext length 2
-    body = 43 + legacy + ext
+    body = 43 + extraSuites + ext
     total = 4 + body
     if total > out.len { return 0 }
 
@@ -140,9 +143,10 @@ fn multiOffer(random: u8[], share: u8[], host: string, alpn: string, params: u8[
     pos = put16(mut out, pos, 771)        // legacy_version 0x0303
     pos = putBytes(mut out, pos, random, 32)
     pos = put8(mut out, pos, 0)           // empty legacy_session_id
-    pos = put16(mut out, pos, 2 + legacy)
+    pos = put16(mut out, pos, 2 + extraSuites)
     pos = put16(mut out, pos, 4865)       // TLS_AES_128_GCM_SHA256 0x1301
     if tcp {
+        pos = put16(mut out, pos, 4867)   // TLS_CHACHA20_POLY1305_SHA256
         pos = put16(mut out, pos, 49195)  // ECDHE_ECDSA
         pos = put16(mut out, pos, 49199)  // ECDHE_RSA
     }
@@ -195,8 +199,8 @@ fn multiOffer(random: u8[], share: u8[], host: string, alpn: string, params: u8[
         pos = putGroup(mut out, pos, 24, p384Share)
     }
     pos = put16(mut out, pos, 43)         // supported_versions 0x002b
-    pos = put16(mut out, pos, 3 + legacy / 2)
-    pos = put8(mut out, pos, 2 + legacy / 2)
+    pos = put16(mut out, pos, 1 + versions)
+    pos = put8(mut out, pos, versions)
     pos = put16(mut out, pos, 772)        // TLS 1.3 0x0304
     if tcp { pos = put16(mut out, pos, 771) }
     if pn > 0 { pos = putParams(mut out, pos, params, pn) }
@@ -282,11 +286,18 @@ fn extensions(alpn: string, params: u8[], pn: u64, mut out: u8[]) -> u64 {
 // pre_shared_key. Reserve the binder before the transcript is hashed so
 // length fields include its final length (RFC 8446 section 4.2.11.2).
 fn pskOffer(mut out: u8[], n: u64, ticket: u8[], tn: u64, age: u64) -> u64 {
+    return pskModes(mut out, n, ticket, tn, age, true)
+}
+
+fn pskModes(mut out: u8[], n: u64, ticket: u8[], tn: u64, age: u64, early: bool) -> u64 {
     if n < 47 || n > out.len || n > 6000 || tn > 256 || tn > ticket.len { return 0 }
     first = helloread.extensionsAt(out, n)
     if first == 0 || helloread.carries(out, n, 45) || helloread.carries(out, n, 41) { return 0 }
     total = n + 6
-    if tn != 0 { total = total + 4 + 4 + 8 + tn + 35 }
+    if tn != 0 {
+        total = total + 4 + 8 + tn + 35
+        if early { total = total + 4 }
+    }
     if total > out.len { return 0 }
     put24(mut out, 1, total - 4)
     put16(mut out, first - 2, total - first)
@@ -294,8 +305,10 @@ fn pskOffer(mut out: u8[], n: u64, ticket: u8[], tn: u64, age: u64) -> u64 {
     at = put16(mut out, at, 2)
     at = put16(mut out, at, 257)
     if tn == 0 { return at }
-    at = put16(mut out, at, 42)
-    at = put16(mut out, at, 0)
+    if early {
+        at = put16(mut out, at, 42)
+        at = put16(mut out, at, 0)
+    }
     at = put16(mut out, at, 41)
     at = put16(mut out, at, 43 + tn)
     at = put16(mut out, at, 6 + tn)

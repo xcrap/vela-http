@@ -1,0 +1,160 @@
+// Public server settings: tlsResumption
+// Public client: tlsResumed
+
+// Opt in per direct HTTPS session or concurrent TLS listener. TCP never
+// uses early data. The separate QUIC setting does not affect this store.
+fn tlsResumption(handle: string, enabled: bool) -> Result {
+    jar = slotID(handle, "", 4)
+    if jar != 0 {
+        if slotGet(jar, 0) != 0 { return failure("busy HTTP session") }
+        hcForgetTLS(jar)
+        slotSet(jar, 18, 0)
+        if enabled { slotSet(jar, 18, 1) }
+        return success("")
+    }
+    s = hsListener(handle)
+    if s == 0 || !hostIsTLS(s) || slotGet(s, 2) != 0 {
+        return failure("expected an idle TLS listener or HTTP session")
+    }
+    if !enabled {
+        hsForgetTLS(s)
+        return success("")
+    }
+    issuer = slotBlob(s, 12)
+    if issuer.len != 0 { return failure("TLS resumption requires a listener without client authentication") }
+    return hsResetTLS(s)
+}
+
+// Session words 18..21 hold the opt-in flag, both ends of a private
+// report channel (+1) and the most recent handshake result. Blob 7
+// names the origin and blob 8 holds at most one single-use ticket.
+fn tlsResumed(handle: string) -> bool {
+    jar = slotID(handle, "", 4)
+    if jar == 0 || slotGet(jar, 18) == 0 { return false }
+    hcCollectTLS(jar)
+    return slotGet(jar, 21) == 1
+}
+
+fn hcForgetTLS(jar: u64) {
+    sock.close(slotGet(jar, 19) - 1)
+    sock.close(slotGet(jar, 20) - 1)
+    slotSet(jar, 19, 0)
+    slotSet(jar, 20, 0)
+    slotSet(jar, 21, 0)
+    slotPut(jar, 7, "")
+    slotPut(jar, 8, "")
+}
+
+fn hcCollectTLS(jar: u64) {
+    fd = slotGet(jar, 19) - 1
+    if fd == ~0 { return }
+    // A single short write into an otherwise empty local socket. Treat
+    // short or missing reports as cache misses. Never wait for a ticket.
+    cache = bytes(512)
+    n = sock.kRead(fd, mut cache, 0, 512)
+    if n == ~0 - 1 { return }
+    sock.close(fd)
+    slotSet(jar, 19, 0)
+    if n == 512 && cache[504] == 1 {
+        slotSet(jar, 21, cache[503])
+        if cache[511] == 1 { slotSave(jar, 8, cache) }
+    }
+    for i in 0..512 { cache[i] = 0 }
+}
+
+// Reserve one ticket for a single dial before forking a worker. Normal
+// connection reuse and multiplexing still take precedence. A second
+// concurrent dial may supersede this inbox but cannot use the same PSK.
+fn hcBeginTLS(id: u64, origin: HostURL) -> u64 {
+    jar = slotGet(id, 9)
+    if jar == 0 || slotGet(jar, 18) == 0 || !origin.secure || slotGet(id, 1) == 30 ||
+        slotText(id, 4) != "" { return ~0 }
+    pin = slotBlob(id, 5)
+    identity = slotBlob(id, 6)
+    if identity.len != 0 || (pin.len > 32 && pin[0] == 254 && (pin[2] != 0 || pin[3] != 0)) { return ~0 }
+    key = hcOrigin(origin)
+    if slotGet(jar, 20) != 0 {
+        if slotText(jar, 7) != key { return ~0 }
+        return slotGet(jar, 20) - 1
+    }
+    hcCollectTLS(jar)
+    sock.close(slotGet(jar, 19) - 1)
+    slotSet(jar, 19, 0)
+    slotSet(jar, 21, 0)
+    if slotText(jar, 7) != key { slotPut(jar, 8, "") }
+    slotPut(jar, 7, key)
+    inbox = tlsio.watch()
+    slotSet(jar, 19, inbox.near + 1)
+    slotSet(jar, 20, inbox.far + 1)
+    return inbox.far
+}
+
+fn hcWorkerTLS(id: u64) -> u64 {
+    jar = slotGet(id, 9)
+    if slotGet(jar, 18) == 0 || slotGet(id, 1) == 30 { return ~0 }
+    group = slotGet(id, 39)
+    if group != 0 && slotGet(group, 11) != 0 { return ~0 }
+    parsed = hostURL(slotText(id, 1))
+    if !parsed.ok { return ~0 }
+    return hcBeginTLS(id, parsed.value)
+}
+
+fn hcSentTLS(id: u64, report: u64) {
+    if report == ~0 { return }
+    jar = slotGet(id, 9)
+    sock.close(report)
+    slotSet(jar, 20, 0)
+    slotPut(jar, 8, "")
+}
+
+// The listener supervisor owns a separate kind-23 slot (word 43).
+// Its generation invalidates delayed publications after identity reloads.
+fn hsForgetTLS(s: u64) {
+    store = slotGet(s, 43)
+    if slotKind(store) == 23 { slotFree(store) }
+    slotSet(s, 43, 0)
+}
+
+fn hsResetTLS(s: u64) -> Result {
+    store = slotNew(23)
+    if store == 0 { return failure("cannot allocate TLS ticket store") }
+    hsForgetTLS(s)
+    slotSet(s, 43, store)
+    return success("")
+}
+
+// Only the private, pre-announcement channel accepts these two operations.
+// Each lookup consumes the record before replying. No network bytes are
+// read as control messages. Eviction or an old generation gives a miss.
+fn hsTicketReport(s: u64, id: u64, report: u8[]) -> bool {
+    store = slotGet(s, 43)
+    issuer = slotBlob(s, 12)
+    valid = slotKind(store) == 23 && sock.unpack(report, 8) == store && issuer.len == 0
+    data = slotBlob(store, 0)
+    if report[0] == 3 {
+        if !valid { return true }
+        n = data.len
+        if n > 63 * 512 { n = 63 * 512 }
+        fresh = heap(n + 512)
+        if !linuxsys.copy(mut fresh, 0, report, 16, 512) ||
+            !linuxsys.copy(mut fresh, 512, data, 0, n) { return false }
+        slotSave(store, 0, fresh)
+        return true
+    }
+    fd = slotGet(id, 0)
+    if valid {
+        at = 0
+        while at + 512 <= data.len {
+            if tls.equal(data, at + 2, view(report, 16, 32), 32) {
+                rest = heap(data.len - 512)
+                if !linuxsys.copy(mut rest, 0, data, 0, at) ||
+                    !linuxsys.copy(mut rest, at, data, at + 512, rest.len - at) { return false }
+                slotSave(store, 0, rest)
+                return sock.kWrite(fd, data, at, 512) == 512
+            }
+            at = at + 512
+        }
+    }
+    miss = bytes(512)
+    return sock.kWrite(fd, miss, 0, 512) == 512
+}

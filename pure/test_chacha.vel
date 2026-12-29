@@ -1,0 +1,118 @@
+import chacha
+import sha256
+
+fn nibble(c: u64) -> u64 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    return 16
+}
+
+// Decode lowercase hex text into out[at..].
+fn put(mut out: u8[], at: u64, text: string) {
+    if (text.len % 2) != 0 || at > out.len || text.len / 2 > out.len - at { fail("hex vector size") }
+    for i in 0..text.len / 2 {
+        high = nibble(text[2 * i])
+        low = nibble(text[2 * i + 1])
+        if high > 15 || low > 15 { fail("hex vector digit") }
+        out[at + i] = high * 16 + low
+    }
+}
+
+fn zeroed(mut data: u8[]) {
+    for i in 0..data.len {
+        data[i] = 0
+    }
+}
+
+fn filled(mut data: u8[], value: u64) {
+    for i in 0..data.len {
+        data[i] = value
+    }
+}
+
+// True when every byte of data from at onward equals value.
+fn untouched(data: u8[], at: u64, value: u64) -> bool {
+    for i in at..data.len {
+        if data[i] != value { return false }
+    }
+    return true
+}
+
+// True when a[at..at + n] equals b[0..n].
+fn same(a: u8[], at: u64, b: u8[], n: u64) -> bool {
+    if at > a.len || n > a.len - at || n > b.len { return false }
+    for i in 0..n {
+        if a[at + i] != b[i] { return false }
+    }
+    return true
+}
+
+// RFC 8439 section 2.8.2, including both partial final blocks.
+fn main() {
+    key = bytes(32)
+    nonce = bytes(12)
+    aad = bytes(12)
+    put(mut key, 0, "808182838485868788898a8b8c8d8e8f")
+    put(mut key, 16, "909192939495969798999a9b9c9d9e9f")
+    put(mut nonce, 0, "070000004041424344454647")
+    put(mut aad, 0, "50515253c0c1c2c3c4c5c6c7")
+    text = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+    plain = bytes(114)
+    for i in 0..114 { plain[i] = text[i] }
+    expected = bytes(130)
+    put(mut expected, 0, "d31a8d34648e60db7b86afbc53ef7ec2")
+    put(mut expected, 16, "a4aded51296e08fea9e2b5a736ee62d6")
+    put(mut expected, 32, "3dbea45e8ca9671282fafb69da92728b")
+    put(mut expected, 48, "1a71de0a9e060b2905d6a5b67ecd3b36")
+    put(mut expected, 64, "92ddbd7f2d778b8c9803aee328091b58")
+    put(mut expected, 80, "fab324e4fad675945585808b4831d7bc")
+    put(mut expected, 96, "3ff4def08e4b7a9de576d26586cec64b")
+    put(mut expected, 112, "6116")
+    put(mut expected, 114, "1ae10b594f09e26a7e902ecbd0600691")
+    sealed = bytes(130)
+    opened = bytes(114)
+    if !chacha.seal(key, nonce, aad, 12, plain, 114, mut sealed) ||
+        !same(sealed, 0, expected, 130) { fail("RFC 8439 seal") }
+    if !chacha.open(key, nonce, aad, 12, sealed, 130, mut opened) ||
+        !same(opened, 0, plain, 114) { fail("RFC 8439 open") }
+    filled(mut opened, 42)
+    for i in 0..130 {
+        sealed[i] = sealed[i] ^ 1
+        if chacha.open(key, nonce, aad, 12, sealed, 130, mut opened) ||
+            !untouched(opened, 0, 42) { fail("unauthenticated output") }
+        sealed[i] = sealed[i] ^ 1
+    }
+    if chacha.open(key, nonce, aad, 11, sealed, 130, mut opened) ||
+        chacha.open(key, nonce, aad, 12, sealed, 15, mut opened) ||
+        chacha.seal(key, nonce, aad, 13, plain, 114, mut sealed) ||
+        chacha.seal(key, nonce, aad, 12, plain, 114, mut opened) { fail("invalid lengths") }
+    lengths()
+}
+
+// SHA-256 chain computed independently with Python cryptography's
+// ChaCha20Poly1305. Include every text length from 0 to 513 plus 65535.
+fn lengths() {
+    data = heap(65536)
+    aad = bytes(64)
+    key = bytes(32)
+    nonce = bytes(12)
+    sealed = heap(65552)
+    opened = heap(65536)
+    for i in 0..data.len { data[i] = (i * 13 + 19) & 255 }
+    for i in 0..64 { aad[i] = i }
+    for i in 0..515 {
+        n = i
+        if i == 514 { n = 65535 }
+        nonce[0] = i & 255
+        nonce[1] = i >> 8
+        an = i % 65
+        if !chacha.seal(key, nonce, aad, an, data, n, mut sealed) ||
+            !chacha.open(key, nonce, aad, an, sealed, n + 16, mut opened) ||
+            !same(opened, 0, data, n) || !sha256.hash(sealed, n + 16, mut key) { fail("length") }
+    }
+    if chacha.seal(key, nonce, aad, 0, data, 65536, mut sealed) ||
+        chacha.open(key, nonce, aad, 0, sealed, 65552, mut opened) { fail("limit") }
+    digest = bytes(32)
+    put(mut digest, 0, "90032a9b8c1ef088d8a088bd55ed0a9290b7cefe3d0d6ce75f3d846f04b3f659")
+    if !same(key, 0, digest, 32) { fail("differential transcript") }
+}

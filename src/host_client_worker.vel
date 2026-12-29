@@ -46,7 +46,11 @@ fn hcAttemptWorker(id: u64, fd: u64, parent: u64) {
             }
         }
         jar = slotAt(i, 4)
-        if jar != 0 { hcDropIdle(jar) }
+        if jar != 0 {
+            hcDropIdle(jar)
+            sock.close(slotGet(jar, 19) - 1)
+            slotSet(jar, 19, 0)
+        }
     }
     slotSet(id, 25, fd + 1)
     if slotGet(id, 39) != 0 {
@@ -188,6 +192,7 @@ fn hcLaunch(id: u64) -> Result {
     carrier = slotGet(id, 1) < 20 && !hcStreaming(id)
     guard = tlsio.Watch(~0, ~0)
     if carrier { guard = tlsio.watch() }
+    report = hcWorkerTLS(id)
     owner = linuxsys.osPid()
     pid = linuxsys.osFork()
     if pid == 0 {
@@ -195,6 +200,7 @@ fn hcLaunch(id: u64) -> Result {
         hcAttemptWorker(id, remote, owner)
         return failure(error)
     }
+    hcSentTLS(id, report)
     sock.close(remote)
     sock.close(guard.far)
     if pid > 2147483647 {

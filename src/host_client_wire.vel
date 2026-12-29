@@ -199,7 +199,11 @@ fn hcDial(origin: HostURL, proxy: string, tunnel: bool, job: u64, alpn: string,
         trust = slotBlob(job, 5)
         certificate = slotBlob(job, 6)
         seed = slotBlob(job, 7)
-        ch = tlsio.clientAuthDetail(transport.fd, origin.host, alpn, trust, seed, certificate, deadline, guard.far, mut detail)
+        report = hcBeginTLS(job, origin)
+        cache = slotBlob(slotGet(job, 9), 8)
+        ch = tlsio.clientWithTicket(transport.fd, origin.host, alpn, trust, seed, certificate,
+            deadline, guard.far, mut detail, cache, report)
+        hcSentTLS(job, report)
     }
     sock.close(guard.far)
     if ch.fd == ~0 {

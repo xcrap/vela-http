@@ -1,4 +1,4 @@
-// TLS 1.3 handshake messages for AES-128-GCM/SHA-256, ECDHE and signed certificates.
+// TLS 1.3 handshake messages for SHA-256 suites, ECDHE and signed certificates.
 // The transport supplies exactly one handshake message with its four-byte
 // header. Never include a record header or QUIC frame in the transcript.
 // Start each connection with a fresh, zeroed heap(131072). A failed
@@ -25,6 +25,10 @@ import rsa
 // flag, leaf algorithm, requested client signature mask, client certificate
 // step, ticket support, PSK selection, early acceptance and PSK availability.
 // Offset 15 holds the client key share mask until ServerHello.
+// Offset 16 holds the suite low byte, 17 enables TCP tickets and 18
+// records the negotiated ALPN length. TCP uses 20..24 for the private
+// ticket channel, 24..32 and 1128..1136 for monotonic and wall-clock
+// authentication times, and 512..544 for transient post-handshake state.
 // Keeping the transcript at zero permits hashing
 // the used prefix directly without copying it between handshake steps.
 fn base() -> u64 { return 129920 }
@@ -387,13 +391,25 @@ fn authenticate(mut state: u8[], message: u8[], n: u64, host: string, pin: u8[],
     dn = length(message, 8)
     der = heap(dn)
     if !linuxsys.copy(mut der, 0, message, 11, dn) { return false }
-    return trustedLeaf(der, peers, used, pin, host, client) && peerKey(mut state, der, dn)
+    now = cert.utcNow()
+    if !trustedAt(der, peers, used, pin, host, client, now) || !peerKey(mut state, der, dn) { return false }
+    if state[base() + 17] == 1 && state[base() + 11] == 1 {
+        // A ticket cannot extend an expiring path. Also record wall time
+        // so a clock jump cannot lengthen the monotonic 60-second lease.
+        sock.pack(mut state, base() + 24, sock.now(), 8)
+        sock.pack(mut state, base() + 1128, now, 8)
+        if !trustedAt(der, peers, used, pin, host, client, now + 60) { state[base() + 11] = 0 }
+    }
+    return true
 }
 
 // Both TLS versions use the same path, name, pin and validity checks.
 fn trustedLeaf(der: u8[], peers: u8[], used: u64, pin: u8[], host: string, client: bool) -> bool {
+    return trustedAt(der, peers, used, pin, host, client, cert.utcNow())
+}
+
+fn trustedAt(der: u8[], peers: u8[], used: u64, pin: u8[], host: string, client: bool, now: u64) -> bool {
     dn = der.len
-    now = cert.utcNow()
     if pin.len < 32 { return false }
     if pin.len == 32 {
         digest = bytes(32)
@@ -479,13 +495,13 @@ fn sameProtocol(state: u8[], alpn: string) -> bool {
     return true
 }
 
-// QUIC resumption state. Byte 11 enables NewSessionTicket, 12 denotes
+// TLS 1.3 resumption state. Byte 11 enables NewSessionTicket, 12 denotes
 // selected PSK, 13 accepted early data and 14 an offered PSK. Keep the
 // 32-byte PSK at 1032 and the early traffic secret at 1064, beyond all
 // certificate keys. Bytes 1096..1128 bind the lookup to the ClientHello
 // used by serverFlight. Every resumption performs a fresh ECDHE exchange.
 fn earlyTraffic(state: u8[], mut out: u8[]) -> bool {
-    return state.len == 131072 && state[base() + 14] == 1 &&
+    return state.len == 131072 && state[base() + 17] == 0 && state[base() + 14] == 1 &&
         linuxsys.copy(mut out, 0, state, base() + 1064, 32)
 }
 
@@ -503,7 +519,7 @@ fn resuming(state: u8[]) -> bool {
 
 fn preparePsk(mut state: u8[], psk: u8[], ch: u8[], n: u64) -> bool {
     secret = bytes(32)
-    ok = tickets.traffic(psk, ch, n, mut secret) &&
+    ok = (state[base() + 17] == 1 || tickets.traffic(psk, ch, n, mut secret)) &&
         linuxsys.copy(mut state, base() + 1032, psk, 0, 32) &&
         linuxsys.copy(mut state, base() + 1064, secret, 0, 32)
     hkdf.wipe(mut secret)
@@ -514,17 +530,26 @@ fn preparePsk(mut state: u8[], psk: u8[], ch: u8[], n: u64) -> bool {
 
 fn clientTicket(mut state: u8[], host: string, params: u8[], pn: u64, cache: u8[],
     resume: bool, mut out: u8[]) -> u64 {
-    n = clientHello(mut state, host, "h3", params, pn, mut out)
+    return clientTicketFor(mut state, host, "h3", params, pn, cache, resume, mut out)
+}
+
+// TCP tickets never offer early data. The selection binds the same
+// protocol and uses a fresh ephemeral share even on resumption.
+fn clientTicketFor(mut state: u8[], host: string, alpn: string, params: u8[], pn: u64,
+    cache: u8[], resume: bool, mut out: u8[]) -> u64 {
+    n = clientHello(mut state, host, alpn, params, pn, mut out)
     if n == 0 { return 0 }
     state[base()] = 255
     state[base() + 11] = 1
+    if pn == 0 { state[base() + 17] = 1 }
     size = 0
     // Key generation may cross a ticket expiry boundary. Decide at the
     // final offer, using this same instant for the obfuscated age.
     now = sock.now()
     if resume && tickets.valid(cache, now) {
         psk = bytes(32)
-        size = tickets.offerAt(cache, mut out, n, mut psk, now)
+        size = tickets.offerFor(cache, mut out, n, mut psk, now, pn != 0)
+        if pn == 0 { state[base() + 18] = cache[505] }
         ready = size != 0 && preparePsk(mut state, psk, out, size)
         hkdf.wipe(mut psk)
         if !ready { return 0 }
@@ -541,12 +566,17 @@ fn clientTicket(mut state: u8[], host: string, params: u8[], pn: u64, cache: u8[
 // The listener must atomically consume the single-use cache record
 // before supplying it here. A missing record requests a full handshake.
 fn serverTicket(mut state: u8[], ch: u8[], n: u64, cache: u8[], permitEarly: bool) -> bool {
+    return serverTicketFor(mut state, ch, n, cache, permitEarly, false)
+}
+
+fn serverTicketFor(mut state: u8[], ch: u8[], n: u64, cache: u8[], permitEarly: bool, tcp: bool) -> bool {
     if state.len != 131072 || state[base()] != 0 || state[base() + 10] != 0 ||
         state[base() + 11] != 0 { return false }
+    if tcp { state[base() + 17] = 1 }
     offer = helloread.offered(ch, n)
     if !offer.modes { return true }
     state[base() + 11] = 1
-    if offer.psk == 0 || cache.len != 512 { return true }
+    if offer.psk == 0 || cache.len != 512 || (tcp && offer.early) { return true }
     psk = bytes(32)
     result = tickets.check(cache, ch, n, mut psk)
     if result == 0 { return true }
@@ -569,7 +599,7 @@ fn completeTicket(mut state: u8[]) -> bool {
     master = bytes(32)
     digest = bytes(32)
     resumption = bytes(32)
-    ok = state[base() + 6] == 1 && load(state, 2, mut master) &&
+    ok = state[base() + 6] + state[base() + 17] == 1 && load(state, 2, mut master) &&
         transcript(state, mut digest) &&
         hkdf.label(master, "res master", digest, 32, mut resumption, 32) &&
         save(mut state, 2, resumption)
@@ -626,6 +656,7 @@ fn clientRetry(mut state: u8[], retry: u8[], size: u64, mut out: u8[]) -> u64 {
     if !begin(mut state, 1) || state[base() + 6] != 0 || state[0] != 1 { return 0 }
     request = array(2)
     if helloread.retryRequest(retry, size, mut request) == 0 { return 0 }
+    state[base() + 16] = retry[40]
     cookie = request[0]
     group = request[1]
     n = length(state, base() + 1)
@@ -657,20 +688,41 @@ fn clientRetry(mut state: u8[], retry: u8[], size: u64, mut out: u8[]) -> u64 {
     }
     if cookie != 0 {
         sizeOfCookie = 4 + helloread.be16(retry, cookie + 2)
-        if !linuxsys.copy(mut out, total, retry, cookie, sizeOfCookie) { return 0 }
+        if total + sizeOfCookie > out.len { return 0 }
+        insert = total
+        if state[base() + 14] == 1 {
+            // Keep pre_shared_key last, including after a cookie retry.
+            offered = helloread.offered(first, n)
+            if offered.psk < 8 { return 0 }
+            insert = total - (n - offered.psk + 8)
+            for i in 0..total - insert { out[total + sizeOfCookie - 1 - i] = out[total - 1 - i] }
+        }
+        if !linuxsys.copy(mut out, insert, retry, cookie, sizeOfCookie) { return 0 }
         total = total + sizeOfCookie
     }
     if total - start > 65535 { return 0 }
     put24(mut out, 1, total - 4)
     hello.put16(mut out, start - 2, total - start)
     if !append(mut state, out, total) { return 0 }
+    if state[base() + 14] == 1 {
+        // The second binder covers message_hash(CH1) || HRR || Truncate(CH2).
+        end = length(state, base() + 1)
+        psk = bytes(32)
+        tag = bytes(32)
+        ok = linuxsys.copy(mut psk, 0, state, base() + 1032, 32) &&
+            tickets.binder(psk, state, end - 35, mut tag) &&
+            linuxsys.copy(mut state, end - 32, tag, 0, 32) &&
+            linuxsys.copy(mut out, total - 32, tag, 0, 32)
+        hkdf.wipe(mut psk)
+        if !ok { return 0 }
+    }
     state[base()] = 1
     return total
 }
 
 // Client phases 1..5 expect ServerHello, EncryptedExtensions, Certificate,
 // CertificateVerify and Finished. CertificateRequest may precede the peer's
-// Certificate. A selected QUIC PSK skips the certificate messages.
+// Certificate. A selected PSK skips the certificate messages.
 fn clientHello(mut state: u8[], host: string, alpn: string, params: u8[], pn: u64, mut out: u8[]) -> u64 {
     if !begin(mut state, 0) || !configure(mut state, alpn, params, pn) { return 0 }
     random = bytes(32)
@@ -703,12 +755,15 @@ fn clientHello(mut state: u8[], host: string, alpn: string, params: u8[], pn: u6
 fn clientServerHello(mut state: u8[], message: u8[], n: u64) -> bool {
     peer = bytes(97)
     scalar = bytes(48)
-    choice = array(2)
+    choice = array(3)
     if !begin(mut state, 1) || !messageType(message, n, 2) ||
         !helloread.serverChoice(message, n, mut peer, state[base() + 14] == 1, mut choice) ||
+        (state[base() + 6] != 0 && choice[2] != 1) ||
+        (state[base() + 16] != 0 && choice[2] != state[base() + 16]) ||
         (helloread.groupBit(choice[1]) & state[base() + 15]) == 0 ||
         !append(mut state, message, n) { return false }
     state[base() + 12] = choice[0]
+    state[base() + 16] = choice[2]
     group = choice[1]
     loaded = linuxsys.copy(mut scalar, 0, state, scalarAt(group), kex.width(group))
     forgetShares(mut state)
@@ -732,6 +787,9 @@ fn clientFlight(mut state: u8[], message: u8[], n: u64, alpn: string, host: stri
         if !messageType(message, n, 8) ||
             !helloread.negotiated(message, n, alpn, mut peerParams, mut info, state[base() + 12] == 1) ||
             info[2] > state[base() + 7] || !parameters(mut state, info[1], peerParams.len) { return 0 }
+        if state[base() + 17] == 1 && state[base() + 12] == 1 &&
+            state[base() + 18] != info[0] { return 0 }
+        state[base() + 18] = info[0]
         state[base() + 13] = info[3]
     } else if phase == 3 {
         if !pinned(mut state, message, n, host, pin) { return 0 }
@@ -765,7 +823,7 @@ fn serverFlight(mut state: u8[], message: u8[], n: u64, alpn: string, params: u8
         dn > der.len || !configure(mut state, alpn, params, pn) || !messageType(message, n, 1) { return 0 }
     peer = bytes(97)
     session = bytes(32)
-    parsed = array(4)
+    parsed = array(5)
     scheme = identityScheme(seed, der, dn)
     if !helloread.accepts(message, n, alpn, scheme, mut peer, mut session, mut peerParams, mut parsed) ||
         parsed[0] > 32 || !parameters(mut state, parsed[1], peerParams.len) ||
@@ -773,7 +831,7 @@ fn serverFlight(mut state: u8[], message: u8[], n: u64, alpn: string, params: u8
     resumed = state[base() + 12] == 1
     if resumed {
         digest = bytes(32)
-        if state[base() + 10] != 0 || !helloread.isH3(alpn) ||
+        if state[base() + 10] != 0 || state[base() + 6] + state[base() + 17] != 1 ||
             !transcript(state, mut digest) || !equal(state, base() + 1096, digest, 32) { return 0 }
     } else if !keyMatches(seed, der, dn) { return 0 }
     random = bytes(32)
@@ -784,6 +842,12 @@ fn serverFlight(mut state: u8[], message: u8[], n: u64, alpn: string, params: u8
     part = heap(16384 + 58)
     size = 0
     if ready { size = hello.serverGroup(random, group, public, session, parsed[0], mut part) }
+    if size == 0 {
+        hkdf.wipe(mut scalar)
+        return 0
+    }
+    state[base() + 16] = parsed[4]
+    part[40 + parsed[0]] = parsed[4]
     if resumed { size = hello.pskSelect(mut part, size, parsed[0]) }
     pos = emit(mut state, mut out, 0, part, size)
     ready = ready && pos != 0 && keys(mut state, group, scalar, peer)

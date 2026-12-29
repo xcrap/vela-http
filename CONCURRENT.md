@@ -61,7 +61,7 @@ Put the leaf first in a PEM or concatenated DER file, followed by its
 intermediate certificates in issuing order. The listener checks the private
 key against the leaf and sends the chain. Allow up to ten certificates
 and 16 KiB of DER in total. The client must already trust the root.
-Prefer a P-256 or Ed25519 key. The server signs every new handshake before
+Prefer a P-256 or Ed25519 key. The server signs every full handshake before
 it knows the client. That takes about 2 ms of CPU with Ed25519, 3 ms with
 P-256 or RSA-2048, 7 ms with RSA-3072 and 13 ms with RSA-4096 on an Apple
 M4 Pro.
@@ -72,16 +72,48 @@ TCP uses ALPN for HTTP/2 and accepts HTTP/1.1 with or without ALPN.
 A client that offers only other protocols is refused. Direct `http.accept`
 serves HTTP/1.1 and does not advertise an HTTP/3 port. Both TCP roles
 support X25519, P-256 and P-384 key exchange. A TLS 1.3 server may request
-a missing share for an advertised group. TLS 1.3 uses AES-128-GCM and
-SHA-256 with Ed25519, P-256, P-384 or RSA-PSS signatures. TLS 1.2 uses
+a missing share for an advertised group. TLS 1.3 over TCP prefers
+AES-128-GCM and also accepts ChaCha20-Poly1305. Both use SHA-256 with
+Ed25519, P-256, P-384 or RSA-PSS signatures. TLS 1.2 uses
 extended master secret with `ECDHE-ECDSA-AES128-GCM-SHA256` or `ECDHE-RSA-AES128-GCM-SHA256`.
-Both versions support mutual TLS. QUIC uses TLS 1.3
-with `h3`.
+Both versions support mutual TLS. QUIC uses TLS 1.3 with AES-128-GCM
+and `h3`.
 
 When UDP is available, secure TCP replies advertise the HTTP/3 port through
 `Alt-Svc` if there is header space and the handler has not set the field.
 If a proxy changes the public port, supply the public endpoint or send
 `Alt-Svc: clear`.
+
+## TLS 1.3 resumption over TCP
+
+Call `http.tlsResumption(server, true)?` after `http.listenTls` and
+before `http.run`. For client requests, set `q.session = jar` after
+`jar = http.session()?` and `http.tlsResumption(jar, true)?`. Each
+endpoint is off by default. These settings are independent of HTTP/3
+early data. TCP never sends or accepts 0-RTT requests.
+
+A live pooled HTTP/1.1 or HTTP/2 connection still takes priority. When a
+new TCP connection is needed, the client can offer one single-use ticket
+with a fresh ephemeral key share. It considers the first ticket received
+before application data and retains identities up to 256 bytes. Concurrent
+dials can displace an outstanding ticket. After a response,
+`http.tlsResumed(jar)` reports the latest eligible handshake for the
+session. Reusing an open connection performs no new handshake.
+
+A client session binds its trust configuration, origin and protocol.
+The listener keeps at most 64 tickets in memory and checks the server
+name, negotiated protocol and ticket binder. Each claim removes its
+entry before replying to a handshake worker. Unknown or expired tickets
+use a full handshake. A bad binder on a selected identity aborts it.
+Resumption never extends the original authentication past 60 seconds.
+Renewing the listener identity, clearing session cookies or changing the
+opt-in setting discards the corresponding tickets. Set the option only
+while the listener or session is idle.
+
+Client identities, mutual TLS listeners, configured certificate downloads
+or revocation checks, proxies and TLS 1.2 require full handshakes. The
+[interoperability tests](tests/tls_resumption.py) exercise both endpoints
+against Python TLS and OpenSSL.
 
 ## QUIC Retry, key updates and early data
 

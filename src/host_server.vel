@@ -242,6 +242,7 @@ fn shutdown(key: string) -> Result {
     sock.close(slotGet(s, 0))
     hsSettle(s)
     while slotGet(s, 17) != 0 { hsDrop(slotGet(s, 17), true) }
+    hsForgetTLS(s)
     slotFree(s)
     return success("")
 }

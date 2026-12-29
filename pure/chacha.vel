@@ -1,0 +1,169 @@
+// IETF ChaCha20-Poly1305, RFC 8439 section 2.8. The counter starts at
+// one for data. Block zero supplies a fresh Poly1305 key for each nonce.
+// Like gcm, both operations cap each input at 65535 bytes and open checks
+// the complete tag before touching the destination.
+fn word(data: u8[], i: u64) -> u64 {
+    return data[i] | data[i + 1] << 8 | data[i + 2] << 16 | data[i + 3] << 24
+}
+
+fn rot(x: u64, n: u64) -> u64 { return ((x << n) & 0xffffffff) | (x >> (32 - n)) }
+
+fn quarter(mut x: u64[], a: u64, b: u64, c: u64, d: u64) {
+    x[a] = (x[a] + x[b]) & 0xffffffff
+    x[d] = rot(x[d] ^ x[a], 16)
+    x[c] = (x[c] + x[d]) & 0xffffffff
+    x[b] = rot(x[b] ^ x[c], 12)
+    x[a] = (x[a] + x[b]) & 0xffffffff
+    x[d] = rot(x[d] ^ x[a], 8)
+    x[c] = (x[c] + x[d]) & 0xffffffff
+    x[b] = rot(x[b] ^ x[c], 7)
+}
+
+fn block(key: u8[], nonce: u8[], counter: u64, mut out: u8[]) {
+    init = array(16)
+    init[0] = 0x61707865
+    init[1] = 0x3320646e
+    init[2] = 0x79622d32
+    init[3] = 0x6b206574
+    for i in 0..8 { init[4 + i] = word(key, i * 4) }
+    init[12] = counter
+    for i in 0..3 { init[13 + i] = word(nonce, i * 4) }
+    x = array(16)
+    for i in 0..16 { x[i] = init[i] }
+    for i in 0..10 {
+        quarter(mut x, 0, 4, 8, 12)
+        quarter(mut x, 1, 5, 9, 13)
+        quarter(mut x, 2, 6, 10, 14)
+        quarter(mut x, 3, 7, 11, 15)
+        quarter(mut x, 0, 5, 10, 15)
+        quarter(mut x, 1, 6, 11, 12)
+        quarter(mut x, 2, 7, 8, 13)
+        quarter(mut x, 3, 4, 9, 14)
+    }
+    for i in 0..16 {
+        v = x[i] + init[i]
+        for j in 0..4 { out[i * 4 + j] = (v >> (8 * j)) & 255 }
+        x[i] = 0
+        init[i] = 0
+    }
+}
+
+fn crypt(key: u8[], nonce: u8[], input: u8[], n: u64, mut out: u8[]) {
+    stream = bytes(64)
+    for i in 0..n {
+        if i % 64 == 0 { block(key, nonce, 1 + i / 64, mut stream) }
+        out[i] = input[i] ^ stream[i % 64]
+    }
+    for i in 0..64 { stream[i] = 0 }
+}
+
+// Poly1305 uses five little-endian 26-bit limbs. The authenticated data
+// and ciphertext are independently padded to whole 16-byte blocks, so bit
+// 128 is set in every block. Fold products above bit 129 using 2^130 = 5
+// modulo p. Each sum has five products of at most 27 and 29 bits.
+fn limb(data: u8[], i: u64) -> u64 {
+    if i == 4 { return word(data, 12) >> 8 }
+    return (word(data, i * 3) >> (2 * i)) & 0x3ffffff
+}
+
+fn absorb(mut h: u64[], r: u64[], data: u8[], n: u64) {
+    buf = bytes(16)
+    product = array(5)
+    at = 0
+    while at < n {
+        for j in 0..16 {
+            buf[j] = 0
+            if at + j < n { buf[j] = data[at + j] }
+        }
+        for j in 0..5 { h[j] = h[j] + limb(buf, j) }
+        h[4] = h[4] + 0x1000000
+        for i in 0..5 { product[i] = 0 }
+        for i in 0..5 {
+            for j in 0..5 {
+                k = i + j
+                if k < 5 { product[k] = product[k] + h[i] * r[j] }
+                else { product[k - 5] = product[k - 5] + h[i] * r[j] * 5 }
+            }
+        }
+        // Carry three fixed rounds. The second round has a final carry of
+        // at most one. A wrap there leaves room for its fold in round three.
+        carry = 0
+        for round in 0..3 {
+            for i in 0..5 {
+                v = product[i] + carry
+                product[i] = v & 0x3ffffff
+                carry = v >> 26
+            }
+            carry = carry * 5
+        }
+        for i in 0..5 {
+            h[i] = product[i]
+            product[i] = 0
+        }
+        at = at + 16
+    }
+}
+
+fn tag(key: u8[], nonce: u8[], aad: u8[], an: u64, data: u8[], n: u64, mut out: u8[]) {
+    pad = bytes(64)
+    block(key, nonce, 0, mut pad)
+    for i in 1..5 { pad[i * 4 - 1] = pad[i * 4 - 1] & 15 }
+    for i in 1..4 { pad[i * 4] = pad[i * 4] & 252 }
+    r = array(5)
+    h = array(5)
+    for i in 0..5 { r[i] = limb(pad, i) }
+    lengths = bytes(16)
+    lengths[0] = an & 255
+    lengths[1] = an >> 8
+    lengths[8] = n & 255
+    lengths[9] = n >> 8
+    absorb(mut h, r, aad, an)
+    absorb(mut h, r, data, n)
+    absorb(mut h, r, lengths, 16)
+
+    // Canonicalize without branching on h. Overflow of h+5 into bit 130
+    // selects h-p. Then add the second half of the pad modulo 2^128.
+    carry = 5
+    for i in 0..5 {
+        v = h[i] + carry
+        r[i] = v & 0x3ffffff
+        carry = v >> 26
+    }
+    mask = 0 - carry
+    for i in 0..5 { h[i] = (h[i] & ~mask) | (r[i] & mask) }
+    carry = 0
+    for i in 0..4 {
+        v = ((h[i] >> (6 * i)) | (h[i + 1] << (26 - 6 * i))) & 0xffffffff
+        sum = v + word(pad, 16 + 4 * i) + carry
+        carry = sum >> 32
+        for j in 0..4 { out[4 * i + j] = (sum >> (8 * j)) & 255 }
+    }
+    for i in 0..5 {
+        r[i] = 0
+        h[i] = 0
+    }
+    for i in 0..64 { pad[i] = 0 }
+}
+
+fn seal(key: u8[], nonce: u8[], aad: u8[], an: u64, plain: u8[], n: u64, mut out: u8[]) -> bool {
+    if key.len != 32 || nonce.len != 12 || an > 65535 || an > aad.len ||
+        n > 65535 || n > plain.len || n + 16 > out.len { return false }
+    crypt(key, nonce, plain, n, mut out)
+    mac = bytes(16)
+    tag(key, nonce, aad, an, out, n, mut mac)
+    for i in 0..16 { out[n + i] = mac[i] }
+    return true
+}
+
+fn open(key: u8[], nonce: u8[], aad: u8[], an: u64, input: u8[], size: u64, mut out: u8[]) -> bool {
+    if key.len != 32 || nonce.len != 12 || an > 65535 || an > aad.len ||
+        size < 16 || size > 65551 || size > input.len || size - 16 > out.len { return false }
+    n = size - 16
+    mac = bytes(16)
+    tag(key, nonce, aad, an, input, n, mut mac)
+    diff = 0
+    for i in 0..16 { diff = diff | (mac[i] ^ input[n + i]) }
+    if diff != 0 { return false }
+    crypt(key, nonce, input, n, mut out)
+    return true
+}
