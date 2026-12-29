@@ -238,6 +238,19 @@ class ServerOps(unittest.TestCase):
             self.assertEqual(json.loads(conn.getresponse().read())["accepted"], 1)
             conn.close()
 
+    def test_drain_keeps_early_reply_linger_bounded(self):
+        # The handler initiates shutdown before consuming this upload. A
+        # peer may read the entire response without closing its write half.
+        # Its one-second idle linger must not become the server's 10s drain.
+        with self.server() as proc:
+            with self.raw(b"POST /stop HTTP/1.1\r\nHost: localhost\r\n"
+                          b"Content-Length: 9\r\n\r\na") as sock:
+                with http.client.HTTPResponse(sock) as reply:
+                    reply.begin()
+                    self.assertEqual((reply.status, reply.read()), (200, b"bye"))
+                self.assertEqual(sock.recv(1), b"")
+                self.assertEqual(proc.wait(timeout=4), 0)
+
     def test_drain_cancels_waiting_input(self):
         with self.server("deadline") as proc:
             sock = self.raw(b"POST /duplex HTTP/1.1\r\nHost: localhost\r\n"

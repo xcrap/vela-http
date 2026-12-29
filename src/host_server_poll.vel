@@ -109,12 +109,22 @@ fn hsDeferAccept(s: u64, descriptors: u8[], pending: u64[], used: u64) -> bool {
             }
         }
     }
-    // A client can receive the last byte before the worker gets CPU time
-    // to send its report. Poll the workers once without the listener. The
-    // existing pause mechanism still services other sockets and deadlines.
+    // A client can read the last response byte and send FIN before its
+    // worker has reported. Polling, but never reading, the data socket
+    // distinguishes a possible EOF from an ordinary busy handler. Allow
+    // one scheduling turn for the report. Readable upload bytes may look
+    // like EOF too, so this never changes admission or the worker count.
     if worker && slotGet(s, 40) == 0 {
+        grace = 2
+        for i in 0..used {
+            id = pending[i]
+            if slotGet(id, 2) == 2 && !hhStream(id) && sock.kWait(slotGet(id, 0), 0, 0) == 1 {
+                grace = 25
+                break
+            }
+        }
         hsCount(s, 40)
-        slotSet(s, 35, sock.now() + 2)
+        slotSet(s, 44, sock.now() + grace)
         return true
     }
     return false
@@ -231,6 +241,11 @@ fn hsPoll(key: string, deadline: u64) -> Result {
         }
         count = used
         pause = slotGet(s, 35)
+        // A worker scheduling grace (word 44) expires immediately when
+        // a slot opens. The resource-exhaustion backoff (35) still holds.
+        if !draining && slotGet(s, 44) > pause && slotGet(s, 10) + slotGet(s, 36) >= slotGet(s, 6) {
+            pause = slotGet(s, 44)
+        }
         if pause > now {
             if wait > pause - now { wait = pause - now }
         } else if concurrent || (!draining && slotGet(s, 10) < slotGet(s, 6)) {
@@ -307,6 +322,7 @@ fn hsPoll(key: string, deadline: u64) -> Result {
                     }
                 } else if !hsDeferAccept(s, descriptors, pending, used) {
                     slotSet(s, 40, 0)
+                    slotSet(s, 44, 0)
                     fresh = hsIncoming(s)?
                     if fresh != 0 {
                         pending[used] = fresh
