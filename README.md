@@ -439,6 +439,8 @@ Request bodies and transfer encoding are unsupported.
 
 ## Verification
 
+- [Where Vela HTTP is used](ADOPTION.md) links to the projects that import
+  the package and explains how to verify the source count.
 - [Operating Vela HTTP](OPERATIONS.md) covers monitoring, the Vela metrics
   converter, worker recovery, certificate rotation and graceful shutdown.
 - [Protocol verification](VERIFICATION.md) lists reproducible checks, test
@@ -491,3 +493,7 @@ On native Linux ARM64 add `--full` to run the ordinary HTTP suites with both bui
 static Linux ARM64 executables in an isolated temporary directory.
 The [matched HTTP workloads](https://github.com/xcrap/vela-httpbench/blob/main/README.md) use the
 same Vela transport for each native counter.
+
+## License
+
+Vela HTTP is available under the [MIT License](LICENSE).
