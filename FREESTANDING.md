@@ -2,7 +2,7 @@
 
 The [freestanding modules](pure/) are written entirely in Vela. The
 `aarch64-linux-freestanding` target links a static Linux ARM64 executable
-directly against Vela's [kernel entry and system calls](../vela/src/freestanding.s).
+directly against Vela's [kernel entry and system calls](https://github.com/xcrap/vela/blob/main/packages/vela/src/freestanding.s).
 There is no libc, libcurl, OpenSSL, zlib, Cargo archive or Rust runtime in
 the executable. Building the Vela compiler still uses its usual toolchain.
 
@@ -214,7 +214,7 @@ The [test driver](tests/pure.py) checks for Vela-only sources in `pure/`,
 rejects package-local foreign declarations and verifies the ELF machine,
 static entry points, segment permissions and symbol table. It rejects a
 dynamic loader, undefined symbols and unexpected function names. The
-[compiler's freestanding linker](../vela/src/freestanding.rs) controls the
+[compiler's freestanding linker](https://github.com/xcrap/vela/blob/main/packages/vela/src/freestanding.rs) controls the
 two link inputs and accepts no native libraries.
 
 For a separate dependency check, use a disposable Linux ARM64 VM where the

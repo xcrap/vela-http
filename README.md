@@ -1,5 +1,17 @@
 # Vela HTTP
 
+## Workspace checkout
+
+This repository is pinned at `packages/vela-http` in the [Vela workspace](https://github.com/xcrap/vela). Build and test from the workspace root so the compiler and shared fixtures match.
+
+```sh
+git clone --recurse-submodules https://github.com/xcrap/vela.git
+cd vela
+git -C packages/vela-http switch -c my-change
+```
+
+For an existing workspace, run `git submodule update --init --recursive` before starting work. Commit changes inside this repository first, then update the workspace pin when the integration tests pass.
+
 [Website](https://xcrap.github.io/vela/http/) · [Documentation](https://xcrap.github.io/vela/docs/http/) · [Runnable examples](examples/)
 
 The client, servers, TLS, QUIC, WebSockets and compression codecs are
@@ -91,7 +103,7 @@ queueing work. Each job retains its original settings.
 ## Hosted API
 
 `import http` provides a native HTTP client, HTTP/1, HTTP/2 and HTTP/3
-servers, TLS and WebSockets on Apple Silicon and [Linux ARM64](../../docs/linux.md).
+servers, TLS and WebSockets on Apple Silicon and [Linux ARM64](https://github.com/xcrap/vela/blob/main/docs/linux.md).
 
 The [preview server](src/preview.vel) uses Vela sockets. Vela also
 [reads fragmented HTTP/1 requests and writes replies](src/direct.vel),
@@ -382,5 +394,5 @@ On Linux ARM64, run `python3 packages/vela-http/tests/static_api.py` to
 audit the seven static examples and exercise the client and server together.
 Add `--full` to run all 20 HTTP suites with both builds and runs targeting
 static Linux ARM64 executables in an isolated temporary directory.
-The [matched HTTP workloads](../../apps/vela-httpbench/README.md) use the
+The [matched HTTP workloads](https://github.com/xcrap/vela-httpbench/blob/main/README.md) use the
 same Vela transport for each native counter.
