@@ -131,7 +131,7 @@ queueing work. Each job retains its original settings.
 ## Hosted API
 
 `import http` provides a native HTTP client, HTTP/1, HTTP/2 and HTTP/3
-servers, TLS and WebSockets on Apple Silicon and [Linux ARM64](https://github.com/xcrap/vela/blob/main/docs/linux.md).
+servers, TLS and WebSockets on Apple Silicon and [Linux ARM64 and x86-64](https://github.com/xcrap/vela/blob/main/docs/linux.md).
 
 The [preview server](src/preview.vel) uses Vela sockets. Vela also
 [reads fragmented HTTP/1 requests and writes replies](src/direct.vel),
@@ -438,6 +438,11 @@ Paths other than root return 404. Unsupported methods return 405.
 Request bodies and transfer encoding are unsupported.
 
 ## Verification
+
+- [Operating Vela HTTP](OPERATIONS.md) covers monitoring, the Vela metrics
+  converter, worker recovery, certificate rotation and graceful shutdown.
+- [Protocol verification](VERIFICATION.md) lists reproducible checks, test
+  peers, native hardware jobs and the limits of the current review.
 
 Run `./vela test --self-hosted` on Linux from the workspace root or use the package suites below.
 The TLS and interop tests use OpenSSL and an independent curl executable

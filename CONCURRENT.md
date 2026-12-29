@@ -345,6 +345,9 @@ committing it.
 
 ## Observe a running server
 
+See [Operating Vela HTTP](OPERATIONS.md) for a Prometheus textfile
+converter and procedures for recovery and shutdown.
+
 `http.peer(req)?` returns the socket peer's numeric IP without a port. A
 reverse proxy is the peer when it terminates the client connection. Forwarded
 headers never replace the socket address. `http.trace(req)?` returns an
@@ -532,6 +535,13 @@ shutdown. To run a longer workload on Linux ARM64 or x86-64, use
 VELA_HTTP_ENDURANCE=2048 python3 -B packages/vela-http/tests/endurance.py
 VELA_HTTP3_ENDURANCE=2048 python3 -B packages/vela-http/tests/h3_endurance.py
 ```
+
+Both tests record Linux resident memory after worker and descriptor
+cleanup. The listener may grow by up to 64 MiB from startup and up to
+16 MiB above its sample at 1,024 requests. An HTTP/3 peer may grow by
+up to 32 MiB after the handshake. These fixed test budgets apply to each
+sampled process. Short runs below 1,024 requests exercise only the startup
+and peer budgets. See [protocol verification](VERIFICATION.md) for a longer run.
 
 To repeat them on ARM64 under QEMU from x86-64 Linux, run
 `python3 -B packages/vela-http/tests/arm64.py endurance h3_endurance`.
