@@ -96,12 +96,25 @@ fn hhStatus(conn: u64, number: u64, status: u64) -> bool {
 // A handler may outlive the idle interval. Start it when the last stream
 // leaves, even when the response went straight out without being queued.
 fn hhReleaseStream(conn: u64) {
-    if conn == 0 { return } // A reset already detached this worker.
+    if conn == 0 { return } // The stream already detached from this worker.
     remaining = slotGet(conn, 8) - 1
     slotSet(conn, 8, remaining)
     if remaining == 0 {
         slotSet(conn, 3, sock.now() + slotGet(slotGet(conn, 1), 9))
     }
+}
+
+// The peer can open a replacement stream as soon as both directions
+// have reached END_STREAM. A reset also closes both directions. Only
+// detach the stream here. The handler retains its worker and admission
+// slots until the supervisor has collected its independent report.
+fn hhDetachWorker(id: u64) {
+    conn = slotGet(id, 15)
+    sock.close(slotGet(id, 0))
+    slotSet(id, 0, sock.error())
+    slotSet(id, 23, 1)
+    slotSet(id, 15, 0)
+    hhReleaseStream(conn)
 }
 
 fn hhCancel(id: u64, status: u64) {
@@ -114,13 +127,7 @@ fn hhCancel(id: u64, status: u64) {
         if status == 408 { hsCount(s, 15) }
     }
     if slotGet(id, 2) == 2 && status == 0 {
-        // A reset cancels the I/O, but a handler may be completing work
-        // shared with another request. Let it finish under supervision.
-        sock.close(slotGet(id, 0))
-        slotSet(id, 0, sock.error())
-        slotSet(id, 23, 1)
-        slotSet(id, 15, 0)
-        hhReleaseStream(conn)
+        hhDetachWorker(id)
     } else if slotGet(id, 2) == 2 { hsReap(s, id, true) }
     else { hhDrop(id) }
 }
@@ -250,6 +257,7 @@ fn hhInput(id: u64, data: u8[], first: u64, n: u64, consumed: u64, done: bool) -
         hsCount(s, 12)
         hsCount(s, 13)
     }
+    if done && slotGet(id, 2) == 2 && slotGet(id, 23) != 0 { hhDetachWorker(id) }
     return 0
 }
 
@@ -323,6 +331,8 @@ fn hhPumped(id: u64) {
         hhControl(slotGet(id, 15), 3, slotGet(id, 16), 2)
         slotSet(id, 23, 1)
     }
+    // A reply with no remaining worker is released by hhDeliver.
+    if slotGet(id, 23) != 0 && slotGet(id, 2) == 2 && slotGet(id, 12) == 6 { hhDetachWorker(id) }
 }
 
 // The poll events for a connection, or for a stream's local socket. Zero

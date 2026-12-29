@@ -1,7 +1,9 @@
 """Loopback tests for Vela's server controls and streaming request API."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+import errno
 import json
+import os
 from pathlib import Path
 import runpy
 import shutil
@@ -23,6 +25,7 @@ import http.client
 
 ROOT = Path(__file__).resolve().parents[3]
 LOCAL = "127.0.0.1"
+H2 = runpy.run_path(str(Path(__file__).with_name("h2_pure.py")))
 TOOLS = runpy.run_path(str(Path(__file__).with_name("modern.py")))
 PROGRAM = r'''
 import http
@@ -82,6 +85,11 @@ fn handle(req: string) -> Result {
     if target == "/cert" {
         leaf = http.clientCertificate(req)?
         return http.respondBytes(req, 200, "", leaf)
+    }
+    if target == "/returned" {
+        http.respond(req, 200, "", "first")?
+        readFile(arg(1) + ".gate")?
+        return success("")
     }
     if target == "/stats" {
         fields = http.addHeader("", "X-Peer", http.peer(req)?)?
@@ -519,6 +527,58 @@ class ServerOps(unittest.TestCase):
             with self.assertRaises(http.client.IncompleteRead):
                 reply.read()
             sock.close()
+
+    def test_http2_stream_limit_is_independent_of_worker_lifetime(self):
+        frame = H2["frame"]
+
+        def response(sock, stream, status):
+            body = bytearray()
+            while True:
+                kind, flags, sid, data = H2["receive"](sock)
+                if kind == 4:
+                    if not flags & 1:
+                        sock.sendall(frame(4, 1))
+                    continue
+                if kind == 8:
+                    continue
+                self.assertEqual(sid, stream)
+                if kind == 1:
+                    self.assertEqual(TOOLS["h2_status"](data), status)
+                else:
+                    self.assertEqual(kind, 0)
+                    body.extend(data)
+                if flags & 1:
+                    return body
+
+        # The first callback blocks on a FIFO after handing off its reply.
+        # It still counts as a worker. It occupies the one stream slot only
+        # while the peer has not finished sending the request.
+        for early in (False, True):
+            with self.subTest(early=early), self.server("streams"):
+                gate = self.chunk_marker.with_suffix(".gate")
+                os.mkfifo(gate, 0o600)
+                first = frame(1, 4 if early else 5, 1, H2["request"](path=b"/returned"))
+                stats = H2["request"](path=b"/stats")
+                with self.raw(H2["PREFACE"] + frame(4) + first) as sock:
+                    self.assertEqual(response(sock, 1, 200), b"first")
+                    deadline = time.monotonic() + 3
+                    while True:
+                        try:
+                            fd = os.open(gate, os.O_NONBLOCK | os.O_WRONLY)
+                            break
+                        except OSError as exc:
+                            if exc.errno != errno.ENXIO or time.monotonic() >= deadline:
+                                raise
+                            time.sleep(.005)
+                    with os.fdopen(fd, "wb") as release:
+                        if early:
+                            sock.sendall(frame(1, 5, 3, stats))
+                            self.assertEqual(response(sock, 3, 503), b"")
+                            sock.sendall(frame(0, 1, 1))
+                        sock.sendall(frame(1, 5, 5, stats))
+                        counts = json.loads(response(sock, 5, 200))
+                        self.assertEqual((counts["active"], counts["rejected"]), (2, int(early)))
+                        release.write(b"done")
 
     def test_http2_advertised_stream_limit(self):
         # The first SETTINGS frame on the network must advertise the actual

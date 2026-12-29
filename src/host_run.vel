@@ -225,8 +225,12 @@ fn hsShed(s: u64) -> bool {
     hsCount(s, 15)
     hsUnpark(s, stuck)
     if hhStream(stuck) {
-        hhControl(slotGet(stuck, 15), 3, slotGet(stuck, 16), 8)
-        hhCancel(stuck, 0)
+        // A reset or both END_STREAM frames may have detached this
+        // worker while its final report is still on the way.
+        if slotGet(stuck, 15) != 0 {
+            hhControl(slotGet(stuck, 15), 3, slotGet(stuck, 16), 8)
+            hhCancel(stuck, 0)
+        }
     } else { linuxsys.osShutdown(slotGet(stuck, 0), 2) }
     return true
 }
