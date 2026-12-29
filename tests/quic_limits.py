@@ -119,6 +119,28 @@ class Limits(unittest.TestCase):
             self.assertTrue(peer.wait(lambda: 0 in peer.ended, 5))
             self.assertEqual(peer.reply(0), (200, f"held {n}".encode()))
 
+    def test_slow_reader_keeps_queued_body_and_times_out_missing_input(self):
+        with self.fixture.server(mode="stream", workers=2, streams=2, read=300) as server:
+            peer = self.fixture.peer(server)
+            # Finish the upload before the handler reads its local queue.
+            # Another lane remains usable while the handler is paused.
+            request = wire.head(b"/hold", b"POST", wire.length(7))
+            peer.send(0, request + wire.frame(0, b"example"), True)
+            self.assertTrue(peer.wait(self.fixture.at("hold.entered").exists))
+            self.fixture.ordinary(peer, 4)
+            self.assertFalse(peer.wait(lambda: peer.closed, .5))
+            self.fixture.open_gate("hold")
+            self.assertTrue(peer.wait(lambda: 0 in peer.ended, 2))
+            self.assertEqual(peer.reply(0), (200, b"held 7"))
+
+            # A different stream with no queued DATA still hits its read
+            # deadline. Do not send a FIN that could end the read early.
+            start = time.monotonic()
+            peer.send(8, request)
+            self.assertTrue(peer.wait(lambda: 8 in peer.ended, 2))
+            self.assertGreaterEqual(time.monotonic() - start, .25)
+            self.assertEqual(peer.reply(8), (400, b"truncated"))
+
     def test_progress_outlives_handshake_deadline(self):
         with self.fixture.server(idle=3000) as server:
             peer = self.fixture.peer(server)

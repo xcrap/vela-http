@@ -1,3 +1,21 @@
+// The handler may pause while other streams advance. Take bytes already
+// queued on its private nonblocking socket before checking the deadline.
+// Only missing bytes can cause a wait, under the same absolute deadline
+// for the prefix and payload. The supervisor owns network read timeouts.
+fn hqReadPiece(fd: u64, mut data: u8[], deadline: u64) -> bool {
+    pos = 0
+    while pos < data.len {
+        got = sock.kRead(fd, mut data, pos, data.len - pos)
+        if got == sock.error() - 1 {
+            if !sock.waitUntil(fd, 0, deadline) { return false }
+        } else {
+            if got == 0 || got > data.len - pos { return false }
+            pos = pos + got
+        }
+    }
+    return true
+}
+
 // The QUIC supervisor is the sole writer to the handler's body socket.
 // A four-byte little-endian length precedes each piece. Only a zero length
 // after a validated FIN means end of body. A socket EOF means truncation.
@@ -11,7 +29,7 @@ fn hqBody(id: u64) -> Result<Blob> {
     // A failed or partial read poisons the cursor before a retry can
     // mistake the next four payload bytes for a length prefix.
     slotSet(id, 31, 2)
-    if !h2.exact(fd, mut prefix, 4, deadline) { return failure("incomplete HTTP/3 body") }
+    if !hqReadPiece(fd, mut prefix, deadline) { return failure("incomplete HTTP/3 body") }
     n = prefix[0] + prefix[1] * 256 + prefix[2] * 65536 + prefix[3] * 16777216
     if n > 65536 { return failure("invalid HTTP/3 body length") }
     if n == 0 {
@@ -20,7 +38,7 @@ fn hqBody(id: u64) -> Result<Blob> {
         return snapshot(prefix, 0, 0)
     }
     part = heap(n)
-    if !h2.exact(fd, mut part, n, deadline) { return failure("incomplete HTTP/3 body") }
+    if !hqReadPiece(fd, mut part, deadline) { return failure("incomplete HTTP/3 body") }
     slotSet(id, 3, sock.now() + slotGet(slotGet(id, 1), 7))
     slotSet(id, 31, 0)
     return success(freeze(part))

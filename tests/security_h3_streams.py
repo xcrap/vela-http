@@ -113,6 +113,8 @@ fn main() {
     http.maxStreams(server, u64(streams.value))?
     idle = scan.integer(arg(8), 0)
     http.idleTimeout(server, u64(idle.value))?
+    read = scan.integer(arg(10), 0)
+    if read.value != 0 { http.readTimeout(server, u64(read.value))? }
     connections = scan.integer(arg(9), 0)
     if connections.value != 0 { http.maxConnections(server, u64(connections.value))? }
     writeFile(arg(1), http.port(server)?)?
@@ -276,14 +278,14 @@ class Streams(unittest.TestCase):
                        check=True, stdout=subprocess.PIPE, timeout=300)
 
     @contextmanager
-    def server(self, mode="buffer", workers=16, streams=16, limit=0, idle=5000, connections=0):
+    def server(self, mode="buffer", workers=16, streams=16, limit=0, idle=5000, connections=0, read=0):
         with tempfile.TemporaryDirectory(dir=self.work) as temp:
             self.port_file = Path(temp) / "port"
             self.done = threading.Event()
             for name in ("hold", "after"):
                 os.mkfifo(self.at(name))
             args = [self.binary, self.port_file, self.work / "server.pem", self.work / "server.key",
-                    str(workers), mode, str(streams), str(limit), str(idle), str(connections)]
+                    str(workers), mode, str(streams), str(limit), str(idle), str(connections), str(read)]
             proc = subprocess.Popen(args, stderr=subprocess.PIPE, start_new_session=True)
             try:
                 self.until(lambda: self.port_file.exists() and self.port_file.read_text(), "listen")
