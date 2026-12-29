@@ -61,10 +61,15 @@ Put the leaf first in a PEM or concatenated DER file, followed by its
 intermediate certificates in issuing order. The listener checks the private
 key against the leaf and sends the chain. Allow up to ten certificates
 and 16 KiB of DER in total. The client must already trust the root.
+Prefer a P-256 or Ed25519 key. The server signs every new handshake before
+it knows the client. That takes about 2 ms of CPU with Ed25519, 3 ms with
+P-256 or RSA-2048, 7 ms with RSA-3072 and 13 ms with RSA-4096 on an Apple
+M4 Pro. Ed25519 server certificates work with TLS 1.3 only.
 TCP and UDP share a port on either address family. A failed bind releases
 both sockets. Allow UDP for HTTP/3.
 
 TCP uses ALPN for HTTP/2 and accepts HTTP/1.1 with or without ALPN.
+A client that offers only other protocols is refused.
 TLS 1.3 uses X25519, AES-128-GCM and SHA-256 with Ed25519, P-256, P-384 or
 RSA-PSS signatures. TLS 1.2 requires X25519, extended master secret and
 `ECDHE-ECDSA-AES128-GCM-SHA256` or `ECDHE-RSA-AES128-GCM-SHA256`.
@@ -78,9 +83,12 @@ If a proxy changes the public port, supply the public endpoint or send
 
 ## QUIC Retry, key updates and early data
 
-To validate the peer address before allocating a QUIC connection, call
-`http.quicRetry(server, true)?` before `http.run`. Clients handle Retry
-automatically. Server tokens expire after ten seconds. Clients accept
+With QUIC Retry, a client proves its address before the server allocates
+a connection. Retry starts by itself when four clients without a token
+have not finished their handshake, or when every place for a QUIC peer is
+taken. Those clients need one more round trip. To ask every new client
+for a token, call `http.quicRetry(server, true)?` before `http.run`.
+Clients handle Retry automatically. Server tokens expire after ten seconds. Clients accept
 tokens up to 1,024 bytes. QUIC updates traffic keys automatically after
 1,024 packets once the current phase has been acknowledged and the
 three-second interval between local updates has elapsed. The receiver
@@ -126,7 +134,10 @@ To require mutual TLS, call `http.clientCA(server, path)?` **before** `run`.
 Supply a PEM or DER bundle of trusted issuing CAs. Set the
 [revocation policy](README.md#certificate-downloads-and-revocation)
 before calling `clientCA`. Only an explicitly configured numeric origin
-can supply certificates or revocation status for incoming connections. The server verifies
+can supply revocation status for incoming connections. Clients should
+send their intermediate certificates. The listener downloads a missing one
+only if `http.certificateFetch` names its document. `http.run` fails if the
+revocation policy changed after `clientCA`. The server verifies
 the client's chain and proof of key possession before dispatch. TCP
 accepts TLS 1.2 and 1.3 client identities. QUIC requires TLS 1.3. The default listener accepts clients without a certificate.
 
@@ -138,7 +149,9 @@ To rotate the server identity, replace both files at their original paths
 and call `http.reloadTLS(req)?` in an authorized handler
 before responding. The worker checks the replacement pair. When it returns,
 the supervisor rereads the files and installs the pair only if it still
-matches. Keep both files stable through that step. Existing connections
+matches. Keep both files stable through that step. The call also
+rereads the CRL file. Do this before the `nextUpdate` date of the list,
+because clients of that issuer are refused once it has passed. Existing connections
 retain their credentials. Restart the listener to change the client CA.
 
 ## Handler contract
@@ -238,7 +251,7 @@ second terminal, `curl --data-binary 'Pico' http://127.0.0.1:8080/` prints
 - `http.bodyChunk(req)?` returns a Blob of up to 16 KiB on HTTP/1 and HTTP/2,
   or 64 KiB on HTTP/3. An empty Blob marks a clean end. Pieces can split
   UTF-8 characters. Read `http.trailers(req)?` after EOF on HTTP/1 or HTTP/2.
-  HTTP/3 uploads do not support trailers.
+  HTTP/3 checks trailers and discards them.
 - Streaming replaces `body`, `bodyBytes` and `body64` for the entire listener.
   Buffered listeners reject `bodyChunk`. Read each piece before retaining more
   data to let protocol flow control slow the sender.
@@ -271,8 +284,9 @@ curl -i --http2-prior-knowledge -H 'Expect: 100-continue' \
   --data-binary 'Pico' http://127.0.0.1:8080/
 ```
 
-On TCP, errors before admission can include 413 for a body over budget,
+Errors before admission can include 413 for a body over budget,
 417 for an unsupported expectation or 503 for insufficient capacity.
+Other streams on an HTTP/2 or HTTP/3 connection continue.
 A 100 permits the transfer to start. Validate the entire body before
 committing it.
 
@@ -291,9 +305,9 @@ metrics routes with your usual administrative access checks.
 
 | Field | Meaning |
 | --- | --- |
-| `connections` | TCP connections holding a slot |
+| `connections` | TCP connections holding a slot, including unfinished TLS handshakes |
 | `active` | Admitted requests and active QUIC peers |
-| `accepted` | Connections admitted after setup |
+| `accepted` | Connections admitted after setup, which includes the TLS handshake |
 | `requests` | Requests recorded in this process |
 | `rejected` | Observed admission, parsing, handshake and input failures |
 | `timeouts` | Observed handshake, input and response timeouts |
@@ -317,8 +331,8 @@ from 1 through 2,147,483,647.
 | `http.maxHeaders(server, bytes)` | 8192 | 512–65536 bytes per TCP header or trailer section |
 | `http.maxBody(server, bytes)` | 16 MiB | 1 byte to 16 MiB buffered or 1 TiB streamed over TCP |
 | `http.readTimeout(server, ms)` | 5000 | TCP request reads |
-| `http.writeTimeout(server, ms)` | 5000 | Response write or enqueue |
-| `http.idleTimeout(server, ms)` | 5000 | TCP inactivity between requests |
+| `http.writeTimeout(server, ms)` | 5000 | The first 16 KiB of a reply. After that, 16 KiB in every two of these intervals |
+| `http.idleTimeout(server, ms)` | 5000 | Inactivity between requests |
 | `http.drainTimeout(server, ms)` | 10000 | Network shutdown deadline |
 | `http.drainOnSignal(server, enabled)` | false | Drain on SIGTERM and SIGINT |
 
@@ -330,8 +344,23 @@ Each QUIC connection accepts up to 16 request streams in total, reduced
 by a smaller stream limit, worker count or remaining request budget.
 The direct HTTP/1 listener rejects this setting.
 
-The supervisor admits up to 32 simultaneous QUIC peers. Connection IDs
-let a peer change its UDP port or IP address within the listener's address
+An HTTP/2 connection is closed when more than 32 KiB of output is waiting,
+or when it accepts less than 16 KiB in two `writeTimeout` intervals. A
+single response that gets no flow-control credit for one interval is reset,
+and other streams continue. Frames without request data are limited to a
+burst of 1000 and then 100 per second.
+
+A handler that waits for a slow client gives its worker to another request
+and continues once the client reads again. It still counts in `active`. When
+more than 64 handlers wait, or their replies exceed 256 MiB, the server ends
+the reply that has been stuck for longest.
+
+The supervisor admits up to 32 simultaneous QUIC peers. When all places
+are taken, a client with a valid Retry token can replace an unfinished
+handshake. If there is none, the server asks the oldest connection without
+a running request to leave once it is idle. An idle HTTP/3 connection ends
+with GOAWAY after `idleTimeout`, at shutdown or once it has used all of its
+streams. Connection IDs let a peer change its UDP port or IP address within the listener's address
 family. Vela challenges the new path and keeps the previous path until
 validation succeeds. Each connection tracks one candidate path at a time.
 If an acknowledged handshake is followed by a stalled request, the client can
@@ -344,12 +373,17 @@ HTTP/3 negotiates dynamic QPACK with up to 4096 bytes per table and
 encoding. A client making a single request sends its initial fields before
 receiving peer settings and can still decode a dynamic response. The encoder
 indexes selected reusable response fields. Each control stream has a
-16,383-byte window. Field sections use an 8192-byte header buffer. Each request stream has
-a reassembly budget of the smaller of `maxBody` and 16 MiB, plus 32 KiB
-for framing. Raising `maxBody` beyond 16 MiB only benefits TCP uploads.
+16,383-byte window. Field sections use an 8192-byte header buffer. Each request stream starts
+with a 256 KiB window. It grows as data arrives, up to the smaller of
+`maxBody` and 16 MiB, plus 32 KiB for framing. A stream keeps at most 64
+separate ranges of data that arrived out of order. Raising `maxBody` beyond 16 MiB only benefits TCP uploads.
 Use TCP for long-lived streams or larger uploads.
 
-TLS on TCP has a separate 15-second handshake deadline. Listener,
+TLS on TCP has a separate 15-second handshake deadline. Each connection
+has its own process from the start, so a slow handshake does not delay
+other clients. When `maxConnections` is reached, a new connection replaces
+the oldest unfinished handshake. If the system runs out of descriptors or
+memory, the listener pauses for 100 ms and tries again. Listener,
 connection and stream handles share 4096 slots per process with other
 HTTP resources. The operating system can impose lower descriptor and
 process limits.
@@ -364,7 +398,7 @@ The following bounds apply independently of listener settings.
 | Resource | Bound |
 | --- | --- |
 | Listeners per process, including those waiting for `run` | 8 |
-| TCP request admission budget | Twice the worker count, minimum 4 and maximum 32 |
+| TCP request admission budget | Twice the worker count, minimum 4 and maximum 32. QUIC peers do not count |
 | Request fields including trailers, custom response fields | 100 each |
 | Custom response headers | 8192 bytes |
 | Fixed reply or individual response chunk | 16 MiB each |
@@ -376,7 +410,8 @@ enabled, `run` temporarily installs process-wide handlers for SIGINT and
 SIGTERM and restores the previous dispositions on exit. Only one server can
 own them at a time.
 
-Shutdown stops new admissions and waits for active work. At the drain
+Shutdown stops new admissions, drops unfinished handshakes and waits for
+active work and for replies that are still being delivered. At the drain
 deadline the supervisor terminates remaining workers and returns an error.
 Use timeouts on external operations and keep application writes safe if a
 worker exits early.
@@ -405,3 +440,9 @@ connection ID changes, probe loss, Retry, key updates and out-of-order
 compressed fields. Run `python3 packages/vela-http/tests/early_interop.py` for
 ticket reuse, early packet loss and handshake fallback.
 Only the tests use these dependencies.
+
+Run `python3 packages/vela-http/tests/hostile.py` to try silent, slow and
+malformed clients against a running server. It needs Python with TLS 1.3 and
+`aioquic`. The `security_*.py` files beside it cover the defects found in the
+0.7 review of TLS and QUIC. That review was internal. It is not an independent
+security audit.

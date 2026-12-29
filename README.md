@@ -58,7 +58,8 @@ already trust.
 The public setting allows public IPv4 destinations on port 80. For a private
 CA, use an exact numeric origin such as
 `http.certificateFetch("http://127.0.0.1:8080")?` instead. This limits
-requests to that one IP and port. Use `http.certificateFetch("")?` to stop
+requests to that one IP and port. Add a path to limit certificate downloads
+to one document, or to one directory if the path ends in a slash. Use `http.certificateFetch("")?` to stop
 network lookups. Each lookup uses a fresh connection, without redirects,
 cookies, proxy settings or credentials. The CA service can observe the
 request. The shared five-second fetch budget also respects the client
@@ -72,11 +73,13 @@ points, then an OCSP responder. A revoked certificate or missing evidence
 fails the connection. Use a CA trust store with this setting so that the
 issuer is available to verify the evidence. The `"advertised"` mode
 requires evidence only where the certificate advertises CRL or OCSP
-locations. Use `http.revocation("off", "")?` to disable checking.
+locations, or where you configured a CRL of the same issuer. Use `http.revocation("off", "")?` to disable checking.
 
 For offline validation use `http.revocation("required", "lists.pem")?`.
 The file can hold up to 32 PEM or concatenated DER CRLs in 1 MiB.
-Vela checks local lists first. Only direct, complete CRLs are supported.
+Vela checks local lists first. Only direct, complete CRLs are supported,
+and the call fails for any other file. An expired list counts as missing
+evidence.
 OCSP requests use a SHA-256 CertID and HTTP POST. A response needs a
 current nextUpdate and a signature from the issuer or one authorized
 responder it certified directly. A delegated signer needs digitalSignature
@@ -263,7 +266,8 @@ handler has its own pool.
 
 `http.submit(q)?` queues a copy of the request. Calling `http.wait(id)`,
 `http.poll(id, ms)` or reading a stream advances the pool on the calling
-thread. Polled HTTP/2 and HTTP/3 attempts use separate worker processes. Poll returns `"1"` for completion,
+thread. Polled HTTPS, HTTP/2 and HTTP/3 attempts use separate worker processes, and
+so do large or slow plaintext requests. Poll returns `"1"` for completion,
 failure or an available stream chunk, and `"0"` when the interval expires.
 A zero interval is nonblocking. Each wait consumes its job even on error.
 Use `http.cancel(id)?` to abandon a job and discard pending file output.
@@ -365,8 +369,14 @@ with HTTP/2 and HTTP/3 support as test peers. Use Python with TLS 1.3 support.
 for suite in http client client_ops transfer server direct_ops content websocket ws_ops modern concurrent_ops interop host_client host_server https_proxy certificate_paths p384_sign cert_fetch ocsp early_data; do
     python3 "packages/vela-http/tests/$suite.py" || exit 1
 done
+for test in packages/vela-http/tests/security_*.py packages/vela-http/tests/hostile.py; do
+    python3 "$test" || exit 1
+done
 python3 packages/vela-http/tests/static_api.py --build-only .build/http/examples
 ```
+
+`security_h3_streams.py`, `security_quic_core.py` and `hostile.py` need the
+`aioquic` package for Python. `./vela test` leaves them out if it is missing.
 
 On Linux ARM64, run `python3 packages/vela-http/tests/static_api.py` to
 audit the seven static examples and exercise the client and server together.
