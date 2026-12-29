@@ -230,8 +230,25 @@ fn hcReject(id: u64, reason: string) {
             return
         }
     }
+    // A caller can retain a failed ID until wait. Keep its error, but
+    // release descriptors and replay buffers as soon as retries are over.
+    hcUploadClose(id)
+    slotPut(id, 3, "")
+    for field in 5..8 { slotPut(id, field, "") }
+    for field in 11..16 { slotPut(id, field, "") }
     slotSet(id, 10, 4)
     slotPut(id, 10, reason)
+}
+
+// The deadline includes time waiting for the caller to drive the pool.
+// Do not start a late attempt, or leave a partial download attached to a
+// stalled worker. A finished download still belongs to wait or cancel.
+fn hcExpire(id: u64) -> bool {
+    phase = slotGet(id, 10)
+    if phase >= 3 || sock.now() < slotGet(id, 4) { return false }
+    if phase != 0 && slotText(id, 9) == "" { return false }
+    hcReject(id, "HTTP transfer timed out")
+    return true
 }
 
 // Submission is side effect free on the network. The first wait or poll
@@ -254,7 +271,8 @@ fn hcDispatch(waiting: u64) {
                 sock.kWait(slotGet(jar, 1) - 1, 0, 0) != 0) { hcRetire(jar, 0) }
         }
         id = slotAt(i, 3)
-        if id != 0 && id != waiting && slotGet(id, 10) == 0 && slotGet(id, 23) <= sock.now() {
+        if id != 0 && id != waiting && !hcExpire(id) &&
+            slotGet(id, 10) == 0 && slotGet(id, 23) <= sock.now() {
             slotSet(id, 40, 0)
             slotSet(id, 25, 0)
             slotSet(id, 26, 0)
@@ -275,7 +293,8 @@ fn hcDispatch(waiting: u64) {
     }
     // A streamed HTTP/2 or HTTP/3 job keeps its decoder in a worker even
     // on a direct wait. It can stop between frames while the caller reads.
-    if waiting != 0 && slotGet(waiting, 10) == 0 && slotGet(waiting, 23) <= sock.now() {
+    if waiting != 0 && !hcExpire(waiting) && slotGet(waiting, 10) == 0 &&
+        slotGet(waiting, 23) <= sock.now() {
         slotSet(waiting, 40, 0)
         slotSet(waiting, 25, 0)
         slotSet(waiting, 26, 0)
@@ -432,6 +451,7 @@ fn hcReceive(id: u64) -> Result {
 }
 
 fn hcPump(id: u64) {
+    if hcExpire(id) { return }
     if slotGet(id, 10) == 1 || (slotGet(id, 10) == 2 && slotText(id, 9) != "") {
         result = hcReceive(id)
         if !result.ok { hcReject(id, result.error) }

@@ -5,6 +5,7 @@ import shutil
 import time
 import socketserver
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -17,6 +18,57 @@ import hex
 fn main() {
     mode = arg(1)
     base = arg(2)
+    if mode == "expiredQueue" {
+        q = http.request("GET", base)
+        q.options = http.options(100, 100, 0, 0, 0)
+        id = http.submit(q)?
+        http.hcDelay(150)
+        print(http.poll(id, 0)?)
+        result = http.wait(id)
+        print(result.error)
+        return
+    }
+    if mode == "cancelFile" || mode == "expireFile" {
+        q = http.request("GET", base + "/stall")
+        q.session = http.session()?
+        q.output = "target"
+        q.options = http.options(500, 1500, 0, 0, 0)
+        id = http.submit(q)?
+        if http.poll(id, 500)? != "0" { fail("unexpected early completion") }
+        probe = http.request("GET", base + "/inspect")
+        print(http.responseBody(http.send(probe)?))
+        if mode == "cancelFile" { http.cancel(id)? }
+        else { http.hcDelay(1600) }
+        // Drive the pool using another job before consuming this result.
+        print(http.responseBody(http.send(probe)?))
+        result = http.wait(id)
+        print(result.error)
+        stale = http.cancel(id)
+        if stale.ok { fail("stale transfer survived") }
+        http.closeSession(q.session)?
+        return
+    }
+    if mode == "failedUploads" {
+        q = http.request("PUT", base + "/reject-upload")
+        q.kind = "multipart"
+        q.session = http.session()?
+        q.options = http.options(500, 2000, 0, 0, 0)
+        for i in 0..6 {
+            q.body = http.file(q.body, "data", "source", "application/octet-stream")?
+        }
+        jobs = stringVector()
+        for i in 0..12 {
+            id = http.submit(q)?
+            if http.poll(id, 2000)? != "1" { fail("upload still pending") }
+            push(mut jobs, id)
+        }
+        for i in 0..jobs.len {
+            result = http.wait(jobs[i])
+            if result.error != "conflicting HTTP response framing" { fail("lost terminal error") }
+        }
+        http.closeSession(q.session)?
+        return
+    }
     if mode == "secure6" {
         http.defaultTrust("bundle.pem")?
         q = http.request("GET", "https://" + base + "/")
@@ -166,6 +218,22 @@ class Peer(socketserver.StreamRequestHandler):
                 break
             key, value = field.split(b":", 1)
             headers[key.lower()] = value.strip()
+        if path == b"/stall":
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\npart")
+            try:
+                self.connection.recv(1)
+            except ConnectionResetError:
+                pass
+            return
+        if path == b"/inspect":
+            partial = list(self.server.work.glob("target.tmp.*"))
+            content = partial[0].read_bytes() if len(partial) == 1 else str(len(partial)).encode()
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(content) + content)
+            return
+        if path == b"/reject-upload":
+            self.rfile.read(int(headers[b"content-length"]))
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx")
+            return
         if path.startswith(b"/nested"):
             extra = b""
             if path == b"/nested/set":
@@ -227,7 +295,7 @@ class HostedClient(unittest.TestCase):
     def invoke(self, mode, base):
         return subprocess.check_output([self.binary, mode, base], text=True, timeout=10).splitlines()
 
-    def peer(self, ipv6=False):
+    def peer(self, ipv6=False, work=None):
         cls = IPv6Server if ipv6 else socketserver.ThreadingTCPServer
         host = "::1" if ipv6 else "127.0.0.1"
         try:
@@ -237,6 +305,7 @@ class HostedClient(unittest.TestCase):
                 self.skipTest("IPv6 loopback unavailable")
             raise
         server.release = threading.Event()
+        server.work = work
         self.addCleanup(server.server_close)
         thread = threading.Thread(target=server.serve_forever, args=(.02,), daemon=True)
         thread.start()
@@ -435,6 +504,44 @@ fn main() {
     def test_ipv6_and_origin_form(self):
         base = self.peer(True)
         self.assertEqual(self.invoke("url", base), [base[7:] + "/echo?x=1"])
+
+    def test_expired_submission_never_connects(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            base = f"http://127.0.0.1:{listener.getsockname()[1]}"
+            result = self.invoke("expiredQueue", base)
+            listener.settimeout(.1)
+            with self.assertRaises(socket.timeout):
+                conn, _ = listener.accept()
+                conn.close()
+            self.assertEqual(result, ["1", "HTTP transfer timed out"])
+
+    def test_discard_stalled_download_before_wait(self):
+        for mode, reason in (("cancelFile", "invalid HTTP transfer"),
+                             ("expireFile", "HTTP transfer timed out")):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as work:
+                target = Path(work) / "target"
+                target.write_bytes(b"old")
+                base = self.peer(work=Path(work))
+                result = subprocess.run([self.binary, mode, base], cwd=work, text=True,
+                                        capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), ["part", "0", reason])
+                self.assertEqual(target.read_bytes(), b"old")
+                self.assertEqual(list(Path(work).glob("target.tmp.*")), [])
+
+    def test_failed_multipart_jobs_release_descriptors_before_wait(self):
+        # A terminal error belongs to its job until wait. Its input files
+        # can close immediately, even when the caller holds every job ID.
+        helper = ("import os,resource,sys; soft,hard=resource.getrlimit(resource.RLIMIT_NOFILE); "
+                  "resource.setrlimit(resource.RLIMIT_NOFILE,(min(48,soft),hard)); "
+                  "os.execv(sys.argv[1], sys.argv[1:])")
+        with tempfile.TemporaryDirectory() as work:
+            (Path(work) / "source").write_bytes(b"payload")
+            result = subprocess.run([sys.executable, "-c", helper, self.binary, "failedUploads", self.peer()],
+                                    cwd=work, capture_output=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_invalid_authority(self):
         for host in ("[::1", "[::1]x", "[127.0.0.1]", "[::1]:0", "::1", "[::1]:65536",

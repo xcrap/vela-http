@@ -129,8 +129,10 @@ fn hcCopyPrefix(id: u64, source: u64, dest: u64) -> Result {
     }
     block = heap(65536)
     length = hcPrefixSize(id)
+    deadline = slotGet(id, 4)
     at = 0
     while at < length {
+        if sock.now() >= deadline { return failure("HTTP transfer timed out") }
         count = length - at
         if count > block.len { count = block.len }
         n = linuxsys.osFileRead(source, at, mut block, count)

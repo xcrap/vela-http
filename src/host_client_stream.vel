@@ -286,6 +286,11 @@ fn hcFlowRead(id: u64, until: u64) -> Result<bool> {
 
 fn hcFlowAccept(id: u64, code: u64, data: Blob) -> Result {
     invalid = "invalid HTTP stream report"
+    // A record can arrive while a sibling is being read. Check the
+    // destination's own deadline before opening, writing or finishing it.
+    if sock.now() >= slotGet(id, 4) && slotText(id, 9) != "" {
+        return failure("HTTP transfer timed out")
+    }
     if code == 3 { return failure(bytesText(data)?) }
     if slotGet(id, 10) == 1 {
         status = code & 1023
@@ -568,6 +573,9 @@ fn hcMuxRead(id: u64, until: u64) -> Result<bool> {
     group = slotGet(id, 39)
     if group == 0 { return failure("HTTP stream owner missing") }
     wake = hcMuxWakeAt(slotGet(id, 9))
+    // Dispatching a due retry may have expired this download and closed
+    // its owner. Never read a descriptor from a retired group.
+    if slotGet(id, 10) == 4 { return failure(slotText(id, 10)) }
     stop = until
     if wake != 0 && wake < stop { stop = wake }
     next = hcMuxRecord(group, stop)
