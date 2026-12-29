@@ -1,0 +1,53 @@
+name: Native HTTP loopback
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/native.yml'
+      - 'examples/**'
+      - 'src/**'
+      - 'pure/**'
+      - 'tests/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - name: Check out the matching Vela toolchain
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: xcrap/vela
+          ref: ecf65fd4598ec64615738d0d0dac45f27a7ea685
+          path: vela
+          persist-credentials: false
+      - name: Check out the HTTP revision under test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: vela/packages/vela-http
+          persist-credentials: false
+      - name: Prepare native peers
+        working-directory: vela
+        run: |
+          case "$(uname -sm)" in
+            "Darwin arm64")
+              git submodule update --init --depth 1 -- packages/vela-ui packages/vela-sqlite
+              echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
+              ;;
+            "Linux aarch64") ;;
+            *) echo "Expected a native ARM64 runner" >&2; exit 1 ;;
+          esac
+          python3 -m venv "$RUNNER_TEMP/peers"
+          "$RUNNER_TEMP/peers/bin/python3" -m pip install 'aioquic==1.10.0' 'h2==4.4.1'
+          echo "$RUNNER_TEMP/peers/bin" >> "$GITHUB_PATH"
+      - name: Run HTTP, TLS and QUIC loopbacks
+        working-directory: vela
+        run: sh packages/vela-http/tests/native.sh
