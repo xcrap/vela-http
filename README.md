@@ -26,10 +26,11 @@ mkdir -p .build/http
 ./vela build packages/vela-http/examples/secure.vel -o .build/http/secure
 ```
 
-In the Vela workspace, an ordinary Linux build with a direct `import http`
-uses a self-hosted compiler, package loader and linker. The first build
+Ordinary Linux builds use a self-hosted compiler, package loader and linker,
+including when a sibling module imports HTTP. The first build
 checks the pinned ARM64 seed and rebuilds the tools. Run
-`./vela bootstrap-core` to repeat the bootstrap. Linux x86-64 hosts need
+`./vela bootstrap-core` to repeat the bootstrap and `./vela test --self-hosted`
+to check the compiler, runtime and hosted HTTP path. Linux x86-64 hosts need
 `qemu-aarch64` to run the tools and the resulting ARM64 executables.
 The build uses Linux shell utilities and requires no C or Rust toolchain.
 The executable is a static PIE with Vela code and ARM64 startup, memory
@@ -255,6 +256,9 @@ work with text. See [file transfers](TRANSFERS.md) for bodies up to 1 GiB.
 to `http.options(3000, 10000, 0, 0, 100)`. Connect time is 1–300000 ms.
 The total deadline is 1–3600000 ms from submission through all attempts,
 including time spent waiting for the application to drive the pool.
+The next poll or wait expires overdue queued requests and unfinished
+downloads. A terminal upload failure releases open files and replay buffers.
+Consume the result or cancel the request to release its handle.
 
 - Allow up to ten same-origin redirects. With no remaining allowance, the
   client returns the 3xx response. An attempted cross-origin redirect fails.

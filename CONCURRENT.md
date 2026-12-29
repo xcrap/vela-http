@@ -211,7 +211,9 @@ unlimited run. A positive limit starts draining after that many admissions.
 TCP and QUIC share this count. Calling `http.shutdown(req)?` from a handler starts draining the server. Finish the
 current response and return. Protect any endpoint that initiates shutdown.
 
-At the connection limit, the listener processes ready worker reports and closing sockets before rejecting a waiting client. It can defer acceptance for one worker scheduling interval of up to 2 ms and two polling turns per slot. Idle connections still count toward the limit.
+At the connection limit, the listener processes ready worker reports and closing sockets before rejecting a waiting client. It can defer acceptance for two polling turns per slot and one scheduling interval. This interval is 2 ms for busy workers or up to 25 ms when a readable TCP socket may indicate a peer close. Upload data can cause the same delay. Opening a slot ends this wait. Idle connections still count toward the limit.
+
+An HTTP/2 stream releases its stream slot once both sides have finished sending. The handler continues to count toward the worker limit until it exits. During shutdown the earlier of the peer's linger deadline and the server's drain deadline applies.
 
 - Pass a named Vela function of type `fn handle(req: string) -> Result`.
   A sibling function such as `routes.handle` also works. The compiler checks
@@ -514,6 +516,15 @@ Use timeouts on external operations and keep application writes safe if a
 worker exits early.
 
 ## Build and test
+
+The Linux endurance test mixes new HTTP/1.1 connections with groups of four HTTP/2 streams. After each batch of 64 requests it checks that the listener returns to its initial descriptor count and has no workers left. It also checks response bodies, admission counts, errors and shutdown. It requires procfs and defaults to 512 requests.
+
+```sh
+# Linux x86-64 with qemu-aarch64
+VELA_HTTP_ENDURANCE=2048 python3 -B packages/vela-http/tests/arm64.py endurance
+# Native Linux ARM64
+VELA_HTTP_ENDURANCE=2048 python3 -B packages/vela-http/tests/endurance.py
+```
 
 The compiler includes the Vela HTTP, TLS and QUIC modules with the
 program. No separate transport archive or package manager is required.
