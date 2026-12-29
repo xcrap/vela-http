@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 
 TESTS = Path(__file__).resolve().parent
@@ -64,12 +65,38 @@ def launch(args):
     return 0
 
 
+# Many minimal Linux containers have a PID 1 that never waits for
+# orphaned children. Adopt detached handoffs for the lifetime of this
+# test runner only. Leave the tested worker and its signals unchanged.
+def adopt_handoffs():
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    set_child_subreaper = 36
+    if libc.prctl(set_child_subreaper, 1, 0, 0, 0) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
+def reap_handoffs(timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            child, _ = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return True
+        if not child:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.01)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suites", nargs="+", help="hosted test names, e.g. client interop early_data")
     args = parser.parse_args()
     if platform.system() != "Linux":
         parser.error("requires a Linux host")
+    adopt_handoffs()
     print("Running hosted tests under", emulator(), flush=True)
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
@@ -88,7 +115,10 @@ def main():
                 parser.error(f"invalid suite name {name}")
             print(f"Running {name}", flush=True)
             test = package / "tests" / (name + ".py")
-            if subprocess.run([sys.executable, "-B", test, "-v"], cwd=root, env=env).returncode:
+            result = subprocess.run([sys.executable, "-B", test, "-v"], cwd=root, env=env)
+            if not reap_handoffs():
+                raise SystemExit(f"{name} left a running child after shutdown")
+            if result.returncode:
                 failed.append(name)
         if failed:
             raise SystemExit("Failed suites " + ", ".join(failed))
