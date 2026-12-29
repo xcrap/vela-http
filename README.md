@@ -7,7 +7,7 @@ This repository is pinned at `packages/vela-http` in the [Vela workspace](https:
 ```sh
 git clone --recurse-submodules https://github.com/xcrap/vela.git
 cd vela
-git -C packages/vela-http switch -c my-change
+git -C packages/vela-http switch main
 ```
 
 For an existing workspace, run `git submodule update --init --recursive` before starting work. Commit changes inside this repository first, then update the workspace pin when the integration tests pass.
@@ -16,35 +16,36 @@ For an existing workspace, run `git submodule update --init --recursive` before 
 
 The client, servers, TLS, QUIC, WebSockets and compression codecs are
 written in Vela. The same `import http` works on Apple Silicon, GNU/Linux
-ARM64 and freestanding Linux ARM64. There is no HTTP archive to install,
+ARM64 and x86-64, and freestanding Linux ARM64. There is no HTTP archive to install,
 no native manifest and no external HTTP or crypto library.
 
-On Linux, build a **hosted ARM64 executable** with the ordinary command.
+On Linux, build a **native hosted executable** with the ordinary command.
 
 ```sh
 mkdir -p .build/http
 ./vela build packages/vela-http/examples/secure.vel -o .build/http/secure
 ```
 
-On Linux ARM64, ordinary builds use a self-hosted compiler, package loader
-and linker. On Linux x86-64, `import http` in the entry file, a sibling or
-a project-local package selects the same ARM64 tools, including through
-transitive imports. SQLite still requires the reference compiler.
-The first build checks the pinned seed and rebuilds the tools. Run
-`./vela bootstrap-core` to repeat the bootstrap and `./vela test --self-hosted`
-to check the compiler, runtime and hosted HTTP path. Linux x86-64 hosts need
-`qemu-aarch64` to run the tools and the resulting ARM64 executables.
-The build uses Linux shell utilities and requires no C or Rust toolchain.
-The executable is a static PIE with Vela code and ARM64 startup, memory
-and system call adapters. It has no dynamic loader or linked libraries.
+On Linux ARM64 and x86-64, an `import http` in the entry file, a sibling
+module or a project-local package selects the native Vela compiler, package
+loader and linker. The launcher follows transitive imports. SQLite still
+requires the reference compiler.
+
+The first build checks the pinned seed for the host and rebuilds the tools.
+Run `./vela bootstrap-core` to repeat the bootstrap and `./vela test --self-hosted`
+to check the compiler, runtime and hosted HTTP path. Native builds use Linux
+shell utilities and require no C or Rust toolchain, emulator, system assembler
+or external linker. The resulting static PIE uses a small assembly kernel
+interface. It has no dynamic loader or linked libraries.
 
 Set `VELA_DRIVER=self-hosted` on Linux to reject any invocation that would
 start the reference compiler. Set `VELA_DRIVER=reference` to select the
-general compiler, including for native x86-64 output.
+general compiler and its full inspection support.
 See the [Linux guide](https://github.com/xcrap/vela/blob/main/docs/linux.md)
 for supported operations, memory limits and the reference compiler.
 On Linux, specifying `--target aarch64-linux-gnu` also uses the self-hosted
-path for ordinary HTTP builds. Other targets, explicit sysroots and native
+path for ordinary HTTP builds. On an x86-64 Linux host this cross-build
+requires `qemu-aarch64` to execute the ARM64 tools. Explicit sysroots and native
 links use the general compiler. SQLite can select the C runtime. macOS uses
 system libraries.
 For a fixed-address static executable, add `--target aarch64-linux-freestanding`.
@@ -438,7 +439,7 @@ Request bodies and transfer encoding are unsupported.
 
 ## Verification
 
-Run `./vela test` from the repository root or use the package suites below.
+Run `./vela test --self-hosted` on Linux from the workspace root or use the package suites below.
 The TLS and interop tests use OpenSSL and an independent curl executable
 with HTTP/2 and HTTP/3 support as test peers. Use Python with TLS 1.3 support.
 
@@ -460,13 +461,21 @@ python3 packages/vela-http/tests/static_api.py --build-only .build/http/examples
 `security_h3_streams.py`, `security_quic_core.py` and `hostile.py` need the
 `aioquic` package for Python. `./vela test` leaves them out if it is missing.
 
-On x86-64 Linux, install `binutils-aarch64-linux-gnu` and `qemu-user`.
+On either Linux host, run the native HTTP/1.1, HTTP/2 and HTTP/3
+[endurance tests](CONCURRENT.md#build-and-test) with procfs, Python,
+OpenSSL, h2 and aioquic available.
+
+```sh
+python3 -B packages/vela-http/tests/arm64.py --native endurance h3_endurance
+```
+
+For ARM64 cross-testing on x86-64 Linux, install `binutils-aarch64-linux-gnu` and `qemu-user`.
 The following commands execute ARM64 programs under QEMU. The hosted
 runner makes a temporary copy of the test scripts and wraps each built
 ARM64 executable. It needs no system-wide binfmt registration.
 
 ```sh
-python3 -B packages/vela/tests/hosted_http.py
+VELA_REFERENCE_ARM64=1 python3 -B packages/vela/tests/hosted_http.py
 python3 -B packages/vela-http/tests/arm64.py modern concurrent_ops quic_recovery quic_migration
 python3 -B packages/vela-http/tests/pure.py --interop
 ```

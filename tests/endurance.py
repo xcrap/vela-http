@@ -1,5 +1,6 @@
 """Sustained hosted Linux loopback traffic. VELA_HTTP_ENDURANCE sets the request count."""
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -38,13 +39,13 @@ fn main() {
 '''
 
 
-def worker_count(pid):
+def worker_pids(pid):
     try:
-        return len(Path(f"/proc/{pid}/task/{pid}/children").read_bytes().split())
+        return {int(p) for p in Path(f"/proc/{pid}/task/{pid}/children").read_bytes().split()}
     except FileNotFoundError:
         # CONFIG_PROC_CHILDREN is optional. Snapshot PIDs once, then look
         # at recent entries first so short-lived children are still visible.
-        count = 0
+        children = set()
         parent = str(pid).encode()
         for name in reversed(os.listdir("/proc")):
             if name.isdecimal():
@@ -54,8 +55,38 @@ def worker_count(pid):
                     continue
                 fields = stat.rpartition(b")")[2].split()
                 if len(fields) >= 2 and fields[1] == parent:
-                    count += 1
-        return count
+                    children.add(int(name))
+        return children
+
+
+@contextmanager
+def listener(case, folder, program, *args):
+    """Start a fresh hosted listener and verify that SIGTERM drains its process group."""
+    source, binary, port = (folder / item for item in ("main.vel", "server", "port"))
+    source.write_text(program)
+    subprocess.run([ROOT / "vela", "build", source, "-o", binary],
+                   check=True, stdout=subprocess.PIPE, timeout=300)
+    with subprocess.Popen([binary, port, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          start_new_session=True) as proc:
+        try:
+            yield proc, int(modern.Modern.marker(case, port, proc))
+            proc.terminate()
+            out, err = proc.communicate(timeout=8)
+            case.assertEqual((proc.returncode, out, err), (0, b"", b""))
+            with case.assertRaises(ProcessLookupError):
+                os.killpg(proc.pid, 0)
+        except BaseException:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    pass
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            raise
 
 
 @unittest.skipUnless(sys.platform == "linux" and Path("/proc/self/fd").is_dir(), "requires Linux procfs")
@@ -108,7 +139,7 @@ class Endurance(unittest.TestCase):
 
     def resources(self):
         self.assertIsNone(self.process.poll(), "listener exited during the workload")
-        return len(os.listdir(self.descriptors)), worker_count(self.process.pid)
+        return len(os.listdir(self.descriptors)), len(worker_pids(self.process.pid))
 
     def sample(self):
         fds, children = self.resources()
@@ -165,33 +196,10 @@ class Endurance(unittest.TestCase):
         self.assertGreaterEqual(total, 8)
         with tempfile.TemporaryDirectory() as name:
             folder = Path(name)
-            source, binary, port = (folder / item for item in ("main.vel", "server", "port"))
-            source.write_text(PROGRAM)
-            subprocess.run([ROOT / "vela", "build", source, "-o", binary],
-                           check=True, stdout=subprocess.PIPE, timeout=300)
-            with subprocess.Popen([binary, port], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                  start_new_session=True) as proc:
+            with listener(self, folder, PROGRAM) as (proc, port):
                 self.process = proc
-                try:
-                    self.address = "127.0.0.1", int(modern.Modern.marker(self, port, proc))
-                    self.exercise(total)
-                    proc.terminate()
-                    out, err = proc.communicate(timeout=8)
-                    self.assertEqual((proc.returncode, out, err), (0, b"", b""))
-                    with self.assertRaises(ProcessLookupError):
-                        os.killpg(proc.pid, 0)
-                except BaseException:
-                    if proc.poll() is None:
-                        proc.terminate()
-                        try:
-                            proc.wait(timeout=8)
-                        except subprocess.TimeoutExpired:
-                            pass
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    raise
+                self.address = "127.0.0.1", port
+                self.exercise(total)
 
 
 if __name__ == "__main__":

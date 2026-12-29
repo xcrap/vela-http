@@ -521,12 +521,20 @@ worker exits early.
 
 The Linux endurance test mixes new HTTP/1.1 connections with groups of four HTTP/2 streams. After each batch of 64 requests it checks that the listener returns to its initial descriptor count and has no workers left. It also checks response bodies, admission counts, errors and shutdown. It requires procfs and defaults to 512 requests.
 
+The HTTP/3 test sends 256 streaming POSTs by default. It runs four
+requests at once and rotates the connection after every 64 requests.
+The client waits for all four response headers before completing the
+uploads. It checks binary data, trailers, metrics and worker cleanup.
+It requires OpenSSL, aioquic and pylsqpack. Both tests verify graceful
+shutdown. To run a longer workload on Linux ARM64 or x86-64, use
+
 ```sh
-# Linux x86-64 with qemu-aarch64
-VELA_HTTP_ENDURANCE=2048 python3 -B packages/vela-http/tests/arm64.py endurance
-# Native Linux ARM64
 VELA_HTTP_ENDURANCE=2048 python3 -B packages/vela-http/tests/endurance.py
+VELA_HTTP3_ENDURANCE=2048 python3 -B packages/vela-http/tests/h3_endurance.py
 ```
+
+To repeat them on ARM64 under QEMU from x86-64 Linux, run
+`python3 -B packages/vela-http/tests/arm64.py endurance h3_endurance`.
 
 The compiler includes the Vela HTTP, TLS and QUIC modules with the
 program. No separate transport archive or package manager is required.

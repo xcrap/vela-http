@@ -90,13 +90,33 @@ def reap_handoffs(timeout=5.0):
             time.sleep(0.01)
 
 
+def suites(parser, names, root, env):
+    failed = []
+    for name in names:
+        if not name.isidentifier():
+            parser.error(f"invalid suite name {name}")
+        print(f"Running {name}", flush=True)
+        test = root / "packages/vela-http/tests" / (name + ".py")
+        result = subprocess.run([sys.executable, "-B", test, "-v"], cwd=root, env=env)
+        if not reap_handoffs():
+            raise SystemExit(f"{name} left a running child after shutdown")
+        if result.returncode:
+            failed.append(name)
+    if failed:
+        raise SystemExit("Failed suites " + ", ".join(failed))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--native", action="store_true", help="run directly on the Linux host")
     parser.add_argument("suites", nargs="+", help="hosted test names, e.g. client interop early_data")
     args = parser.parse_args()
     if platform.system() != "Linux":
         parser.error("requires a Linux host")
     adopt_handoffs()
+    if args.native:
+        suites(parser, args.suites, ROOT, dict(os.environ, VELA_REFERENCE_ARM64="0"))
+        return
     print("Running hosted tests under", emulator(), flush=True)
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
@@ -109,19 +129,10 @@ def main():
         shim.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -B {script} --launch "$@"\n')
         shim.chmod(0o700)
         env = dict(os.environ, HTTP_TEST_COMPILER=str(ROOT / "vela"))
-        failed = []
-        for name in args.suites:
-            if not name.isidentifier():
-                parser.error(f"invalid suite name {name}")
-            print(f"Running {name}", flush=True)
-            test = package / "tests" / (name + ".py")
-            result = subprocess.run([sys.executable, "-B", test, "-v"], cwd=root, env=env)
-            if not reap_handoffs():
-                raise SystemExit(f"{name} left a running child after shutdown")
-            if result.returncode:
-                failed.append(name)
-        if failed:
-            raise SystemExit("Failed suites " + ", ".join(failed))
+        # HTTP builds now target the host by default. Keep the cross
+        # runner on ARM64, including runs through the compiler launcher.
+        env["VELA_REFERENCE_ARM64"] = "1"
+        suites(parser, args.suites, root, env)
 
 
 if __name__ == "__main__":

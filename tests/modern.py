@@ -188,6 +188,15 @@ def find_curl():
     return fallback, False
 
 
+def rebind_route(first_byte, short, return_to_old):
+    # Keep delayed long-header datagrams on the handshake path. Only the
+    # second short header starts the probe, even if a handshake ACK follows.
+    if first_byte & 128:
+        return short, False
+    short += 1
+    return short, short == 2 or (short > 2 and not return_to_old)
+
+
 def h2_field(name, value):
     # Short HPACK literals without indexing or Huffman coding.
     return b"\0" + bytes([len(name)]) + name + bytes([len(value)]) + value
@@ -623,6 +632,16 @@ class Modern(unittest.TestCase):
     def test_http3_nat_rebinding(self):
         self.rebind(False)
 
+    def test_rebind_delayed_handshake(self):
+        for return_to_old in (False, True):
+            short = 0
+            routes = []
+            for first in (0xc0, 0x40, 0x40, 0xe0, 0x40):
+                short, candidate = rebind_route(first, short, return_to_old)
+                routes.append((short, candidate))
+            self.assertEqual(routes, [(0, False), (1, False), (2, True),
+                                      (2, False), (3, not return_to_old)])
+
     def test_http3_key_update(self):
         # More than 1024 packets in flight over one connection exercises
         # automatic key rotation and the peer's updated acknowledgment.
@@ -744,9 +763,8 @@ class Modern(unittest.TestCase):
                             packet, source = udp.recvfrom(2048)
                             if source != server:
                                 peer = source
-                                if not packet[0] & 128:
-                                    short += 1
-                                if short < 2 or (return_to_old and short > 2):
+                                short, candidate = rebind_route(packet[0], short, return_to_old)
+                                if not candidate:
                                     old.sendto(packet, server)
                                 else:
                                     if short == 2:
