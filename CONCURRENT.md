@@ -166,6 +166,8 @@ unlimited run. A positive limit starts draining after that many admissions.
 TCP and QUIC share this count. Calling `http.shutdown(req)?` from a handler starts draining the server. Finish the
 current response and return. Protect any endpoint that initiates shutdown.
 
+At the connection limit, the listener processes ready worker reports and closing sockets before rejecting a waiting client. It can defer acceptance for at most two polling turns per slot. Idle connections still count toward the limit.
+
 - Pass a named Vela function of type `fn handle(req: string) -> Result`.
   A sibling function such as `routes.handle` also works. The compiler checks
   the signature and shows the callback in `vela map`. There is no captured

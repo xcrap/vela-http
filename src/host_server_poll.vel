@@ -85,6 +85,30 @@ fn hsPollReady(descriptors: u8[], i: u64) -> bool {
     return descriptors[8 * i + 6] != 0 || descriptors[8 * i + 7] != 0
 }
 
+// At the connection limit, leave a new peer in the backlog while the same
+// poll has a worker report, a closing socket or a readable keep-alive. The
+// report can return a socket whose client has already closed it. Poll again
+// after reaping so the supervisor can read that EOF before refusing a peer.
+// An idle client with no input never delays the ordinary overload decision.
+// Word 40 bounds consecutive deferrals to two turns per slot (report and
+// EOF), so busy keep-alives cannot starve the listener.
+fn hsDeferAccept(s: u64, descriptors: u8[], pending: u64[], used: u64) -> bool {
+    limit = slotGet(s, 6)
+    if slotGet(s, 10) + slotGet(s, 36) < limit || slotGet(s, 40) >= limit * 2 { return false }
+    for i in 0..used {
+        if hsPollReady(descriptors, i) {
+            id = pending[i]
+            mode = slotGet(id, 2)
+            if mode == 8 || mode == 5 || (mode == 0 && slotGet(id, 4) != 0) ||
+                (mode == 2 && !hhStream(id)) {
+                hsCount(s, 40)
+                return true
+            }
+        }
+    }
+    return false
+}
+
 // Never read from a dispatched socket. An incomplete upload only consumes
 // one bounded read per pass. New and reused peers join the tail of the list.
 fn hsPoll(key: string, deadline: u64) -> Result {
@@ -270,7 +294,8 @@ fn hsPoll(key: string, deadline: u64) -> Result {
                         sock.kWrite(fd, block, 0, n)
                         refused = hsRefuse(s, fd)
                     }
-                } else {
+                } else if !hsDeferAccept(s, descriptors, pending, used) {
+                    slotSet(s, 40, 0)
                     fresh = hsIncoming(s)?
                     if fresh != 0 {
                         pending[used] = fresh

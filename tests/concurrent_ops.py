@@ -1,4 +1,5 @@
 """Loopback tests for Vela's server controls and streaming request API."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import json
 from pathlib import Path
@@ -11,6 +12,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 # This directory also contains a script called http.py.
@@ -125,6 +127,11 @@ fn main() {
     http.writeTimeout(server, 5000)?
     http.idleTimeout(server, 15000)?
     http.maxHeaders(server, 4096)?
+    if arg(2) == "churn" {
+        writeFile(arg(1), http.port(server)?)?
+        http.run(server, 32, 0, handle)?
+        return
+    }
     http.maxConnections(server, 12)?
     if arg(2) != "buffer" {
         http.streaming(server, true)?
@@ -398,6 +405,46 @@ class ServerOps(unittest.TestCase):
             reply.begin()
             self.assertEqual((reply.status, reply.read()), (408, b""))
             sock.close()
+
+    def test_closed_keepalive_releases_slot_before_accept(self):
+        # The worker can finish while the supervisor is asleep. On wakeup
+        # its report, the client's EOF and a replacement connection are all
+        # waiting. A single slot must suffice for these sequential requests.
+        with self.server("single") as proc:
+            first = self.raw(b"POST /duplex HTTP/1.1\r\nHost: localhost\r\n"
+                             b"Content-Length: 2\r\n\r\na")
+            reply = http.client.HTTPResponse(first)
+            reply.begin()
+            self.assertEqual((reply.status, reply.read(1)), (200, b"a"))
+            proc.send_signal(signal.SIGSTOP)
+            try:
+                first.sendall(b"b")
+                self.assertEqual(reply.read(), b"b")
+                first.close()
+                second = self.raw(b"GET /stats HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            finally:
+                proc.send_signal(signal.SIGCONT)
+            reply = http.client.HTTPResponse(second)
+            reply.begin()
+            self.assertEqual(reply.status, 200)
+            stats = json.loads(reply.read())
+            self.assertEqual((stats["connections"], stats["accepted"], stats["rejected"]), (1, 2, 0))
+
+    def test_short_lived_keepalive_clients(self):
+        # Reconnect after every reply without sending Connection: close.
+        # Completed sockets awaiting EOF are not live demand for a slot.
+        start = threading.Barrier(32, timeout=10)
+
+        def client(index):
+            start.wait()
+            for step in range(16):
+                body = f"{index}/{step}".encode()
+                self.assertEqual(self.request("/buffer", body)[1], body)
+
+        with self.server("churn"), ThreadPoolExecutor(32) as clients:
+            list(clients.map(client, range(32)))
+            stats = json.loads(self.request("/stats")[1])
+            self.assertEqual((stats["accepted"], stats["rejected"], stats["errors"]), (513, 0, 0))
 
     def test_connection_and_header_limits(self):
         with self.server("single"):
