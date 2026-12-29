@@ -55,7 +55,7 @@ fn hsChildSetup(s: u64, id: u64, parent: u64) -> bool {
     }
     if hhStream(id) && slotGet(id, 21) != 0 && slotGet(id, 14) != 0 {
         // A queued upload can be complete in the supervisor before the
-        // worker starts. Its payload is still waiting in the local socket.
+        // worker starts. Its payload still has to cross the local socket.
         slotSet(id, 12, 0)
     }
     p = slotGet(s, 17)
@@ -68,12 +68,8 @@ fn hsChildSetup(s: u64, id: u64, parent: u64) -> bool {
             sock.close(slotGet(p, 17))
             slotSet(p, 17, sock.error())
         }
-        // TLS helpers belong to the supervisor. Only it can reap them.
-        original = slotText(p, 14)
-        if original != "" {
-            tcp = rangeNumber(original, 0, original.len)
-            if tcp.ok { sock.close(tcp.value) }
-        }
+        // TLS relays belong to the supervisor. Only it can reap them.
+        sock.close(hostNumber(p, 14))
         slotPut(p, 13, "")
         slotPut(p, 14, "")
         p = slotGet(p, 11)
@@ -100,7 +96,7 @@ fn hsChild(s: u64, id: u64, fd: u64, parent: u64, handle: fn(string) -> Result) 
     sock.pack(mut report, 8, slotGet(s, 31), 8)
     sock.pack(mut report, 16, rest.len, 8)
     for i in 0..3 { sock.pack(mut report, 24 + i * 8, slotGet(s, 14 + i) - before[i], 8) }
-    if sock.send(fd, report, 0, report.len, 1000) == report.len && rest.len != 0 {
+    if hsTell(s, 3, 0) && sock.send(fd, report, 0, report.len, 1000) == report.len && rest.len != 0 {
         sock.send(fd, rest, 0, rest.len, 1000)
     }
     sock.close(fd)
@@ -112,6 +108,16 @@ fn hsLaunch(s: u64, id: u64, handle: fn(string) -> Result) -> bool {
     if linuxsys.osSocketPair(mut pair) != 0 { return false }
     first = sock.unpack(pair, 0) & 4294967295
     second = sock.unpack(pair, 0) >> 32
+    if hhStream(id) {
+        // A stream holds no descriptors until a worker is ready for it.
+        if linuxsys.osSocketPair(mut pair) != 0 {
+            sock.close(first)
+            sock.close(second)
+            return false
+        }
+        slotSet(id, 0, sock.unpack(pair, 0) & 4294967295)
+        slotSet(id, 17, sock.unpack(pair, 0) >> 32)
+    }
     parent = linuxsys.osPid()
     pid = linuxsys.osFork()
     if pid == 0 {
@@ -175,7 +181,69 @@ fn hsReport(s: u64, id: u64, fd: u64) -> bool {
     return true
 }
 
+// A handler that waits for a slow peer gives its place to another request.
+// It still counts as active work. Words 34..36 of its request are set while
+// it waits, the time of its last progress and the bytes it still has to send.
+// Listener words 38 and 39 are the number of such handlers and their bytes.
+fn hsPark(s: u64, id: u64, left: u64) {
+    if slotGet(id, 34) != 0 { return }
+    slotSet(id, 34, 1)
+    slotSet(id, 35, sock.now())
+    slotSet(id, 36, left)
+    slotSet(s, 29, slotGet(s, 29) - 1)
+    slotSet(s, 13, slotGet(s, 13) - 1)
+    hsCount(s, 38)
+    slotSet(s, 39, slotGet(s, 39) + left)
+}
+
+// Nobody waits for a free place here, since a handler can hold something that
+// the others need. New requests wait instead until enough places are free.
+fn hsUnpark(s: u64, id: u64) {
+    if slotGet(id, 34) == 0 { return }
+    slotSet(id, 34, 0)
+    hsCount(s, 29)
+    hsCount(s, 13)
+    slotSet(s, 38, slotGet(s, 38) - 1)
+    slotSet(s, 39, slotGet(s, 39) - slotGet(id, 36))
+}
+
+// Each waiting handler is a process with a reply in memory. Beyond 64 of them
+// or 256 MiB, end the reply that has been stuck for longest if its peer took
+// nothing for a second. At twice that many, end it in any case. Return false
+// while there are few enough.
+fn hsShed(s: u64) -> bool {
+    count = slotGet(s, 38)
+    held = slotGet(s, 39)
+    if count <= 64 && held <= 268435456 { return false }
+    stuck = 0
+    p = slotGet(s, 17)
+    while p != 0 {
+        if slotGet(p, 34) != 0 && (stuck == 0 || slotGet(p, 35) < slotGet(stuck, 35)) { stuck = p }
+        p = slotGet(p, 11)
+    }
+    if stuck == 0 || (count <= 128 && held <= 536870912 && sock.now() < slotGet(stuck, 35) + 1000) { return true }
+    hsCount(s, 15)
+    hsUnpark(s, stuck)
+    if hhStream(stuck) {
+        hhControl(slotGet(stuck, 15), 3, slotGet(stuck, 16), 8)
+        hhCancel(stuck, 0)
+    } else { linuxsys.osShutdown(slotGet(stuck, 0), 2) }
+    return true
+}
+
+// Take one message of a worker, see hsTell. EOF means that it has died.
+fn hsNotice(s: u64, id: u64) {
+    notice = bytes(16)
+    if !hsReadReport(slotGet(id, 4), mut notice, sock.now() + 1000) { notice[0] = 0 }
+    if notice[0] == 1 { hsPark(s, id, sock.unpack(notice, 8)) }
+    else if notice[0] == 2 { hsUnpark(s, id) }
+    else if notice[0] == 4 { slotSet(id, 35, sock.now()) }
+    else if hhStream(id) { hhCollect(id, notice[0] != 3) }
+    else { hsReap(s, id, notice[0] != 3) }
+}
+
 fn hsReap(s: u64, id: u64, cancel: bool) {
+    hsUnpark(s, id)
     fd = slotGet(id, 4)
     pid = slotGet(id, 3)
     ok = !cancel && hsReport(s, id, fd)
@@ -190,7 +258,7 @@ fn hsReap(s: u64, id: u64, cancel: bool) {
         if handed {
             slotSet(id, 2, 5)
             slotSet(s, 13, slotGet(s, 13) - 1)
-        } else if hhStream(id) { hsDrop(id, true) }
+        } else if hhStream(id) { hhFinish(id) }
         else { completed = hsDone(id, true) }
     } else {
         if handed { sock.close(fd) }
@@ -216,8 +284,9 @@ fn hsSupervise(key: string, s: u64, handle: fn(string) -> Result) -> Result {
         limit = slotGet(s, 24)
         if limit != 0 && slotGet(s, 12) >= limit { hsDrain(s) }
         if slotGet(s, 25) != 0 {
-            if slotGet(s, 13) == 0 { return success("") }
-            if sock.now() >= slotGet(s, 26) { return failure("HTTP shutdown deadline exceeded") }
+            late = sock.now() >= slotGet(s, 26)
+            if hqLive(s) == 0 && (late || !hhDelivering(s)) { return success("") }
+            if late { return failure("HTTP shutdown deadline exceeded") }
         }
         if hqPeers(s) != 0 { hqGrant(s) }
         id = hsQueued(s)
@@ -228,7 +297,7 @@ fn hsSupervise(key: string, s: u64, handle: fn(string) -> Result) -> Result {
                 hostQuicDispatch(s, hostQuicFD(s), handle)?
             } else if next != "" {
                 id = hsRequest(next)
-                if slotGet(s, 13) > slotGet(s, 30) {
+                if hqLoad(s) > slotGet(s, 30) {
                     hsReject(id, 503)
                     id = 0
                 }
@@ -251,6 +320,9 @@ fn run(key: string, workers: u64, limit: u64, handle: fn(string) -> Result) -> R
     s = hsListener(key)
     if s == 0 || key[0] != '@' { return failure("expected a concurrent HTTP listener") }
     if slotGet(s, 2) != 0 { return failure("HTTP listener already started") }
+    if !policyCurrent(slotBlob(s, 12)) {
+        return failure("http.revocation changed after http.clientCA, set the revocation policy first")
+    }
     drain = slotGet(s, 20) != 0
     if drain && linuxsys.osDrain(1) != 0 { return failure("cannot install HTTP drain handlers") }
     slotSet(s, 23, workers)

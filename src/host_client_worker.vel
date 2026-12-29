@@ -31,12 +31,25 @@ fn hcAttemptWorker(id: u64, fd: u64, parent: u64) {
         job = slotAt(i, 3)
         if job != 0 && job != id {
             phase = slotGet(job, 10)
-            if phase == 1 || phase == 2 { sock.close(slotGet(job, 11)) }
+            if phase == 1 || phase == 2 {
+                sock.close(slotGet(job, 11))
+                if slotGet(job, 28) != 0 { sock.close(slotGet(job, 27)) }
+            }
         }
         jar = slotAt(i, 4)
-        if jar != 0 { sock.close(slotGet(jar, 1) - 1) }
+        if jar != 0 {
+            sock.close(slotGet(jar, 1) - 1)
+            slotSet(jar, 1, 0)
+        }
     }
     slotSet(id, 25, fd + 1)
+    if slotGet(id, 1) < 20 {
+        code = 1
+        if hcCarry(id, fd) { code = 0 }
+        sock.close(fd)
+        sock.quit(code)
+        return
+    }
     result = hcBegin(id)
     if result.ok && slotGet(id, 1) == 20 { result = hcH2Read(id) }
     if !result.ok {
@@ -46,6 +59,88 @@ fn hcAttemptWorker(id: u64, fd: u64, parent: u64) {
     }
     sock.close(fd)
     sock.quit(0)
+}
+
+// A carrier runs an HTTP/1 attempt that must not hold up its caller. One
+// byte reports the outcome of the request, 1 when it was sent or 2 before
+// the reason. Raw response bytes follow the 1. The exit status is the only
+// proof that a response without a length ended where the peer ended it.
+fn hcCarry(id: u64, fd: u64) -> bool {
+    mark = bytes(1)
+    mark[0] = 1
+    begun = hcBegin(id)
+    if !begun.ok {
+        hcDetach(id)
+        mark[0] = 2
+        parsed = textBytes(begun.error)
+        if !parsed.ok { return false }
+        reason = parsed.value
+        return sock.send(fd, mark, 0, 1, 5000) == 1 &&
+            sock.send(fd, reason, 0, reason.len, 5000) == reason.len
+    }
+    deadline = slotGet(id, 4)
+    peer = slotGet(id, 11)
+    block = heap(65536)
+    n = 1
+    ok = sock.send(fd, mark, 0, 1, 5000) == 1
+    while ok {
+        events = hcEither(peer, fd, client.remaining(deadline))
+        if (events & 2) != 0 {
+            // The caller has everything it needs and half-closed its end.
+            return hcReleaseConnection(id, true, sock.now() + 250)
+        }
+        if (events & 1) != 0 {
+            n = sock.kRead(peer, mut block, 0, block.len)
+            if n == 0 { return hcDetachResponse(id, false) }
+            if n <= block.len { ok = sock.send(fd, block, 0, n, client.remaining(deadline)) == n }
+            else if n == ~0 { ok = false }
+        }
+        if client.remaining(deadline) == 0 { ok = false }
+    }
+    hcDetach(id)
+    return false
+}
+
+// Bit 0 reports input or an end on the first descriptor, bit 1 on the second.
+fn hcEither(first: u64, second: u64, ms: u64) -> u64 {
+    descriptors = bytes(16)
+    timeout = bytes(16)
+    hsPollEntry(mut descriptors, 0, first)
+    hsPollEntry(mut descriptors, 1, second)
+    sock.pack(mut timeout, 0, ms / 1000, 8)
+    sock.pack(mut timeout, 8, ms % 1000 * 1000000, 8)
+    ready = linuxsys.osPollMany(mut descriptors, 2, mut timeout)
+    if ready == 0 || ready > 2 { return 0 }
+    events = 0
+    if descriptors[6] != 0 || descriptors[7] != 0 { events = 1 }
+    if descriptors[14] != 0 || descriptors[15] != 0 { events = events + 2 }
+    return events
+}
+
+// True once the request of an HTTP/1 job is on the wire. False means that
+// its carrier needs longer than until.
+fn hcStarted(id: u64, until: u64) -> Result<bool> {
+    if slotGet(id, 25) == 0 { return success(true) }
+    fd = slotGet(id, 11)
+    if sock.kWait(fd, 0, 0) != 1 && !sock.waitUntil(fd, 0, until) {
+        if client.remaining(slotGet(id, 4)) == 0 { return failure("HTTP transfer timed out") }
+        return success(false)
+    }
+    slotSet(id, 25, 0)
+    invalid = "incomplete HTTP transfer worker report"
+    deadline = sock.now() + 5000
+    mark = bytes(1)
+    if !h2.exact(fd, mut mark, 1, deadline) { return failure(invalid) }
+    if mark[0] == 1 { return success(true) }
+    reason = heap(256)
+    used = 0
+    while used < reason.len && h2.exact(fd, mut mark, 1, deadline) {
+        reason[used] = mark[0]
+        used = used + 1
+    }
+    if used == 0 { return failure(invalid) }
+    message = snapshot(reason, 0, used)?
+    return failure(bytesText(message)?)
 }
 
 fn hcLaunch(id: u64) -> Result {
@@ -60,6 +155,9 @@ fn hcLaunch(id: u64) -> Result {
         sock.close(remote)
         return failure(error)
     }
+    carrier = slotGet(id, 1) < 20
+    guard = tlsio.Watch(~0, ~0)
+    if carrier { guard = tlsio.watch() }
     owner = linuxsys.osPid()
     pid = linuxsys.osFork()
     if pid == 0 {
@@ -68,9 +166,19 @@ fn hcLaunch(id: u64) -> Result {
         return failure(error)
     }
     sock.close(remote)
+    sock.close(guard.far)
     if pid > 2147483647 {
         sock.close(local)
+        sock.close(guard.near)
         return failure(error)
+    }
+    if carrier {
+        near = array(2)
+        near[0] = guard.near
+        near[1] = ~0
+        hcAttach(id, tlsio.Channel(local, pid), near)
+        slotSet(id, 25, 1)
+        return success("")
     }
     // Only the forked child may present this ticket. Erase the parent
     // copy before scheduling another transfer in the same session.

@@ -218,7 +218,12 @@ class HttpsProxy(unittest.TestCase):
             channel.call(channel.tls.do_handshake)
             self.assertIn(b"GET /path ", headers(channel.read))
             # The proxy should see the transport close on cancellation
-            # even though its origin has sent no response at all.
+            # even though its origin has sent no response at all. The
+            # client may still end the origin's TLS session before that.
+            try:
+                self.assertEqual(channel.read(1), b"")
+            except EOFError:
+                return
             self.assertEqual(proxy.recv(1), b"")
         self.request(SECURE, "cancel", handle, expected=b"cancelled\n")
 

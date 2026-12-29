@@ -1,7 +1,8 @@
 // One prior-knowledge h2c exchange on stream 1. The caller owns the HPACK
 // flattened response fields and body. A zero status invalidates both buffers.
-// Static table only, no push or trailers. The small direct API retains its
-// 16 KiB limit. Hosted transfers track connection and stream windows.
+// Static table only, no push. Trailers are checked and discarded. The small
+// direct API retains its 16 KiB limit. Hosted transfers track connection and
+// stream windows.
 import sock
 import h2
 import hpack
@@ -104,6 +105,18 @@ fn responseWithin(fields: u8[], n: u64, limit: u64, headOnly: bool) -> Head {
     return Head(status, declared)
 }
 
+// A trailer section holds ordinary fields only. No pseudo-field, connection
+// field or Content-Length may follow the body, and none is ever returned.
+fn trailers(fields: u8[], n: u64) -> bool {
+    status = 200
+    whole = heap(8192)
+    start = h2.decimalField(mut whole, 0, ":status", status)
+    if start == 0 || n > fields.len || n > whole.len - start { return false }
+    for i in 0..n { whole[start + i] = fields[i] }
+    head = responseWithin(whole, start + n, 0, false)
+    return head.status == status && head.declared == ~0
+}
+
 fn receive(fd: u64, sent: u64, deadline: u64, mut fields: u8[], mut out: u8[]) -> Reply {
     empty = bytes(1)
     return exchangeBody(fd, sent, deadline, empty, 0, 16384, false, mut fields, mut out)
@@ -161,8 +174,13 @@ fn exchangeBody(fd: u64, firstSent: u64, deadline: u64, body: u8[], count: u64, 
                 h2.word(payload, 4) != 0 { return bad }
         } else if kind == 1 || kind == 0 {
             if id != 1 { return bad }
-            if kind == 1 {
-                if head.status != 0 { return bad }
+            if kind == 1 && head.status != 0 {
+                // RFC 9113, 8.1. A second section ends the response.
+                if !last { return bad }
+                extra = heap(8192)
+                decoded = h2.headersUntil(fd, frame, mut payload, mut extra, deadline)
+                if decoded < 16 || !trailers(extra, decoded - 16) { return bad }
+            } else if kind == 1 {
                 decoded = h2.headersUntil(fd, frame, mut payload, mut fields, deadline)
                 if decoded <= 16 { return bad }
                 used = decoded - 16

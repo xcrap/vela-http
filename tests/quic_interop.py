@@ -21,7 +21,7 @@ from aioquic.buffer import Buffer
 from aioquic.tls import CipherSuite
 
 from secure_fixture import identity
-from quic_pure import EXE, LOCAL
+from quic_pure import EXE, LOCAL, listening
 
 REQUEST = [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"localhost"),
            (b":path", b"/")]
@@ -60,8 +60,6 @@ def exchange(udp, conf, address=None):
                 quic.handle_timer(now=time.monotonic())
             for datagram, destination in quic.datagrams_to_send(now=time.monotonic()):
                 udp.sendto(datagram, destination)
-            if sent and not client:
-                return fields, bytes(payload)
         try:
             packet, source = udp.recvfrom(65536)
         except socket.timeout:
@@ -70,6 +68,11 @@ def exchange(udp, conf, address=None):
             header = pull_quic_header(Buffer(data=packet), host_cid_length=8)
             quic = QuicConnection(configuration=conf, original_destination_connection_id=header.destination_cid)
         quic.receive_datagram(packet, source, now=time.monotonic())
+        # Serve until the client closes with H3_NO_ERROR. The pacer may hold
+        # back part of the response, and packets can be lost.
+        close = quic._close_event
+        if sent and not client and close and close.error_code == 0x100:
+            return fields, bytes(payload)
         while (event := quic.next_event()) is not None:
             if isinstance(event, ConnectionTerminated):
                 raise AssertionError(f"peer ended connection: {event}")
@@ -139,7 +142,7 @@ class IndependentHttp3(unittest.TestCase):
             with subprocess.Popen([EXE, str(port), "1"], stdin=credentials) as proc:
                 try:
                     for _ in range(250):
-                        if f"0100007F:{port:04X}" in Path("/proc/net/udp").read_text():
+                        if listening(port):
                             break
                         if proc.poll() is not None:
                             self.fail(f"server exited {proc.returncode}")

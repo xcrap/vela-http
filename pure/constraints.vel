@@ -4,14 +4,16 @@
 import cert
 import certnames
 
-fn permitted(ca: u8[], start: u64, end: u64, subject: u8[], first: u64, stop: u64) -> bool {
+// left[0] is a shared allowance of name comparisons, so that long lists on
+// both sides cannot multiply without limit. Running out fails the check.
+fn permitted(ca: u8[], start: u64, end: u64, subject: u8[], first: u64, stop: u64, mut left: u64[]) -> bool {
     seq = cert.field(ca, start, end, 48)
     if seq.end != end || seq.data == end { return false }
     pos = seq.data
     for i in 0..2 {
         if pos < end && ca[pos] == 160 + i {
             list = cert.field(ca, pos, end, 160 + i)
-            if list.data >= list.end || !checkList(ca, list.data, list.end, subject, first, stop, i == 1) {
+            if list.data >= list.end || !checkList(ca, list.data, list.end, subject, first, stop, i == 1, mut left) {
                 return false
             }
             pos = list.end
@@ -21,14 +23,14 @@ fn permitted(ca: u8[], start: u64, end: u64, subject: u8[], first: u64, stop: u6
 }
 
 fn checkList(ca: u8[], start: u64, end: u64, subject: u8[], first: u64, stop: u64,
-    excluded: bool) -> bool {
+    excluded: bool, mut left: u64[]) -> bool {
     // Parse the entire constraint set even when a subordinate has no SAN.
     types = 0
     pos = start
     count = 0
     while pos < end {
         tree = cert.field(ca, pos, end, 48)
-        if tree.data >= tree.end || count == 128 { return false }
+        if tree.data >= tree.end || count == 512 { return false }
         kind = ca[tree.data]
         item = cert.field(ca, tree.data, tree.end, kind)
         if item.end != tree.end || item.data == item.end { return false }
@@ -59,15 +61,18 @@ fn checkList(ca: u8[], start: u64, end: u64, subject: u8[], first: u64, stop: u6
     while at < stop {
         tag = subject[at]
         name = cert.field(subject, at, stop, tag)
-        if name.data >= name.end || entries == 128 { return false }
+        if name.data >= name.end || entries == 512 { return false }
         if tag == 130 || tag == 135 {
             if tag == 130 {
                 dns = name.data
                 if name.end - dns > 2 && subject[dns] == '*' && subject[dns + 1] == '.' { dns = dns + 2 }
                 if !certnames.dnsName(subject, dns, name.end) { return false }
             } else if name.end - name.data != 4 && name.end - name.data != 16 { return false }
-            if (types & (1 << (tag & 31))) != 0 &&
-                matches(ca, start, end, subject, name.data, name.end, tag, excluded) == excluded { return false }
+            if (types & (1 << (tag & 31))) != 0 {
+                if left[0] < count { return false }
+                left[0] = left[0] - count
+                if matches(ca, start, end, subject, name.data, name.end, tag, excluded) == excluded { return false }
+            }
         }
         at = name.end
         entries = entries + 1

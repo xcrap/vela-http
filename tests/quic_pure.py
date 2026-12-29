@@ -14,6 +14,14 @@ IDENTITY = os.environ.get("PURE_IDENTITY")
 LOCAL = "127.0.0.1"
 
 
+def listening(port):
+    """Look the socket up instead of sending it a datagram."""
+    table = Path("/proc/net/udp")
+    if table.exists():
+        return f"0100007F:{port:04X}" in table.read_text()
+    return subprocess.run(["lsof", "-nP", f"-iUDP:{port}"], stdout=subprocess.DEVNULL).returncode == 0
+
+
 @contextlib.contextmanager
 def server(mode=1):
     with socket.socket(type=socket.SOCK_DGRAM) as reserve:
@@ -22,9 +30,8 @@ def server(mode=1):
     with open(IDENTITY, "rb") as identity:
         with subprocess.Popen([EXE, str(port), str(mode)], stdin=identity) as proc:
             try:
-                # A probe datagram would consume the only accepted association.
                 until = time.monotonic() + 5
-                while f"0100007F:{port:04X}" not in Path("/proc/net/udp").read_text():
+                while not listening(port):
                     if proc.poll() is not None or time.monotonic() >= until:
                         raise AssertionError(f"UDP bind failed: {proc.poll()}")
                     time.sleep(.01)
@@ -172,14 +179,19 @@ class PureQuic(unittest.TestCase):
             self.assertEqual(result.returncode, 27)  # TLS Certificate rejected.
             self.assertEqual(result.stdout, b"")
 
-    def test_initial_minimum_and_header(self):
-        for length, expected in ((1199, 46), (1200, 50), (1351, 46)):
-            with self.subTest(length=length), server() as (port, proc):
-                with socket.socket(type=socket.SOCK_DGRAM) as peer:
-                    peer.sendto(bytes(length), (LOCAL, port))
-                self.assertEqual(proc.wait(timeout=3), expected)
+    def test_invalid_first_datagrams(self):
+        # None of these may take the one association or end the server.
+        long = b"\xc0\0\0\0\1\x08" + bytes(8) + b"\x08" + bytes(8) + b"\0"
+        with server() as (port, proc):
+            with socket.socket(type=socket.SOCK_DGRAM) as peer:
+                for packet in (b"", bytes(1), bytes(1199), bytes(1200), bytes(1351), long,
+                               long + bytes(1177), b"\xc0\0\0\0\2" + long[5:] + bytes(1177)):
+                    peer.sendto(packet, (LOCAL, port))
+            result = self.client(port, 3)
+            self.assertEqual((result.returncode, proc.wait(timeout=12)), (0, 0), result.stderr)
+            self.assertEqual(result.stdout, b"\x00\xffA\r\n")
 
-    def test_initial_wire_and_bad_reply(self):
+    def test_initial_wire_and_bad_replies(self):
         with socket.socket(type=socket.SOCK_DGRAM) as peer:
             peer.bind((LOCAL, 0))
             peer.settimeout(5)
@@ -195,8 +207,18 @@ class PureQuic(unittest.TestCase):
                     self.assertEqual(packet[14], 8)
                     self.assertEqual(packet[23], 0)
                     self.assertEqual(int.from_bytes(packet[24:26], "big") & 0x3FFF, len(packet) - 26)
-                    peer.sendto(bytes(25), source)
-                    stdout, _ = proc.communicate(timeout=3)
+                    # Version Negotiation that swaps both connection IDs.
+                    refusal = b"\x80\0\0\0\0\x08" + packet[15:23] + b"\x08" + packet[6:14]
+                    for reply in (bytes(25), b"", refusal + b"\xff\0\0\x1d\0\0\0\1",
+                                  refusal[:6] + bytes(8) + refusal[14:] + b"\xff\0\0\x1d"):
+                        peer.sendto(reply, source)
+                    # The client ignored them all and repeats its Initial.
+                    again, source = peer.recvfrom(2048)
+                    self.assertEqual((len(again), again[1:23]), (1200, packet[1:23]))
+                    self.assertIsNone(proc.poll())
+                    # A server without version 1 ends the attempt at once.
+                    peer.sendto(refusal + b"\xff\0\0\x1d", source)
+                    stdout, _ = proc.communicate(timeout=5)
                     self.assertEqual(proc.returncode, 11)
                     self.assertEqual(stdout, b"")
                 finally:

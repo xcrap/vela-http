@@ -12,8 +12,12 @@ fn certificatePolicy() -> Result<u64> {
 }
 
 // No ambient outbound requests. The public profile allows only public
-// IPv4 HTTP port 80. Private deployments name one exact numeric origin.
+// IPv4 HTTP port 80. Private deployments name one exact numeric origin. A
+// path limits issuer downloads to one directory or one document. A listener
+// downloads an issuer only when the path names one document, because the
+// location comes from a client that is not authenticated yet.
 fn certificateFetch(origin: string) -> Result {
+    path = ""
     mode = 0
     ip = 0
     port = 0
@@ -22,10 +26,15 @@ fn certificateFetch(origin: string) -> Result {
         url = hostURL(origin)?
         name = url.host
         ip = hDNSIPv4(name, 0, name.len)
-        if url.secure || ip == ~0 || ip >> 24 == 0 || ip >> 24 >= 224 ||
-            (origin != hcOrigin(url) && origin != hcOrigin(url) + "/" &&
-             origin != "http://" + hcAuthority(url, true) && origin != "http://" + hcAuthority(url, true) + "/") {
-            return failure("expected public or an exact numeric HTTP certificate origin")
+        if url.target != "/" { path = url.target }
+        // hostURL resolves dot segments and drops a fragment. Requiring the
+        // same text back refuses both, and any other spelling of the host.
+        short = hcOrigin(url)
+        long = "http://" + hcAuthority(url, true)
+        if url.secure || ip == ~0 || ip >> 24 == 0 || ip >> 24 >= 224 || path.len > 2048 ||
+            (origin != short + path && origin != long + path &&
+             (path != "" || (origin != short + "/" && origin != long + "/"))) {
+            return failure("expected public or an exact numeric HTTP certificate origin, with an optional path for issuers")
         }
         port = url.port
         mode = 2
@@ -34,6 +43,17 @@ fn certificateFetch(origin: string) -> Result {
     slotSet(id, 1, mode)
     slotSet(id, 2, ip)
     slotSet(id, 3, port)
+    slotPut(id, 1, path)
+    return success("")
+}
+
+// Refuse a file that can never supply evidence when it is configured. A
+// stale or scoped list loads. It cannot clear a certificate, and the
+// issuer's certificates fail until a usable list replaces it.
+fn crlUsable(der: u8[]) -> Result {
+    kind = chain.listKind(der)
+    if kind == 0 { return failure("expected a bundle of up to 32 DER or PEM X509 CRLs") }
+    if kind == 2 { return failure("delta and indirect CRLs are not supported, use the issuer's complete CRL") }
     return success("")
 }
 
@@ -52,8 +72,10 @@ fn crlBundle(path: string) -> Result<Blob> {
     while pos < data.len {
         if data[0] == 48 {
             list = cert.field(data, pos, data.len, 48)
-            if list.end == 0 || list.end == list.data { return failure(invalid) }
-            for i in pos..list.end { push(mut out, data[i]) }
+            if list.end == 0 { return failure(invalid) }
+            der = snapshot(data, pos, list.end - pos)?
+            crlUsable(der)?
+            for i in 0..der.len { push(mut out, der[i]) }
             pos = list.end
         } else if hPEMAt(data, pos, "-----BEGIN X509 CRL-----") {
             inner = hPEMTrail(data, pos + 24)
@@ -63,8 +85,7 @@ fn crlBundle(path: string) -> Result<Blob> {
             if end == data.len || (data[end - 1] != 10 && data[end - 1] != 13) ||
                 !hPEMAt(data, end, "-----END X509 CRL-----") { return failure(invalid) }
             der = hPEMBase64(data, inner, end)?
-            list = cert.field(der, 0, der.len, 48)
-            if list.end != der.len || list.end == list.data { return failure(invalid) }
+            crlUsable(der)?
             for i in 0..der.len { push(mut out, der[i]) }
             pos = end + 22
             while pos < data.len && (data[pos] == 10 || data[pos] == 13 || data[pos] == 32 || data[pos] == 9) {
@@ -89,7 +110,13 @@ fn revocation(mode: string, path: string) -> Result {
     id = certificatePolicy()?
     slotSet(id, 0, setting)
     slotSave(id, 0, lists)
+    slotPut(id, 2, path)
     return success("")
+}
+
+// Anything but a directory, see certfetch.directory.
+fn oneDocument(path: string) -> bool {
+    return path != "" && (path[path.len - 1] != '/' || contains(path, "?"))
 }
 
 fn policyTrust(trusted: Blob, incoming: bool) -> Result<Blob> {
@@ -99,9 +126,19 @@ fn policyTrust(trusted: Blob, incoming: bool) -> Result<Blob> {
     fetch = slotGet(id, 1)
     // An unsolicited peer must never induce a public network lookup.
     if incoming && fetch == 1 { fetch = 0 }
+    // Nor may it choose the path of a request to the configured origin.
+    // Status locations come from a certificate that a trusted CA signed.
+    path = slotText(id, 1)
+    if incoming && fetch == 2 && !oneDocument(path) {
+        fetch = 3
+        if mode == 0 { fetch = 0 }
+    }
     if mode == 0 && fetch == 0 { return success(trusted) }
     lists = slotBlob(id, 0)
-    start = 40 + lists.len
+    settings = textBytes(path)?
+    file = textBytes(slotText(id, 2))?
+    middle = settings.len + 1 + file.len
+    start = 40 + middle + lists.len
     data = heap(start + trusted.len)
     data[0] = 254
     data[1] = 1
@@ -115,12 +152,56 @@ fn policyTrust(trusted: Blob, incoming: bool) -> Result<Blob> {
         if conf.ok { hDNSConfig(conf.value, mut config) }
         sock.pack(mut data, 16, config[0], 8)
     }
+    sock.pack(mut data, 6, middle, 2)
     sock.pack(mut data, 24, start, 8)
-    if !linuxsys.copy(mut data, 40, lists, 0, lists.len) ||
+    if !linuxsys.copy(mut data, 40, settings, 0, settings.len) ||
+        !linuxsys.copy(mut data, 41 + settings.len, file, 0, file.len) ||
+        !linuxsys.copy(mut data, 40 + middle, lists, 0, lists.len) ||
         !linuxsys.copy(mut data, start, trusted, 0, trusted.len) { return failure("invalid TLS policy") }
     return success(freeze(data))
 }
 
+// True if a listener would serve with the revocation policy that is set now.
+// An older snapshot could admit a certificate that the program has revoked.
+fn policyCurrent(trust: Blob) -> bool {
+    id = linuxsys.osCellGet(61)
+    if trust.len == 0 || slotKind(id) != 8 { return true }
+    mode = 0
+    at = 0
+    stop = 0
+    if trust.len > 40 && trust[0] == 254 {
+        mode = trust[2]
+        at = 40 + trust[6] + trust[7] * 256
+        stop = sock.unpack(trust, 24)
+    }
+    if mode != slotGet(id, 0) { return false }
+    if mode == 0 { return true }
+    lists = slotBlob(id, 0)
+    if stop < at || stop - at != lists.len { return false }
+    for i in 0..lists.len { if trust[at + i] != lists[i] { return false } }
+    return true
+}
+
+// Read the CRL file of a snapshot again. Once a list expires, every
+// certificate of its issuer fails until reloadTLS installs a current one.
+fn policyRefresh(trust: Blob) -> Result<Blob> {
+    if trust.len <= 40 || trust[0] != 254 { return success(trust) }
+    stop = 40 + trust[6] + trust[7] * 256
+    at = 40
+    while at < stop && trust[at] != 0 { at = at + 1 }
+    if at + 1 >= stop { return success(trust) }
+    name = snapshot(trust, at + 1, stop - at - 1)?
+    file = bytesText(name)?
+    lists = crlBundle(file)?
+    start = sock.unpack(trust, 24)
+    fresh = heap(stop + lists.len + trust.len - start)
+    if !linuxsys.copy(mut fresh, 0, trust, 0, stop) || !linuxsys.copy(mut fresh, stop, lists, 0, lists.len) ||
+        !linuxsys.copy(mut fresh, stop + lists.len, trust, start, trust.len - start) {
+        return failure("invalid TLS policy")
+    }
+    sock.pack(mut fresh, 24, stop + lists.len, 8)
+    return success(freeze(fresh))
+}
 
 // Keep deadlines out of the long-lived trust snapshot used for session
 // equality. Only the per-attempt copy can stop the certificate downloader.

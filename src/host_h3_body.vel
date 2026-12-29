@@ -25,68 +25,119 @@ fn hqBody(id: u64) -> Result<Blob> {
     return success(freeze(part))
 }
 
-fn hqPiece(fd: u64, buf: u8[], offset: u64, count: u64, deadline: u64) -> bool {
-    if count > 65536 || offset > buf.len || count > buf.len - offset { return false }
-    prefix = bytes(4)
-    sock.pack(mut prefix, 0, count, 4)
-    if sock.send(fd, prefix, 0, 4, client.remaining(deadline)) != 4 { return false }
-    return count == 0 || sock.send(fd, buf, offset, count, client.remaining(deadline)) == count
+// A request body is parsed once, as its contiguous prefix grows. A caller
+// keeps these words from state[at] on:
+// 0 declared length (or all-ones), 1 body limit, 2 next unread offset,
+// 3 DATA bytes accepted, 4 DATA bytes left in the current frame,
+// 5 bytes left to skip in an unknown frame, 6 bytes not yet written of the
+// current piece with its prefix, 7 size of that piece, 8 one after trailers,
+// 9 one after the end marker, 10 one when no more input is wanted.
+fn hqFeedWords() -> u64 { return 11 }
+
+// Write as much of the current piece as the socket takes without waiting.
+// Return 0 when it is complete, 1 without room and 2 if the handler closed
+// its end. The same words resume a piece that was cut anywhere.
+fn hqPiece(fd: u64, buf: u8[], mut state: u64[], at: u64) -> u64 {
+    size = state[at + 7]
+    while state[at + 6] != 0 {
+        left = state[at + 6]
+        n = 0
+        if left > size {
+            prefix = bytes(4)
+            sock.pack(mut prefix, 0, size, 4)
+            n = sock.kWrite(fd, prefix, size + 4 - left, left - size)
+            if n <= left - size { left = left - n }
+        } else {
+            n = sock.kWrite(fd, buf, state[at + 2], left)
+            if n <= left {
+                state[at + 2] = state[at + 2] + n
+                left = left - n
+            }
+        }
+        if n == sock.error() - 1 { return 1 }
+        if n == 0 || n > size + 4 { return 2 }
+        state[at + 6] = left
+    }
+    return 0
 }
 
-// The available contiguous prefix grows monotonically from start to end.
-// State holds declared length (or ~0), body limit, next unread position,
-// delivered DATA bytes, pending DATA and extension lengths, terminal state
-// (0 active, 1 finished, 2 failed) and the number of parsed frame headers.
-fn hqFeed(fd: u64, buf: u8[], start: u64, end: u64, finished: bool, mut state: u64[]) -> bool {
-    if state.len < 8 || start > end || end > buf.len { return false }
-    if state[6] != 0 { return state[6] == 1 && finished && end == state[2] }
-    state[6] = 2
-    if state[0] != ~0 && state[0] > state[1] { return false }
-    if state[2] == 0 { state[2] = start }
-    if state[2] < start || state[2] > end || state[3] > state[1] ||
-        (state[0] != ~0 && state[3] > state[0]) { return false }
-    deadline = sock.now() + 5000
-    while state[2] < end {
-        at = state[2]
-        if state[4] != 0 {
-            count = state[4]
-            if count > end - at { count = end - at }
-            if count > 65536 { count = 65536 }
-            if !hqPiece(fd, buf, at, count, deadline) { return false }
-            state[2] = at + count
-            state[3] = state[3] + count
-            state[4] = state[4] - count
-        } else if state[5] != 0 {
-            skip = state[5]
-            if skip > end - at { skip = end - at }
-            state[2] = at + skip
-            state[5] = state[5] - skip
+// Check frames up to end and hand their DATA to the handler, or only count
+// it when fd is not a socket. Return 0 for more bytes, 1 to wait for room,
+// 2 if the handler wants no more, 3 when the body is complete and 4 with
+// trailers at the next offset. A status of 400 or 413 refuses this stream,
+// and the HTTP/3 errors 261 and 262 end the connection.
+fn hqFeed(fd: u64, buf: u8[], end: u64, finished: bool, mut state: u64[], at: u64) -> u64 {
+    if end > buf.len || state[at + 2] > end { return 262 }
+    while true {
+        pos = state[at + 2]
+        if state[at + 6] != 0 {
+            code = hqPiece(fd, buf, mut state, at)
+            if code != 0 { return code }
+        } else if state[at + 9] != 0 {
+            return 3
+        } else if pos == end {
+            if !finished { return 0 }
+            if state[at + 4] != 0 || state[at + 5] != 0 { return 262 } // H3_FRAME_ERROR
+            if state[at] != ~0 && state[at + 3] != state[at] { return 400 }
+            state[at + 9] = 1
+            state[at + 7] = 0
+            if fd != sock.error() { state[at + 6] = 4 }
+        } else if state[at + 4] != 0 {
+            count = state[at + 4]
+            if count > end - pos { count = end - pos }
+            if fd == sock.error() { state[at + 2] = pos + count }
+            else {
+                if count > 65536 { count = 65536 }
+                state[at + 7] = count
+                state[at + 6] = count + 4
+            }
+            state[at + 3] = state[at + 3] + count
+            state[at + 4] = state[at + 4] - count
+        } else if state[at + 5] != 0 {
+            skip = state[at + 5]
+            if skip > end - pos { skip = end - pos }
+            state[at + 2] = pos + skip
+            state[at + 5] = state[at + 5] - skip
         } else {
             // Commit neither varint until both are available. A split
             // frame header can be resumed from exactly the same position.
-            kind = h3.varint_field(buf, end, at)
-            length = h3.varint_field(buf, end, at + kind.size)
+            kind = h3.varint_field(buf, end, pos)
+            length = h3.varint_field(buf, end, pos + kind.size)
             if kind.size == 0 || length.size == 0 {
-                if finished { return false }
-                state[6] = 0
-                return true
+                if finished { return 262 }
+                return 0
             }
             if kind.value == 0 {
-                if length.value > state[1] - state[3] ||
-                    (state[0] != ~0 && length.value > state[0] - state[3]) { return false }
-                state[4] = length.value
-            } else {
-                if kind.value <= 9 || kind.value == 13 { return false }
-                state[5] = length.value
-            }
-            state[2] = at + kind.size + length.size
-            state[7] = state[7] + 1
+                if state[at + 8] != 0 { return 261 } // H3_FRAME_UNEXPECTED
+                if length.value > state[at + 1] - state[at + 3] { return 413 }
+                if state[at] != ~0 && length.value > state[at] - state[at + 3] { return 400 }
+                state[at + 4] = length.value
+            } else if kind.value == 1 {
+                if state[at + 8] != 0 { return 261 }
+                return 4
+            } else if kind.value <= 9 || kind.value == 13 {
+                return 261
+            } else { state[at + 5] = length.value }
+            state[at + 2] = pos + kind.size + length.size
         }
     }
-    if finished {
-        if state[4] != 0 || state[5] != 0 || (state[0] != ~0 && state[3] != state[0]) { return false }
-        if !hqPiece(fd, buf, end, 0, deadline) { return false }
-        state[6] = 1
-    } else { state[6] = 0 }
-    return true
+    return 0
+}
+
+// Copy the DATA bytes of a range that hqFeed has accepted.
+fn hqGather(buf: u8[], start: u64, end: u64, mut out: u8[]) -> bool {
+    size = 0
+    pos = start
+    while pos < end {
+        kind = h3.varint_field(buf, end, pos)
+        length = h3.varint_field(buf, end, pos + kind.size)
+        pos = pos + kind.size + length.size
+        if kind.size == 0 || length.size == 0 || length.value > end - pos { return false }
+        if kind.value == 0 {
+            if length.value > out.len - size || !linuxsys.copy(mut out, size, buf, pos, length.value) { return false }
+            size = size + length.value
+        }
+        pos = pos + length.value
+    }
+    return size == out.len
 }

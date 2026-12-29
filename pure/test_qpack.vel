@@ -56,6 +56,7 @@ fn main() {
     decoderCases()
     evictionCases()
     encoderCases()
+    limitCases()
     errorCases()
 
     fields = bytes(512)
@@ -308,6 +309,59 @@ fn encoderCases() {
     if skip.next != 0 || skip.out == 0 || qtable.count(private) != 0 { fail("indexed credentials") }
 }
 
+// Only a malformed QPACK section ends the connection. A field list beyond
+// the local limits or an invalid name refuses one request.
+fn limitCases() {
+    t = heap(qtable.size())
+    small = bytes(20)
+    out = bytes(400)
+    wide = [0,0,209, 80,12,'a','.','e','x','a','m','p','l','e','.','c','o']
+    if qpack.section(t, wide, 0, wide.len, mut small) != qpack.tooLarge() ||
+        qpack.section(t, wide, 0, wide.len, mut out) != 38 { fail("bounded field list") }
+    if qpack.decodeRange(wide, 0, wide.len, mut small) != 0 { fail("stateless field limit") }
+    // Huffman text can outgrow the output while its packed form still fits.
+    packed = [0,0, 80,133,24,198,49,140,99]
+    if qpack.section(t, packed, 0, packed.len, mut small) != qpack.tooLarge() ||
+        qpack.section(t, packed, 0, packed.len, mut out) != 21 { fail("Huffman growth") }
+    cut = [0,0, 80,5,'a']
+    padding = [0,0, 80,129,0]
+    if qpack.section(t, cut, 0, cut.len, mut out) != 0 ||
+        qpack.section(t, padding, 0, padding.len, mut out) != 0 { fail("malformed string") }
+    letter = [0,0,33,'A',0]
+    if qpack.section(t, letter, 0, letter.len, mut out) != qpack.invalidName() { fail("uppercase literal") }
+    none = [0,0]
+    if qpack.section(t, none, 0, 2, mut out) != qpack.noFields() || qpack.decodeRange(none, 0, 2, mut out) != 0 {
+        fail("empty section")
+    }
+    // A 300-byte name fits the table but not a request. It keeps its place
+    // and size there, also as the name of another entry.
+    long = heap(320)
+    long[0] = 63
+    long[1] = 225
+    long[2] = 31
+    long[3] = 95
+    long[4] = 141
+    long[5] = 2
+    for i in 6..306 { long[i] = 'n' }
+    long[306] = 1
+    long[307] = 'v'
+    long[308] = 128
+    long[309] = 2
+    long[310] = 'w'
+    long[311] = 'x'
+    if !qpack.instructions(mut t, long, 0, 312) || qtable.count(t) != 2 || qtable.cost(t) != 333 + 334 {
+        fail("long name in the table")
+    }
+    for kind in 0..2 {
+        use = [3,0,128 + kind]
+        if qpack.section(t, use, 0, 3, mut out) != qpack.tooLarge() { fail("long name in a request") }
+    }
+    // Giving up on a stream sends a cancellation instead of an ACK.
+    if qtable.pending(t) != 0 { fail("feedback for refused requests") }
+    h3.abandonSections(mut t, 3)
+    if qtable.pending(t) != 1 || t[64] != 76 { fail("Stream Cancellation") }
+}
+
 fn errorCases() {
     t = heap(qtable.size())
     huge = [63,226,31]
@@ -320,8 +374,13 @@ fn errorCases() {
     if qpack.instructions(mut t, literal, 0, 3) { fail("entry above current capacity") }
     overflow = [63,128,128,128,128,128,1]
     if qpack.instructions(mut t, overflow, 0, overflow.len) { fail("oversized prefixed integer") }
+    // An insertion alone does no harm. Only a request that uses the entry
+    // is malformed, and only by itself.
     upper = [63,189,1,65,'A',0]
-    if qpack.instructions(mut t, upper, 0, upper.len) { fail("uppercase dynamic entry") }
+    actual = bytes(16)
+    use = [2,0,128]
+    if !qpack.instructions(mut t, upper, 0, upper.len) || qtable.cost(t) != 33 ||
+        qpack.section(t, use, 0, use.len, mut actual) != qpack.invalidName() { fail("uppercase dynamic entry") }
     empty = heap(qtable.size())
     ack = [128]
     advance = [1]

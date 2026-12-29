@@ -2,6 +2,7 @@
 // checks published key material plus framing and state transitions. Pass 1
 // and pipe the same binary identity as the server for full TLS and QUIC tests.
 import tls
+import tls12
 import cert
 import sock
 import linuxsys
@@ -161,9 +162,50 @@ fn roundTrip(seed: u8[], der: u8[], dn: u64, alpn: string, pn: u64) {
     matching(client, server, true)
 }
 
+// What the transport no longer needs is erased, the application secrets for
+// KeyUpdate stay until the connection ends.
+fn retirement() {
+    state = heap(131072)
+    secret = bytes(32)
+    for i in 0..32 { secret[i] = i + 1 }
+    for i in 1..8 { if !tls.save(mut state, i, secret) { fail("save secret") } }
+    for i in 1032..1096 { state[tls.base() + i] = 7 }
+    for i in 0..5 {
+        state[tls.base()] = i
+        if tls.established(state) { fail("early phase established") }
+    }
+    state[tls.base()] = 7
+    if !tls.established(state) { fail("established") }
+    tls.settle(mut state)
+    zero = bytes(32)
+    for i in 1..8 {
+        if !tls.load(state, i, mut secret) { fail("load secret") }
+        kept = i >= 5
+        if kept == tls.equal(secret, 0, zero, 32) { fail("settled secret " + text(i)) }
+    }
+    for i in 1032..1096 { if state[tls.base() + i] != 0 { fail("resumption secrets kept") } }
+    if !tls.established(state) || !tls.update(mut state, true) { fail("KeyUpdate after settle") }
+    tls.wipe(mut state)
+    for i in tls.base() + 1..state.len { if state[i] != 0 { fail("wiped state") } }
+    if tls.established(state) || tls.secret(state, true, true, mut secret) ||
+        tls.update(mut state, true) { fail("wiped state still usable") }
+}
+
+// A quiet connection belongs to the application. Only work that the peer has
+// left unfinished has a limit of its own.
+fn relayLimits() {
+    if tls12.abandoned(30001, false) || tls12.abandoned(86400000, false) ||
+        tls12.abandoned(2147483647, false) || !tls12.abandoned(2147483648, false) { fail("quiet limit") }
+    if tls12.abandoned(30001, true) || tls12.abandoned(300000, true) ||
+        !tls12.abandoned(300001, true) { fail("partial record limit") }
+    if tls12.interval(0) != 4 || tls12.interval(29999) != 4 || tls12.interval(30000) != 50 { fail("poll slice") }
+}
+
 fn main() {
     keySchedule()
     profile()
+    retirement()
+    relayLimits()
     if sock.argNumber(1, 0) == 1 {
         seed = bytes(32)
         der = heap(16384)

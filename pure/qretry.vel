@@ -17,17 +17,27 @@ fn same(a: u8[], i: u64, b: u8[], j: u64, n: u64) -> bool {
     return diff == 0
 }
 
+// A listener answers floods with Retry, so this path has to be cheap. The
+// RFC fixes the AES-128-GCM key K = be0c690b9f66575a1d766b54e368c84e and
+// nonce 461599d35d632bf2239825bb. Both AES results are therefore public
+// constants: hash is E(K, 0) and mask is E(K, nonce || 00000001).
 fn tag(original: u8[], dn: u64, packet: u8[], n: u64, mut out: u8[]) -> bool {
-    if dn > 20 || dn > original.len || n > packet.len || n > 1350 { return false }
-    key = bytes(16)
-    nonce = bytes(12)
+    if dn > 20 || dn > original.len || n > packet.len || n > 1350 || out.len < 16 { return false }
+    hash = bytes(16)
+    mask = bytes(16)
     pseudo = bytes(1371)
-    empty = bytes(1)
     pseudo[0] = dn
-    return qpacket.fromHex("be0c690b9f66575a1d766b54e368c84e", mut key) &&
-        qpacket.fromHex("461599d35d632bf2239825bb", mut nonce) &&
-        linuxsys.copy(mut pseudo, 1, original, 0, dn) && linuxsys.copy(mut pseudo, 1 + dn, packet, 0, n) &&
-        gcm.seal(key, nonce, pseudo, 1 + dn + n, empty, 0, mut out)
+    if !qpacket.fromHex("72956a454ffaff5485a13a1244d01d47", mut hash) ||
+        !qpacket.fromHex("555e4b7493556eeaaf75d35bd7fba5d8", mut mask) ||
+        !linuxsys.copy(mut pseudo, 1, original, 0, dn) ||
+        !linuxsys.copy(mut pseudo, 1 + dn, packet, 0, n) { return false }
+    state = array(4)
+    state[2] = gcm.load64(hash, 0)
+    state[3] = gcm.load64(hash, 8)
+    gcm.absorbAll(mut state, pseudo, 1 + dn + n)
+    gcm.absorbLengths(mut state, 1 + dn + n, 0)
+    gcm.writeTag(state, mask, mut out, 0)
+    return true
 }
 
 // Token layout: eight-byte monotonic timestamp, original destination CID
@@ -45,9 +55,11 @@ fn authenticate(secret: u8[], peer: u8[], retry: u8[], source: u8[], sn: u64,
         hkdf.hmac(secret, 32, message, 58 + peer.len, mut out)
 }
 
-// 0 drop, 1 accept, otherwise the size of one bounded Retry response.
-// Validate the address before allocating any connection or worker state.
-fn admit(secret: u8[], peer: u8[], data: u8[], n: u64, mut out: u8[]) -> u64 {
+// 0 drop, 1 accept an address nobody has proven, 2 accept a valid token,
+// otherwise the size of one bounded Retry response. A token is checked
+// whenever the Initial carries one. Without a token, required decides
+// between a connection now and a Retry that costs the listener no state.
+fn admit(secret: u8[], required: bool, peer: u8[], data: u8[], n: u64, mut out: u8[]) -> u64 {
     if n < 1200 || n > 1350 || data.len < n || (data[0] & 240) != 192 ||
         data[1] != 0 || data[2] != 0 || data[3] != 0 || data[4] != 1 { return 0 }
     dn = data[5]
@@ -60,10 +72,7 @@ fn admit(secret: u8[], peer: u8[], data: u8[], n: u64, mut out: u8[]) -> u64 {
     if field.size == 0 || field.value > n - pos { return 0 }
     length = h3.varint_field(data, n, pos + field.value)
     if length.size == 0 || length.value < 20 || length.value > n - pos - field.value - length.size { return 0 }
-    if secret.len == 0 {
-        if field.value == 0 { return 1 }
-        return 0
-    }
+    if field.value == 0 && !required { return 1 }
     if secret.len != 32 { return 0 }
     original = bytes(20)
     source = bytes(20)
@@ -79,7 +88,7 @@ fn admit(secret: u8[], peer: u8[], data: u8[], n: u64, mut out: u8[]) -> u64 {
         issued = sock.unpack(token, 0)
         now = sock.now()
         if now < issued || now - issued > 10000 { return 0 }
-        return 1
+        return 2
     }
     if out.len < 96 || !linuxsys.copy(mut original, 0, data, 6, dn) ||
         linuxsys.osRandom(mut retry, 0) != retry.len || (dn == 8 && same(original, 0, retry, 0, 8)) { return 0 }
@@ -104,7 +113,8 @@ fn admit(secret: u8[], peer: u8[], data: u8[], n: u64, mut out: u8[]) -> u64 {
 }
 
 // 3584..3589 hold token length, Retry CID length and its bytes. The
-// token occupies 3589..3717. Word 3720 records pre-fork validation.
+// token occupies 3589..3717. Word 3720 records that this connection's own
+// first Initial carried a token that admit accepted.
 // 3721..3733 hold fresh Initial write/read keys for retransmission.
 fn remember(mut io: u64[], data: u8[], start: u64, dn: u64, pos: u64, n: u64) -> bool {
     if io.len < 3840 || dn > 20 || start > data.len || dn > data.len - start ||

@@ -1,4 +1,5 @@
 import gcm
+import sha256
 
 // Known answers from McGrew and Viega, "The Galois/Counter Mode of Operation
 // (GCM)", test cases 1 to 4 (AES-128, 96-bit IV), the vectors that accompany
@@ -81,6 +82,46 @@ fn main() {
     feffeKeyCases()
     lengthLimits()
     longestInputs()
+    everyLength()
+}
+
+// Every text length from 0 to 640 bytes, each with another key, nonce and
+// AAD length. digest is SHA-256 over the previous digest and the sealed
+// message. The expected end of the chain was computed with OpenSSL 3.
+fn everyLength() {
+    key = bytes(16)
+    nonce = bytes(12)
+    aad = bytes(41)
+    plain = heap(640)
+    sealed = heap(656)
+    back = heap(640)
+    chain = heap(688)
+    digest = bytes(32)
+    for n in 0..641 {
+        an = n * 13 % 41
+        for i in 0..16 { key[i] = (n * 7 + i) & 255 }
+        for i in 0..12 { nonce[i] = (n * 3 + i * 5) & 255 }
+        for i in 0..an { aad[i] = (n + i * 11) & 255 }
+        for i in 0..n { plain[i] = (i * 31 + n) & 255 }
+        if !gcm.seal(key, nonce, aad, an, plain, n, mut sealed) { fail("seal of a short length") }
+        filled(mut back, 170)
+        if !gcm.open(key, nonce, aad, an, sealed, n + 16, mut back) || !same(back, 0, plain, n) ||
+            !untouched(back, n, 170) {
+            fail("round trip of a short length")
+        }
+        sealed[n * 7 % (n + 16)] = sealed[n * 7 % (n + 16)] ^ 16
+        filled(mut back, 170)
+        if gcm.open(key, nonce, aad, an, sealed, n + 16, mut back) || !untouched(back, 0, 170) {
+            fail("changed message of a short length")
+        }
+        sealed[n * 7 % (n + 16)] = sealed[n * 7 % (n + 16)] ^ 16
+        for i in 0..32 { chain[i] = digest[i] }
+        for i in 0..n + 16 { chain[32 + i] = sealed[i] }
+        if !sha256.hash(chain, n + 48, mut digest) { fail("chain digest") }
+    }
+    expected = bytes(32)
+    put(mut expected, 0, "035cdf7b8c91456cc5e9867dbd7b56b85c304dac029f9b4a6902d3a92d06f404")
+    if !same(digest, 0, expected, 32) { fail("sealed lengths 0 to 640") }
 }
 
 // Test cases 1 and 2: zero key, zero IV and no AAD.

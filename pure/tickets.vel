@@ -59,8 +59,10 @@ fn setAge(mut cache: u8[], now: u64, lifetime: u64) {
 
 fn derive(secret: u8[], nonce: u8[], n: u64, mut cache: u8[]) -> bool {
     psk = bytes(32)
-    return hkdf.label(secret, "resumption", nonce, n, mut psk, 32) &&
+    ok = hkdf.label(secret, "resumption", nonce, n, mut psk, 32) &&
         linuxsys.copy(mut cache, 258, psk, 0, 32)
+    hkdf.wipe(mut psk)
+    return ok
 }
 
 fn nameHash(ch: u8[], n: u64, mut out: u8[]) -> bool {
@@ -167,20 +169,26 @@ fn binder(psk: u8[], ch: u8[], truncated: u64, mut out: u8[]) -> bool {
     binderKey = bytes(32)
     finishedKey = bytes(32)
     digest = bytes(32)
-    return hkdf.hmac(zero, 32, psk, 32, mut early) && sha256.hash(zero, 0, mut emptyHash) &&
+    ok = hkdf.hmac(zero, 32, psk, 32, mut early) && sha256.hash(zero, 0, mut emptyHash) &&
         hkdf.label(early, "res binder", emptyHash, 32, mut binderKey, 32) &&
         hkdf.label(binderKey, "finished", zero, 0, mut finishedKey, 32) &&
         sha256.hash(ch, truncated, mut digest) &&
         hkdf.hmac(finishedKey, 32, digest, 32, mut out)
+    hkdf.wipe(mut early)
+    hkdf.wipe(mut binderKey)
+    hkdf.wipe(mut finishedKey)
+    return ok
 }
 
 fn traffic(psk: u8[], ch: u8[], n: u64, mut secret: u8[]) -> bool {
     zero = bytes(32)
     early = bytes(32)
     digest = bytes(32)
-    return hkdf.hmac(zero, 32, psk, 32, mut early) &&
+    ok = hkdf.hmac(zero, 32, psk, 32, mut early) &&
         sha256.hash(ch, n, mut digest) &&
         hkdf.label(early, "c e traffic", digest, 32, mut secret, 32)
+    hkdf.wipe(mut early)
+    return ok
 }
 
 fn offer(cache: u8[], mut ch: u8[], n: u64, mut psk: u8[]) -> u64 {
@@ -222,6 +230,7 @@ fn check(cache: u8[], ch: u8[], n: u64, mut psk: u8[]) -> u64 {
     tag = bytes(32)
     if !linuxsys.copy(mut psk, 0, cache, 258, 32) || !binder(psk, ch, n - 35, mut tag) { return 2 }
     for i in 0..32 { diff = diff | (tag[i] ^ ch[n - 32 + i]) }
+    hkdf.wipe(mut tag)
     if diff != 0 { return 2 }
     return 1
 }

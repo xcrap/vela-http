@@ -1,17 +1,16 @@
 // Public server settings: quicRetry
 
-// Opt in before serving. A new random key binds each token to this
-// listener, the UDP peer, the original destination and the Retry CID.
+// Opt in before serving to ask every new peer for a token. Otherwise the
+// listener asks only while several unproven peers are connecting. Blob 2
+// holds the listener's token key and blob 3 is set when Retry is required.
 fn quicRetry(server: string, enabled: bool) -> Result {
     s = hsListener(server)
     if s == 0 { return failure(hsClosed()) }
     if slotGet(s, 2) != 0 { return failure("configure HTTP before accepting requests") }
     if !hostIsTLS(s) { return failure("QUIC Retry requires a TLS listener") }
-    if enabled {
-        secret = bytes(32)
-        if linuxsys.osRandom(mut secret, 0) != secret.len { return failure("QUIC Retry entropy unavailable") }
-        slotSave(s, 2, secret)
-    } else { slotPut(s, 2, "") }
+    policy = ""
+    if enabled { policy = "1" }
+    slotPut(s, 3, policy)
     return success("")
 }
 
@@ -24,7 +23,7 @@ fn hostQuicFD(s: u64) -> u64 {
 }
 
 fn hostQuicClose(s: u64) {
-    while hqPeers(s) != 0 { hqRemove(s, hqPeers(s), true) }
+    while hqPeers(s) != 0 { hqRemove(s, hqPeers(s)) }
     sock.close(hostQuicFD(s))
     slotPut(s, 9, "")
 }
@@ -42,19 +41,39 @@ fn hostQuicBind(s: u64, ipv6: bool) -> bool {
         sock.close(fd)
         return false
     }
+    // Always hold a token key, so that Retry can start at any moment. It
+    // binds a token to this listener, the UDP peer, the original
+    // destination and the Retry CID.
+    secret = bytes(32)
+    if linuxsys.osRandom(mut secret, 0) != secret.len {
+        sock.close(fd)
+        return false
+    }
     slotSave(s, 0, addr)
+    slotSave(s, 2, secret)
     slotPut(s, 9, text(fd))
     return true
 }
 
-fn hostH3Serve(s: u64, fd: u64, peer: u8[], pool: u8[], initial: u8[], n: u64, handle: fn(string) -> Result) -> u64 {
+fn hostH3Serve(s: u64, fd: u64, peer: u8[], pool: u8[], initial: u8[], n: u64, proven: bool,
+    handle: fn(string) -> Result) -> u64 {
     io = array(4608)
+    state = heap(131072)
+    key = bytes(44)
+    calls = hqConnect(s, fd, peer, pool, initial, n, proven, mut io, mut state, mut key, handle)
+    // A handshake that failed leaves secrets as well.
+    rest = bytes(1)
+    hqErase(mut io, mut state, mut key, mut rest)
+    return calls
+}
+
+fn hqConnect(s: u64, fd: u64, peer: u8[], pool: u8[], initial: u8[], n: u64, proven: bool,
+    mut io: u64[], mut state: u8[], mut key: u8[], handle: fn(string) -> Result) -> u64 {
     ids = bytes(60)
     data = heap(23000)
-    state = heap(131072)
     if !quic.listener(mut io, mut ids, pool, peer) { return 0 }
-    retry = slotBlob(s, 2)
-    if retry.len != 0 { io[3720] = 1 }
+    // Only a peer that used a token may see the Retry transport parameters.
+    if proven { io[3720] = 1 }
     if !linuxsys.copy(mut data, 0, initial, 0, n) { return 0 }
     capacity = slotGet(s, 4)
     if capacity > 16777216 { capacity = 16777216 }
@@ -78,13 +97,15 @@ fn hostH3Serve(s: u64, fd: u64, peer: u8[], pool: u8[], initial: u8[], n: u64, h
     if store.len >= 16 && issuer.len == 0 { enabled = s }
     if quic.serverHandshakeEarly(fd, mut io, mut ids, mut data, mut state, seed, der, der.len,
         issuer, mut authenticated, enabled, hqTakeTicket, hqPublishTicket) != 0 { return 0 }
-    key = bytes(44)
+    // The client answered with its Finished message. Release its place
+    // among the connecting peers.
+    if !hqNotify(s, 3) { return 0 }
     if !quic.keys(state, io, ids, 2, true, mut key) || !quic.sendControls(fd, mut io, ids, key) { return 0 }
     hsCount(s, 11)
     slotPut(s, 3, hsPeerName(peer))
     slotPut(s, 4, "")
     if issuer.len != 0 { slotAppend(s, 4, authenticated, 3, tls.length(authenticated, 0)) }
-    return hqDrive(s, fd, mut io, mut ids, mut data, state, key, handle)
+    return hqDrive(s, fd, mut io, mut ids, mut data, mut state, mut key, handle)
 }
 
 // The supervisor owns the UDP listener. Each child authenticates its own
@@ -94,13 +115,34 @@ fn hqPeers(s: u64) -> u64 {
     return slotID(slotText(s, 11), "", 22)
 }
 
+// Listener word 13 counts admitted TCP requests and QUIC peers together.
+// QUIC peers never use the TCP request budget, because anyone can start
+// one with a single datagram from a forged address.
+fn hqLoad(s: u64) -> u64 { return slotGet(s, 13) - hqCount(s, false) }
+
+// Work that a shutdown waits for. A peer still connecting has no requests.
+fn hqLive(s: u64) -> u64 { return slotGet(s, 13) + slotGet(s, 38) - hqCount(s, true) }
+
+fn hqCount(s: u64, connecting: bool) -> u64 {
+    count = 0
+    id = hqPeers(s)
+    while id != 0 {
+        if !connecting || slotGet(id, 6) == 0 { count = count + 1 }
+        id = slotGet(id, 11)
+    }
+    return count
+}
+
 // A QUIC peer owns the connection but only the listener may admit a
 // handler. The grant travels over a separate local descriptor, so a UDP
 // packet can never act as a grant. Peer words 2..4 hold the reply socket,
 // outstanding reservations and a pending request for one reservation.
+// Words 5..7 hold an address proven by a token, a finished handshake and
+// the start time.
 fn hqGrant(s: u64) {
     id = hqPeers(s)
     while id != 0 {
+        if slotGet(s, 25) != 0 { hqDismiss(id, 3) }
         if slotGet(id, 4) != 0 {
             limit = slotGet(s, 24)
             closing = slotGet(s, 25) != 0 || (limit != 0 && slotGet(s, 12) >= limit)
@@ -149,14 +191,50 @@ fn hqPermit(s: u64, base: u64) -> u64 {
     // A lookup can time out before the supervisor replies. Discard its
     // delayed datagram without consuming the pending handler reservation.
     answer = bytes(512)
-    n = sock.kRead(hqReplyFD(s), mut answer, 0, answer.len)
+    n = hqAnswer(s, mut answer)
     if n == sock.error() - 1 || n == 512 || (n == 1 && answer[0] == 0) { return 0 }
     slotSet(s, 31, 0)
     if n != 1 || answer[0] != 1 { return 2 }
     return 1
 }
 
-fn hqRemove(s: u64, id: u64, cancel: bool) {
+// Ask a connected peer process to end as soon as it is idle, which it does
+// with GOAWAY. The reason is 3 for a shutdown and 4 when others need its
+// place. After a 4 it still waits for a first request. Peer word 8 keeps the
+// reason, so that each is sent once.
+fn hqDismiss(id: u64, reason: u64) -> bool {
+    if slotGet(id, 6) == 0 || slotGet(id, 8) == reason { return false }
+    notice = bytes(1)
+    notice[0] = reason
+    if sock.kWrite(slotGet(id, 2), notice, 0, 1) != 1 { return false }
+    slotSet(id, 8, reason)
+    return true
+}
+
+// Read one answer of the supervisor. A notice from hqDismiss can arrive
+// before the answer to a request. Word 26 of the listener, which only the
+// supervisor needs for a deadline, keeps it in a peer process.
+fn hqAnswer(s: u64, mut answer: u8[]) -> u64 {
+    n = sock.kRead(hqReplyFD(s), mut answer, 0, answer.len)
+    if n == 1 && (answer[0] == 3 || answer[0] == 4) {
+        slotSet(s, 26, answer[0])
+        return sock.error() - 1
+    }
+    return n
+}
+
+// The reason to leave once idle, or 0.
+fn hqLeaving(s: u64) -> u64 {
+    if slotGet(s, 26) != 3 && slotGet(s, 31) == 0 {
+        answer = bytes(512)
+        hqAnswer(s, mut answer)
+    }
+    return slotGet(s, 26)
+}
+
+// The report is the last thing a peer process sends, so killing it loses
+// nothing. The wait then depends only on the kernel, never on the peer.
+fn hqRemove(s: u64, id: u64) {
     prev = slotGet(id, 10)
     next = slotGet(id, 11)
     if prev == 0 { slotPut(s, 11, text(next)) }
@@ -166,7 +244,7 @@ fn hqRemove(s: u64, id: u64, cancel: bool) {
     sock.close(slotGet(id, 2))
     slotSet(s, 29, slotGet(s, 29) - slotGet(id, 3))
     pid = slotGet(id, 1)
-    if cancel { linuxsys.osKill(pid, 9) }
+    linuxsys.osKill(pid, 9)
     status = bytes(4)
     result = linuxsys.osWait(pid, mut status)
     while result == 0 - 4 { result = linuxsys.osWait(pid, mut status) }
@@ -174,7 +252,7 @@ fn hqRemove(s: u64, id: u64, cancel: bool) {
     slotFree(id)
 }
 
-fn hqSpawn(s: u64, peer: u8[], initial: u8[], n: u64, handle: fn(string) -> Result) {
+fn hqSpawn(s: u64, peer: u8[], initial: u8[], n: u64, proven: bool, handle: fn(string) -> Result) {
     if n < 1200 || initial[5] < 8 || initial[5] > 20 { return }
     original = heap(initial[5])
     source = heap(initial[6 + initial[5]])
@@ -215,7 +293,7 @@ fn hqSpawn(s: u64, peer: u8[], initial: u8[], n: u64, handle: fn(string) -> Resu
             slotPut(s, 1, text(answer))
             slotPut(s, 9, text(remote))
             slotPut(s, 11, "")
-            report[0] = hostH3Serve(s, remote, peer, pool, initial, n, handle)
+            report[0] = hostH3Serve(s, remote, peer, pool, initial, n, proven, handle)
             report[1] = slotGet(s, 28)
         }
         sock.send(remote, report, 0, 2, 1000)
@@ -238,6 +316,8 @@ fn hqSpawn(s: u64, peer: u8[], initial: u8[], n: u64, handle: fn(string) -> Resu
     slotSet(id, 0, local)
     slotSet(id, 1, pid)
     slotSet(id, 2, grant)
+    if proven { slotSet(id, 5, 1) }
+    slotSet(id, 7, sock.now())
     slotSave(id, 0, peer)
     slotSave(id, 1, pool)
     slotSave(id, 2, original)
@@ -268,6 +348,65 @@ fn hqRoute(id: u64, data: u8[], n: u64, addr: u8[]) -> bool {
     return data[5] == original.len && n >= 6 + original.len && tls.equal(data, 6, original, original.len)
 }
 
+// A proven address belongs to its sender. Treat an IPv6 /64 as one host.
+fn hqSameHost(a: u8[], b: u8[]) -> bool {
+    if a.len == 16 && b.len == 16 { return quic.same(a, 4, b, 4, 4) }
+    return a.len == 28 && b.len == 28 && quic.same(a, 8, b, 8, 8)
+}
+
+// Anyone can forge the source of an Initial, so at most four peers may
+// connect without a token. Beyond that, and whenever the table is full, a
+// new peer first has to return a Retry token. In a full table it replaces
+// the oldest peer still connecting, but only one that had a second to
+// finish, or three if this host is itself connecting. One host can then
+// neither hold the table nor start processes at will. A peer that finished
+// its handshake is never replaced, only asked to leave once it is idle.
+fn hqAdmit(s: u64, fd: u64, addr: u8[], data: u8[], n: u64, handle: fn(string) -> Result) {
+    now = sock.now()
+    count = 0
+    unproven = 0
+    oldest = 0
+    idle = 0
+    known = false
+    id = hqPeers(s)
+    while id != 0 {
+        next = slotGet(id, 11)
+        // A peer process gives up on its handshake after ten seconds. Do
+        // not depend on that if it is stuck.
+        if slotGet(id, 6) == 0 && now - slotGet(id, 7) > 12000 { hqRemove(s, id) }
+        else {
+            count = count + 1
+            if slotGet(id, 6) == 0 {
+                oldest = id
+                peer = slotBlob(id, 0)
+                if slotGet(id, 5) == 0 { unproven = unproven + 1 }
+                else if hqSameHost(peer, addr) { known = true }
+            } else if slotGet(id, 3) == 0 && slotGet(id, 4) == 0 && slotGet(id, 8) == 0 { idle = id }
+        }
+        id = next
+    }
+    full = count >= 32 || count + slotGet(s, 10) >= slotGet(s, 6)
+    required = full || unproven >= 4 || slotText(s, 3) != ""
+    secret = slotBlob(s, 2)
+    reply = bytes(96)
+    decision = quic.admit(secret, required, addr, data, n, mut reply)
+    if decision > 2 { linuxsys.osSendTo(fd, reply, decision, addr) }
+    if decision == 0 || decision > 2 { return }
+    if full && oldest == 0 {
+        // Let the oldest connection without a request go. The client sends
+        // its Initial again and finds a place then.
+        if idle != 0 { hqDismiss(idle, 4) }
+        return
+    }
+    if full {
+        patience = 1000
+        if known { patience = 3000 }
+        if now - slotGet(oldest, 7) < patience { return }
+        hqRemove(s, oldest)
+    }
+    hqSpawn(s, addr, data, n, decision == 2, handle)
+}
+
 fn hostQuicDispatch(s: u64, fd: u64, handle: fn(string) -> Result) -> Result<u64> {
     outgoing = slotID(slotText(s, 10), "", 22)
     data = bytes(1379)
@@ -284,6 +423,7 @@ fn hostQuicDispatch(s: u64, fd: u64, handle: fn(string) -> Result) -> Result<u64
             }
             if n == 3 {
                 if data[0] == 1 { slotSet(outgoing, 4, 1) }
+                if data[0] == 3 { slotSet(outgoing, 6, 1) }
                 if data[0] == 2 && slotGet(outgoing, 3) > 0 {
                     slotSet(outgoing, 3, slotGet(outgoing, 3) - 1)
                     slotSet(s, 29, slotGet(s, 29) - 1)
@@ -292,12 +432,12 @@ fn hostQuicDispatch(s: u64, fd: u64, handle: fn(string) -> Result) -> Result<u64
                 return success(0)
             }
             if n == 2 {
-                hqRemove(s, outgoing, false)
+                hqRemove(s, outgoing)
                 if data[1] != 0 { hsApplyFlags(s, data[1]) }
                 return success(0)
             }
             if n < 21 + peer.len || n > 1350 + peer.len {
-                hqRemove(s, outgoing, true)
+                hqRemove(s, outgoing)
                 return success(0)
             }
             length = n - peer.len
@@ -309,28 +449,29 @@ fn hostQuicDispatch(s: u64, fd: u64, handle: fn(string) -> Result) -> Result<u64
     }
     local = slotBlob(s, 0)
     addr = heap(local.len)
-    n = linuxsys.osRecvFrom(fd, mut data, mut addr)
-    if n == 0 || n > 1350 { return success(0) }
-    count = 0
+    // Read a bounded batch in each supervisor pass. One datagram per pass
+    // would let a flood fill the socket buffer and crowd out live peers.
+    for i in 0..32 {
+        n = linuxsys.osRecvFrom(fd, mut data, mut addr)
+        if n > data.len { return success(0) }
+        if n != 0 && n <= 1350 { hqReceive(s, fd, addr, mut data, n, handle) }
+    }
+    return success(0)
+}
+
+fn hqReceive(s: u64, fd: u64, addr: u8[], mut data: u8[], n: u64, handle: fn(string) -> Result) {
     id = hqPeers(s)
     while id != 0 {
         if hqRoute(id, data, n, addr) {
             if linuxsys.copy(mut data, n, addr, 0, addr.len) {
                 sock.kWrite(slotGet(id, 0), data, 0, n + addr.len)
             }
-            return success(0)
+            return
         }
         id = slotGet(id, 11)
-        count = count + 1
     }
-    if count < 32 && count + slotGet(s, 10) < slotGet(s, 6) &&
-        slotGet(s, 25) == 0 && n >= 1200 && (data[0] & 240) == 192 &&
+    if slotGet(s, 25) == 0 && n >= 1200 && (data[0] & 240) == 192 &&
         data[1] == 0 && data[2] == 0 && data[3] == 0 && data[4] == 1 {
-        secret = slotBlob(s, 2)
-        reply = bytes(96)
-        decision = quic.admit(secret, addr, data, n, mut reply)
-        if decision == 1 { hqSpawn(s, addr, data, n, handle) }
-        else if decision > 1 { linuxsys.osSendTo(fd, reply, decision, addr) }
+        hqAdmit(s, fd, addr, data, n, handle)
     }
-    return success(0)
 }

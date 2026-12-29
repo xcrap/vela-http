@@ -49,17 +49,18 @@ fn hash(input: u8[], n: u64, mut out: u8[]) -> bool {
         word = state[i / 4]
         out[i] = (word >> ((3 - (i % 4)) * 8)) & 255
     }
+
+    // The message may be a key or a secret derived from one.
+    for i in 0..64 { w[i] = 0 }
+    for i in 0..8 { state[i] = 0 }
+    for i in 0..128 { tail[i] = 0 }
     return true
 }
 
-// Rotate a 32-bit word held in a u64 right by n, 1 <= n <= 31.
-fn rotr(x: u64, n: u64) -> u64 {
-    v = x & 4_294_967_295
-    return ((v >> n) | (v << (32 - n))) & 4_294_967_295
-}
-
 // One compression of the 64 bytes of data starting at offset at.
-// w is a 64-word scratch schedule reused across blocks.
+// w is a 64-word scratch schedule reused across blocks. A 32-bit word
+// repeated in the upper half rotates with one shift. Only the low 32 bits
+// of a sum are kept, so bits above them need no mask before that.
 fn compress(data: u8[], at: u64, k: u64[], mut state: u64[], mut w: u64[]) {
     mask = 4_294_967_295
     for t in 0..16 {
@@ -69,8 +70,10 @@ fn compress(data: u8[], at: u64, k: u64[], mut state: u64[], mut w: u64[]) {
     for t in 16..64 {
         x = w[t - 15]
         y = w[t - 2]
-        s0 = rotr(x, 7) ^ rotr(x, 18) ^ (x >> 3)
-        s1 = rotr(y, 17) ^ rotr(y, 19) ^ (y >> 10)
+        xx = x | (x << 32)
+        yy = y | (y << 32)
+        s0 = (xx >> 7) ^ (xx >> 18) ^ (x >> 3)
+        s1 = (yy >> 17) ^ (yy >> 19) ^ (y >> 10)
         w[t] = (w[t - 16] + s0 + w[t - 7] + s1) & mask
     }
 
@@ -83,12 +86,13 @@ fn compress(data: u8[], at: u64, k: u64[], mut state: u64[], mut w: u64[]) {
     g = state[6]
     h = state[7]
     for t in 0..64 {
-        s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)
-        ch = (e & f) ^ ((e ^ mask) & g)
-        t1 = (h + s1 + ch + k[t] + w[t]) & mask
-        s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)
-        maj = (a & b) ^ (a & c) ^ (b & c)
-        t2 = (s0 + maj) & mask
+        ee = e | (e << 32)
+        s1 = (ee >> 6) ^ (ee >> 11) ^ (ee >> 25)
+        ch = g ^ (e & (f ^ g))
+        t1 = h + s1 + ch + k[t] + w[t]
+        aa = a | (a << 32)
+        s0 = (aa >> 2) ^ (aa >> 13) ^ (aa >> 22)
+        maj = (a & b) | (c & (a | b))
         h = g
         g = f
         f = e
@@ -96,7 +100,7 @@ fn compress(data: u8[], at: u64, k: u64[], mut state: u64[], mut w: u64[]) {
         d = c
         c = b
         b = a
-        a = (t1 + t2) & mask
+        a = (t1 + s0 + maj) & mask
     }
     state[0] = (state[0] + a) & mask
     state[1] = (state[1] + b) & mask
@@ -109,34 +113,81 @@ fn compress(data: u8[], at: u64, k: u64[], mut state: u64[], mut w: u64[]) {
 }
 
 // FIPS 180-4 section 4.2.2 round constants K and section 5.3.3 initial
-// hash value H(0), written as eight hexadecimal words per line.
+// hash value H(0).
 fn constants(mut k: u64[], mut state: u64[]) -> bool {
     if k.len < 64 || state.len < 8 { return false }
-    if !words("428a2f9871374491b5c0fbcfe9b5dba53956c25b59f111f1923f82a4ab1c5ed5", mut k, 0) { return false }
-    if !words("d807aa9812835b01243185be550c7dc372be5d7480deb1fe9bdc06a7c19bf174", mut k, 8) { return false }
-    if !words("e49b69c1efbe47860fc19dc6240ca1cc2de92c6f4a7484aa5cb0a9dc76f988da", mut k, 16) { return false }
-    if !words("983e5152a831c66db00327c8bf597fc7c6e00bf3d5a7914706ca635114292967", mut k, 24) { return false }
-    if !words("27b70a852e1b21384d2c6dfc53380d13650a7354766a0abb81c2c92e92722c85", mut k, 32) { return false }
-    if !words("a2bfe8a1a81a664bc24b8b70c76c51a3d192e819d6990624f40e3585106aa070", mut k, 40) { return false }
-    if !words("19a4c1161e376c082748774c34b0bcb5391c0cb34ed8aa4a5b9cca4f682e6ff3", mut k, 48) { return false }
-    if !words("748f82ee78a5636f84c878148cc7020890befffaa4506cebbef9a3f7c67178f2", mut k, 56) { return false }
-    return words("6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19", mut state, 0)
-}
-
-// Parse groups of eight lowercase hex digits into consecutive words of out
-// starting at index at.
-fn words(text: string, mut out: u64[], at: u64) -> bool {
-    if text.len % 8 != 0 || at > out.len || text.len / 8 > out.len - at { return false }
-    count = text.len / 8
-    for i in 0..count {
-        value = 0
-        for j in 0..8 {
-            digit = hexDigit(text[i * 8 + j])
-            if digit > 15 { return false }
-            value = (value << 4) | digit
-        }
-        out[at + i] = value
-    }
+    k[0] = 0x428a2f98
+    k[1] = 0x71374491
+    k[2] = 0xb5c0fbcf
+    k[3] = 0xe9b5dba5
+    k[4] = 0x3956c25b
+    k[5] = 0x59f111f1
+    k[6] = 0x923f82a4
+    k[7] = 0xab1c5ed5
+    k[8] = 0xd807aa98
+    k[9] = 0x12835b01
+    k[10] = 0x243185be
+    k[11] = 0x550c7dc3
+    k[12] = 0x72be5d74
+    k[13] = 0x80deb1fe
+    k[14] = 0x9bdc06a7
+    k[15] = 0xc19bf174
+    k[16] = 0xe49b69c1
+    k[17] = 0xefbe4786
+    k[18] = 0x0fc19dc6
+    k[19] = 0x240ca1cc
+    k[20] = 0x2de92c6f
+    k[21] = 0x4a7484aa
+    k[22] = 0x5cb0a9dc
+    k[23] = 0x76f988da
+    k[24] = 0x983e5152
+    k[25] = 0xa831c66d
+    k[26] = 0xb00327c8
+    k[27] = 0xbf597fc7
+    k[28] = 0xc6e00bf3
+    k[29] = 0xd5a79147
+    k[30] = 0x06ca6351
+    k[31] = 0x14292967
+    k[32] = 0x27b70a85
+    k[33] = 0x2e1b2138
+    k[34] = 0x4d2c6dfc
+    k[35] = 0x53380d13
+    k[36] = 0x650a7354
+    k[37] = 0x766a0abb
+    k[38] = 0x81c2c92e
+    k[39] = 0x92722c85
+    k[40] = 0xa2bfe8a1
+    k[41] = 0xa81a664b
+    k[42] = 0xc24b8b70
+    k[43] = 0xc76c51a3
+    k[44] = 0xd192e819
+    k[45] = 0xd6990624
+    k[46] = 0xf40e3585
+    k[47] = 0x106aa070
+    k[48] = 0x19a4c116
+    k[49] = 0x1e376c08
+    k[50] = 0x2748774c
+    k[51] = 0x34b0bcb5
+    k[52] = 0x391c0cb3
+    k[53] = 0x4ed8aa4a
+    k[54] = 0x5b9cca4f
+    k[55] = 0x682e6ff3
+    k[56] = 0x748f82ee
+    k[57] = 0x78a5636f
+    k[58] = 0x84c87814
+    k[59] = 0x8cc70208
+    k[60] = 0x90befffa
+    k[61] = 0xa4506ceb
+    k[62] = 0xbef9a3f7
+    k[63] = 0xc67178f2
+    state[0] = 0x6a09e667
+    state[1] = 0xbb67ae85
+    state[2] = 0x3c6ef372
+    state[3] = 0xa54ff53a
+    state[4] = 0x510e527f
+    state[5] = 0x9b05688c
+    state[6] = 0x1f83d9ab
+    state[7] = 0x5be0cd19
     return true
 }
 

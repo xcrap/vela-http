@@ -5,145 +5,367 @@
 // words w[0..44] stored byte by byte in order, so round key r occupies
 // round[16 * r .. 16 * r + 16] exactly as in FIPS-197 Appendix A.1.
 // block encrypts the first 16 bytes of input with that schedule and
-// writes the ciphertext to out[0..16].
+// writes the ciphertext to out[0..16]. Both return false without writing
+// anything when a buffer is too short.
 //
-// Both return false without writing anything when a buffer is too short.
+// The cipher is bitsliced. It works on four blocks at once, held as eight
+// words with one bit of every state byte in each. A step is a fixed sequence
+// of word operations. There are no tables, and no branch or address depends
+// on the key or the data.
 //
-// The S-box is computed arithmetically: the multiplicative inverse in
-// GF(2^8) as x^254 followed by the affine transform. Multiplication uses
-// masks and fixed iteration counts, without secret-indexed tables.
-// The state bytes follow FIPS-197: byte r + 4 * c is
-// row r of column c.
+// four encrypts four blocks in a workspace of workWords() words:
+//     0  eight planes. Plane i holds bit i of every byte. Row r, column c of
+//        block k is bit 16 r + 4 c + k, so a row takes sixteen bits.
+//     8  the four blocks, two little-endian words each, replaced in place
+//    16  eleven round keys of eight planes, written by keys
+// Callers clear the workspace when they finish.
 
-// Multiply by {02} modulo x^8 + x^4 + x^3 + x + 1 (0x11b). The high bit
-// selects the reduction constant 0x1b through a mask.
-fn xtime(x: u64) -> u64 {
-    v = x & 255
-    return ((v << 1) ^ (27 & (0 - (v >> 7)))) & 255
+fn workWords() -> u64 { return 104 }
+
+// Move the bytes of a 32-bit word to the even bytes of 64, and back.
+fn widen(x: u64) -> u64 {
+    a = x & 0x00000000ffffffff
+    b = (a | (a << 16)) & 0x0000ffff0000ffff
+    return (b | (b << 8)) & 0x00ff00ff00ff00ff
 }
 
-// GF(2^8) product. Each bit of b selects x through a mask.
-fn gmul(a: u64, b: u64) -> u64 {
-    x = a & 255
-    y = b & 255
-    p = 0
-    for i in 0..8 {
-        mask = (0 - (y & 1)) & 255
-        p = p ^ (x & mask)
-        x = xtime(x)
-        y = y >> 1
+fn narrow(x: u64) -> u64 {
+    a = x & 0x00ff00ff00ff00ff
+    b = (a | (a >> 8)) & 0x0000ffff0000ffff
+    return (b | (b >> 16)) & 0x00000000ffffffff
+}
+
+// Swap the masked bits of w[b] with the bits of w[a] that lie shift higher.
+fn exchange(mut w: u64[], a: u64, b: u64, shift: u64, mask: u64) {
+    x = w[a]
+    y = w[b]
+    t = ((x >> shift) ^ y) & mask
+    w[a] = x ^ (t << shift)
+    w[b] = y ^ t
+}
+
+// Bit i of byte j in word k moves to bit k of byte j in word i. Applying
+// the exchange twice restores the words.
+fn transpose(mut w: u64[]) {
+    for i in 0..4 {
+        exchange(mut w, 2 * i, 2 * i + 1, 1, 0x5555555555555555)
     }
-    return p & 255
+    for i in 0..2 {
+        exchange(mut w, 4 * i, 4 * i + 2, 2, 0x3333333333333333)
+        exchange(mut w, 4 * i + 1, 4 * i + 3, 2, 0x3333333333333333)
+    }
+    for i in 0..4 {
+        exchange(mut w, i, i + 4, 4, 0x0f0f0f0f0f0f0f0f)
+    }
 }
 
-// x^254, the multiplicative inverse for nonzero x. It maps 0 to 0.
-// Chain: 2, 3, 6, 12, 15, 30, 60, 120, 240, then 12 + 2 = 14 and 240 + 14.
-fn inverse(x: u64) -> u64 {
-    a = x & 255
-    a2 = gmul(a, a)
-    a3 = gmul(a2, a)
-    a6 = gmul(a3, a3)
-    a12 = gmul(a6, a6)
-    a15 = gmul(a12, a3)
-    a30 = gmul(a15, a15)
-    a60 = gmul(a30, a30)
-    a120 = gmul(a60, a60)
-    a240 = gmul(a120, a120)
-    a14 = gmul(a12, a2)
-    return gmul(a240, a14)
+// Blocks to planes. Columns 0 and 2 of block k share word k and columns 1
+// and 3 share word k + 4, with their bytes interleaved.
+fn split(mut w: u64[]) {
+    for k in 0..4 {
+        lo = w[8 + 2 * k]
+        hi = w[9 + 2 * k]
+        w[k] = widen(lo) | (widen(hi) << 8)
+        w[k + 4] = widen(lo >> 32) | (widen(hi >> 32) << 8)
+    }
+    transpose(mut w)
 }
 
-// Rotate an 8-bit value left by n, 1 <= n <= 7.
-fn rotl8(x: u64, n: u64) -> u64 {
-    v = x & 255
-    return ((v << n) | (v >> (8 - n))) & 255
+fn join(mut w: u64[]) {
+    transpose(mut w)
+    for k in 0..4 {
+        a = w[k]
+        b = w[k + 4]
+        w[8 + 2 * k] = narrow(a) | (narrow(b) << 32)
+        w[9 + 2 * k] = narrow(a >> 8) | (narrow(b >> 8) << 32)
+    }
 }
 
-// SubBytes for one byte: inverse, then the affine transform with 0x63.
-fn sbox(x: u64) -> u64 {
-    b = inverse(x)
-    return (b ^ rotl8(b, 1) ^ rotl8(b, 2) ^ rotl8(b, 3) ^ rotl8(b, 4) ^ 99) & 255
+// ShiftRows on one plane. Row r moves left by r columns of four bits.
+fn rows(x: u64) -> u64 {
+    return (x & 0x000000000000ffff) |
+        ((x >> 4) & 0x000000000fff0000) | ((x << 12) & 0x00000000f0000000) |
+        ((x >> 8) & 0x000000ff00000000) | ((x << 8) & 0x0000ff0000000000) |
+        ((x >> 12) & 0x000f000000000000) | ((x << 4) & 0xfff0000000000000)
 }
 
-// Key expansion for Nk = 4, Nr = 10. Words are handled byte by byte:
-// w[i] lives at round[4 * i .. 4 * i + 4]. Every fourth word applies
-// RotWord, SubWord and the round constant, which is public and doubles
-// in GF(2^8): 01 02 04 08 10 20 40 80 1b 36.
+// Every byte becomes the byte one row or two rows below it.
+fn below(x: u64) -> u64 { return (x >> 16) | (x << 48) }
+fn across(x: u64) -> u64 { return (x >> 32) | (x << 32) }
+
+// SubBytes, ShiftRows, MixColumns except in the last round, and AddRoundKey
+// with the planes at w[at..at + 8].
+//
+// SubBytes is the 115-gate circuit of Boyar and Peralta, "A New Combinational
+// Logic Minimization Technique with Applications to Cryptology" (2010). x0
+// and s0 are the most significant bits.
+fn step(mut w: u64[], at: u64, last: bool) {
+    x0 = w[7]
+    x1 = w[6]
+    x2 = w[5]
+    x3 = w[4]
+    x4 = w[3]
+    x5 = w[2]
+    x6 = w[1]
+    x7 = w[0]
+    ones = 0xffffffffffffffff
+    y14 = x3 ^ x5
+    y13 = x0 ^ x6
+    y9 = x0 ^ x3
+    y8 = x0 ^ x5
+    t0 = x1 ^ x2
+    y1 = t0 ^ x7
+    y4 = y1 ^ x3
+    y12 = y13 ^ y14
+    y2 = y1 ^ x0
+    y5 = y1 ^ x6
+    y3 = y5 ^ y8
+    t1 = x4 ^ y12
+    y15 = t1 ^ x5
+    y20 = t1 ^ x1
+    y6 = y15 ^ x7
+    y10 = y15 ^ t0
+    y11 = y20 ^ y9
+    y7 = x7 ^ y11
+    y17 = y10 ^ y11
+    y19 = y10 ^ y8
+    y16 = t0 ^ y11
+    y21 = y13 ^ y16
+    y18 = x0 ^ y16
+    t2 = y12 & y15
+    t3 = y3 & y6
+    t4 = t3 ^ t2
+    t5 = y4 & x7
+    t6 = t5 ^ t2
+    t7 = y13 & y16
+    t8 = y5 & y1
+    t9 = t8 ^ t7
+    t10 = y2 & y7
+    t11 = t10 ^ t7
+    t12 = y9 & y11
+    t13 = y14 & y17
+    t14 = t13 ^ t12
+    t15 = y8 & y10
+    t16 = t15 ^ t12
+    t17 = t4 ^ t14
+    t18 = t6 ^ t16
+    t19 = t9 ^ t14
+    t20 = t11 ^ t16
+    t21 = t17 ^ y20
+    t22 = t18 ^ y19
+    t23 = t19 ^ y21
+    t24 = t20 ^ y18
+    t25 = t21 ^ t22
+    t26 = t21 & t23
+    t27 = t24 ^ t26
+    t28 = t25 & t27
+    t29 = t28 ^ t22
+    t30 = t23 ^ t24
+    t31 = t22 ^ t26
+    t32 = t31 & t30
+    t33 = t32 ^ t24
+    t34 = t23 ^ t33
+    t35 = t27 ^ t33
+    t36 = t24 & t35
+    t37 = t36 ^ t34
+    t38 = t27 ^ t36
+    t39 = t29 & t38
+    t40 = t25 ^ t39
+    t41 = t40 ^ t37
+    t42 = t29 ^ t33
+    t43 = t29 ^ t40
+    t44 = t33 ^ t37
+    t45 = t42 ^ t41
+    z0 = t44 & y15
+    z1 = t37 & y6
+    z2 = t33 & x7
+    z3 = t43 & y16
+    z4 = t40 & y1
+    z5 = t29 & y7
+    z6 = t42 & y11
+    z7 = t45 & y17
+    z8 = t41 & y10
+    z9 = t44 & y12
+    z10 = t37 & y3
+    z11 = t33 & y4
+    z12 = t43 & y13
+    z13 = t40 & y5
+    z14 = t29 & y2
+    z15 = t42 & y9
+    z16 = t45 & y14
+    z17 = t41 & y8
+    t46 = z15 ^ z16
+    t47 = z10 ^ z11
+    t48 = z5 ^ z13
+    t49 = z9 ^ z10
+    t50 = z2 ^ z12
+    t51 = z2 ^ z5
+    t52 = z7 ^ z8
+    t53 = z0 ^ z3
+    t54 = z6 ^ z7
+    t55 = z16 ^ z17
+    t56 = z12 ^ t48
+    t57 = t50 ^ t53
+    t58 = z4 ^ t46
+    t59 = z3 ^ t54
+    t60 = t46 ^ t57
+    t61 = z14 ^ t57
+    t62 = t52 ^ t58
+    t63 = t49 ^ t58
+    t64 = z4 ^ t59
+    t65 = t61 ^ t62
+    t66 = z1 ^ t63
+    s0 = t59 ^ t63
+    s6 = t56 ^ t62 ^ ones
+    s7 = t48 ^ t60 ^ ones
+    t67 = t64 ^ t65
+    s3 = t53 ^ t66
+    s4 = t51 ^ t66
+    s5 = t47 ^ t65
+    s1 = t64 ^ s3 ^ ones
+    s2 = t55 ^ t67 ^ ones
+    a0 = rows(s7)
+    a1 = rows(s6)
+    a2 = rows(s5)
+    a3 = rows(s4)
+    a4 = rows(s3)
+    a5 = rows(s2)
+    a6 = rows(s1)
+    a7 = rows(s0)
+    if last {
+        w[0] = a0 ^ w[at]
+        w[1] = a1 ^ w[at + 1]
+        w[2] = a2 ^ w[at + 2]
+        w[3] = a3 ^ w[at + 3]
+        w[4] = a4 ^ w[at + 4]
+        w[5] = a5 ^ w[at + 5]
+        w[6] = a6 ^ w[at + 6]
+        w[7] = a7 ^ w[at + 7]
+        return
+    }
+    // Column a0..a3 becomes b0 = 2 (a0 ^ a1) ^ a1 ^ a2 ^ a3, and the same
+    // rotated for b1, b2 and b3. n is the byte below, d the difference from
+    // it. Doubling moves plane i to i + 1 and folds plane 7 into 0, 1, 3
+    // and 4, because the reduction constant is 0x1b.
+    n0 = below(a0)
+    n1 = below(a1)
+    n2 = below(a2)
+    n3 = below(a3)
+    n4 = below(a4)
+    n5 = below(a5)
+    n6 = below(a6)
+    n7 = below(a7)
+    d0 = a0 ^ n0
+    d1 = a1 ^ n1
+    d2 = a2 ^ n2
+    d3 = a3 ^ n3
+    d4 = a4 ^ n4
+    d5 = a5 ^ n5
+    d6 = a6 ^ n6
+    d7 = a7 ^ n7
+    w[0] = d7 ^ n0 ^ across(d0) ^ w[at]
+    w[1] = d0 ^ d7 ^ n1 ^ across(d1) ^ w[at + 1]
+    w[2] = d1 ^ n2 ^ across(d2) ^ w[at + 2]
+    w[3] = d2 ^ d7 ^ n3 ^ across(d3) ^ w[at + 3]
+    w[4] = d3 ^ d7 ^ n4 ^ across(d4) ^ w[at + 4]
+    w[5] = d4 ^ n5 ^ across(d5) ^ w[at + 5]
+    w[6] = d5 ^ n6 ^ across(d6) ^ w[at + 6]
+    w[7] = d6 ^ n7 ^ across(d7) ^ w[at + 7]
+}
+
+// Encrypt the four blocks at w[8..16] with the round keys from keys.
+fn four(mut w: u64[]) -> bool {
+    if w.len < workWords() { return false }
+    split(mut w)
+    for i in 0..8 { w[i] = w[i] ^ w[16 + i] }
+    for r in 1..11 { step(mut w, 16 + 8 * r, r == 10) }
+    join(mut w)
+    return true
+}
+
+// Little-endian word at data[at..at + 8], and its inverse.
+fn load(data: u8[], at: u64) -> u64 {
+    return data[at] | (data[at + 1] << 8) | (data[at + 2] << 16) | (data[at + 3] << 24) |
+        (data[at + 4] << 32) | (data[at + 5] << 40) | (data[at + 6] << 48) | (data[at + 7] << 56)
+}
+
+fn store(mut data: u8[], at: u64, x: u64) {
+    data[at] = x & 255
+    data[at + 1] = (x >> 8) & 255
+    data[at + 2] = (x >> 16) & 255
+    data[at + 3] = (x >> 24) & 255
+    data[at + 4] = (x >> 32) & 255
+    data[at + 5] = (x >> 40) & 255
+    data[at + 6] = (x >> 48) & 255
+    data[at + 7] = x >> 56
+}
+
+// Convert the schedule from expand to planes, the same key in all four blocks.
+fn keys(round: u8[], mut w: u64[]) -> bool {
+    if round.len < 176 || w.len < workWords() { return false }
+    for r in 0..11 {
+        lo = load(round, 16 * r)
+        hi = load(round, 16 * r + 8)
+        for k in 0..4 {
+            w[8 + 2 * k] = lo
+            w[9 + 2 * k] = hi
+        }
+        split(mut w)
+        for i in 0..8 { w[16 + 8 * r + i] = w[i] }
+    }
+    return true
+}
+
+fn wipe(mut w: u64[]) {
+    for i in 0..w.len { w[i] = 0 }
+}
+
+// Key expansion for Nk = 4, Nr = 10. Words are little-endian, w[i] at
+// round[4 * i .. 4 * i + 4]. Every fourth word applies RotWord, SubWord and
+// the round constant, which is public and doubles in GF(2^8): 01 02 04 08
+// 10 20 40 80 1b 36. SubWord is the last round with a zero key. It leaves
+// rows alone when all four columns are equal.
 fn expand(key: u8[], mut round: u8[]) -> bool {
     if key.len < 16 || round.len < 176 { return false }
     for i in 0..16 { round[i] = key[i] }
+    // Words 16..24 stay zero as the round key for SubWord.
+    w = array(24)
     rcon = 1
-    for i in 4..44 {
-        p = i * 4
-        t0 = round[p - 4]
-        t1 = round[p - 3]
-        t2 = round[p - 2]
-        t3 = round[p - 1]
-        if i % 4 == 0 {
-            first = t0
-            t0 = sbox(t1) ^ rcon
-            t1 = sbox(t2)
-            t2 = sbox(t3)
-            t3 = sbox(first)
-            rcon = xtime(rcon)
-        }
-        round[p] = (round[p - 16] ^ t0) & 255
-        round[p + 1] = (round[p - 15] ^ t1) & 255
-        round[p + 2] = (round[p - 14] ^ t2) & 255
-        round[p + 3] = (round[p - 13] ^ t3) & 255
+    for i in 1..11 {
+        p = 16 * i
+        lo = load(round, p - 16)
+        hi = load(round, p - 8)
+        t = hi >> 32
+        t = (t >> 8) | ((t & 255) << 24)
+        w[8] = t | (t << 32)
+        w[9] = w[8]
+        split(mut w)
+        step(mut w, 16, true)
+        join(mut w)
+        t = ((w[8] & 0xffffffff) ^ rcon) ^ (lo & 0xffffffff)
+        u = t ^ (lo >> 32)
+        v = u ^ (hi & 0xffffffff)
+        store(mut round, p, t | (u << 32))
+        store(mut round, p + 8, v | ((v ^ (hi >> 32)) << 32))
+        rcon = ((rcon << 1) ^ (27 * (rcon >> 7))) & 255
     }
+    wipe(mut w)
     return true
 }
 
-// SubBytes and ShiftRows together. Row r moves left by r columns:
-// new[r + 4 * c] = S(old[r + 4 * ((c + r) % 4)]). Indices are public.
-fn subShift(mut s: u8[]) {
-    t = bytes(16)
-    for c in 0..4 {
-        for r in 0..4 {
-            t[r + 4 * c] = sbox(s[r + 4 * ((c + r) % 4)])
-        }
-    }
-    for i in 0..16 { s[i] = t[i] }
-}
-
-// MixColumns on each column a0..a3, using
-// b0 = a0 ^ t ^ 2(a0 ^ a1) with t = a0 ^ a1 ^ a2 ^ a3, which equals
-// 2a0 ^ 3a1 ^ a2 ^ a3, and the same rotated for b1, b2 and b3.
-fn mixColumns(mut s: u8[]) {
-    for c in 0..4 {
-        p = c * 4
-        a0 = s[p]
-        a1 = s[p + 1]
-        a2 = s[p + 2]
-        a3 = s[p + 3]
-        t = a0 ^ a1 ^ a2 ^ a3
-        s[p] = (a0 ^ t ^ xtime(a0 ^ a1)) & 255
-        s[p + 1] = (a1 ^ t ^ xtime(a1 ^ a2)) & 255
-        s[p + 2] = (a2 ^ t ^ xtime(a2 ^ a3)) & 255
-        s[p + 3] = (a3 ^ t ^ xtime(a3 ^ a0)) & 255
-    }
-}
-
-// XOR the 16-byte round key that starts at round[at].
-fn addRoundKey(mut s: u8[], round: u8[], at: u64) {
-    for i in 0..16 { s[i] = s[i] ^ round[at + i] }
-}
-
-// One AES-128 block. The state is a local copy, so out is written once
-// at the end.
+// One AES-128 block. The other three lanes encrypt zero.
 fn block(round: u8[], input: u8[], mut out: u8[]) -> bool {
     if round.len < 176 || input.len < 16 || out.len < 16 { return false }
-    s = bytes(16)
-    for i in 0..16 { s[i] = input[i] ^ round[i] }
-    for r in 1..10 {
-        subShift(mut s)
-        mixColumns(mut s)
-        addRoundKey(mut s, round, r * 16)
+    w = array(104)
+    ok = keys(round, mut w)
+    for i in 10..16 { w[i] = 0 }
+    w[8] = load(input, 0)
+    w[9] = load(input, 8)
+    if ok { ok = four(mut w) }
+    if ok {
+        store(mut out, 0, w[8])
+        store(mut out, 8, w[9])
     }
-    subShift(mut s)
-    addRoundKey(mut s, round, 160)
-    for i in 0..16 { out[i] = s[i] }
-    for i in 0..16 { s[i] = 0 }
-    return true
+    wipe(mut w)
+    return ok
 }

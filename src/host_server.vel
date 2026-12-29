@@ -3,7 +3,9 @@
 // Listener words 0..9 hold the descriptor, port, started flag, streaming
 // flag, body/header/peer limits and read/write/idle intervals. Words 10..16
 // match Metrics. Peers form a list with head 17 and tail 22, and 21 tracks
-// the aggregate size of buffered uploads.
+// the aggregate size of buffered uploads. Words 34..37 count open HTTP/2
+// streams, hold the end of an accept pause, count peers in the handshake
+// and count QUIC events in a row.
 fn hsListener(key: string) -> u64 {
     if key.len > 0 && key[0] == '@' { return slotID(key, "@", 1) }
     return slotID(key, "hs:", 1)
@@ -111,6 +113,8 @@ fn metricSnapshot(key: string, mut out: u64[]) -> Result {
         s = slotGet(id, 1)
     }
     for i in 0..7 { out[i] = slotGet(s, 10 + i) }
+    out[0] = out[0] + slotGet(s, 36)
+    out[3] = out[3] + slotGet(s, 38)
     return success("")
 }
 
@@ -151,8 +155,21 @@ fn hsRotate(s: u64, id: u64) {
     slotSet(s, 22, id)
 }
 
+// Peer word 2 is the mode: 0 reading, 1 queued, 2 dispatched, 3 HTTP/2,
+// 4 stream input, 5 handed off, 6 TLS handshake, 7 HTTP/2 reply that
+// outlived its worker, 8 closing.
 fn hsDrop(id: u64, closeFd: bool) {
     s = slotGet(id, 1)
+    mode = slotGet(id, 2)
+    if mode == 1 || mode == 2 { slotSet(s, 13, slotGet(s, 13) - 1) }
+    if slotGet(id, 21) == 0 {
+        payload = slotBlob(id, 2)
+        partial = slotBlob(id, 12)
+        batch = slotBlob(id, 15)
+        slotSet(s, 21, slotGet(s, 21) - payload.len - partial.len - batch.len)
+    }
+    if mode == 5 { sock.close(slotGet(id, 4)) }
+    if closeFd && hostLinger(id, mode) { return }
     prev = slotGet(id, 10)
     next = slotGet(id, 11)
     if prev == 0 { slotSet(s, 17, next) }
@@ -162,18 +179,53 @@ fn hsDrop(id: u64, closeFd: bool) {
     if hhStream(id) {
         conn = slotGet(id, 15)
         slotSet(conn, 8, slotGet(conn, 8) - 1)
+        slotSet(s, 34, slotGet(s, 34) - 1)
         sock.close(slotGet(id, 17))
-    } else { slotSet(s, 10, slotGet(s, 10) - 1) }
-    if slotGet(id, 2) == 1 || slotGet(id, 2) == 2 { slotSet(s, 13, slotGet(s, 13) - 1) }
-    if slotGet(id, 21) == 0 {
-        payload = slotBlob(id, 2)
-        partial = slotBlob(id, 12)
-        batch = slotBlob(id, 15)
-        slotSet(s, 21, slotGet(s, 21) - payload.len - partial.len - batch.len)
-    }
-    if slotGet(id, 2) == 5 { sock.close(slotGet(id, 4)) }
+    } else if mode == 6 { slotSet(s, 36, slotGet(s, 36) - 1) }
+    else { slotSet(s, 10, slotGet(s, 10) - 1) }
     if closeFd { hostReleaseFD(id) }
     slotFree(id)
+}
+
+// Closing peers can use what is left of the drain interval. Whatever remains
+// after that is stopped by the caller.
+fn hsSettle(s: u64) {
+    count = slotGet(s, 10) + 1
+    descriptors = heap(count * 8)
+    pending = array(count)
+    timeout = bytes(16)
+    p = slotGet(s, 17)
+    while p != 0 {
+        next = slotGet(p, 11)
+        if slotGet(p, 2) != 8 { hsDrop(p, true) }
+        p = next
+    }
+    until = slotGet(s, 26)
+    if slotGet(s, 25) == 0 { until = sock.now() + slotGet(s, 19) }
+    if until < sock.now() + 250 { until = sock.now() + 250 }
+    while slotGet(s, 17) != 0 && sock.now() < until {
+        used = 0
+        p = slotGet(s, 17)
+        while p != 0 && used < count {
+            watch = slotGet(p, 0)
+            if slotText(p, 13) != "" { watch = hostNumber(p, 14) }
+            hsPollEntry(mut descriptors, used, watch)
+            pending[used] = p
+            used = used + 1
+            p = slotGet(p, 11)
+        }
+        wait = until - sock.now()
+        if wait > 2147483647 { wait = 0 }
+        sock.pack(mut timeout, 0, wait / 1000, 8)
+        sock.pack(mut timeout, 8, wait % 1000 * 1000000, 8)
+        ready = linuxsys.osPollMany(mut descriptors, used, mut timeout)
+        if ready > used && ready != 0 - 4 { return }
+        if ready <= used {
+            for i in 0..used {
+                if hsPollReady(descriptors, i) && hostDiscard(pending[i]) { hsDrop(pending[i], true) }
+            }
+        }
+    }
 }
 
 fn shutdown(key: string) -> Result {
@@ -189,15 +241,10 @@ fn shutdown(key: string) -> Result {
     if s == 0 { return failure(hsClosed()) }
     hostQuicClose(s)
     sock.close(slotGet(s, 0))
+    hsSettle(s)
     while slotGet(s, 17) != 0 { hsDrop(slotGet(s, 17), true) }
     slotFree(s)
     return success("")
-}
-
-fn hsSend(id: u64, data: u8[], start: u64, n: u64, deadline: u64) -> bool {
-    if n == 0 { return true }
-    now = sock.now()
-    return now < deadline && sock.send(slotGet(id, 0), data, start, n, deadline - now) == n
 }
 
 fn hsRead(id: u64, mut data: u8[]) -> u64 {
@@ -213,12 +260,17 @@ fn hsControl(id: u64, status: u64) -> bool {
     return n > 0 && n <= out.len && sock.kWrite(slotGet(id, 0), out, 0, n) == n
 }
 
+// See hostLinger. Only the owner of the connection waits, never a worker.
+fn hsAnswered(id: u64) {
+    if slotGet(id, 12) != 6 && slotGet(slotGet(id, 1), 27) == 0 { slotSet(id, 39, 1) }
+}
+
 fn hsReject(id: u64, status: u64) {
     s = slotGet(id, 1)
     if status != 0 && status != sock.error() {
         hsCount(s, 14)
         if status == 408 { hsCount(s, 15) }
-        if slotGet(id, 9) == 0 { hsControl(id, status) }
+        if slotGet(id, 9) == 0 && hsControl(id, status) { hsAnswered(id) }
     }
     hsDrop(id, true)
 }

@@ -31,11 +31,16 @@ fn derive(mut io: u64[], secret: u64, material: u64) -> bool {
     empty = bytes(1)
     keys = bytes(44)
     load(io, secret, mut previous, 0, 32)
-    if !hkdf.label(previous, "quic ku", empty, 0, mut next, 32) || !qpacket.keys(next, mut keys) { return false }
-    // The header protection key is unchanged, including across wraparound.
-    save(mut io, secret, next, 32)
-    save(mut io, material, keys, 28)
-    return true
+    ok = hkdf.label(previous, "quic ku", empty, 0, mut next, 32) && qpacket.keys(next, mut keys)
+    if ok {
+        // The header protection key is unchanged, including across wraparound.
+        save(mut io, secret, next, 32)
+        save(mut io, material, keys, 28)
+    }
+    hkdf.wipe(mut previous)
+    hkdf.wipe(mut next)
+    hkdf.wipe(mut keys)
+    return ok
 }
 
 fn install(mut io: u64[], tx: u8[], rx: u8[]) -> bool {
@@ -80,6 +85,7 @@ fn seal(mut io: u64[], pn: u64, mut head: u8[], hn: u64, data: u8[], n: u64, mut
     key = bytes(44)
     load(io, 3480, mut key, 0, key.len)
     size = qpacket.seal(key, pn, head, hn, data, n, mut out)
+    hkdf.wipe(mut key)
     if size != 0 && data[0] == 2 && io[3466] == io[3458] { io[3465] = 1 }
     return size
 }
@@ -112,6 +118,7 @@ fn open(mut io: u64[], packet: u8[], n: u64, offset: u64, mut out: u8[], mut inf
     load(io, 3492, mut ring, 88, 44)
     phase = io[3458] & 1
     size = qpacket.unprotect(ring, io[5], packet, n, offset, mut out, mut info, phase, io[3462])
+    hkdf.wipe(mut ring)
     if size == 0 { return 0 }
     pn = info[0]
     if ((info[2] >> 2) & 1) != phase {

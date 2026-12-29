@@ -135,24 +135,40 @@ fn qPutText(mut output: u8[], at: u64, e: string, first: u64, stop: u64, wide: u
     return pos + count
 }
 
-// Append src[first..first + count] after its length header. A name must be
-// nonempty, at most 255 bytes and free of uppercase ASCII. A value fits in
-// 65535 bytes.
-fn qPutBytes(mut output: u8[], at: u64, src: u8[], first: u64, count: u64, name: bool) -> u64 {
-    if first > src.len || count > src.len - first { return 0 }
-    if name {
-        if count == 0 || count > 255 { return 0 }
-        for k in 0..count {
-            c = src[first + k]
-            if c >= 'A' && c <= 'Z' { return 0 }
-        }
-        return hpack.emit(mut output, at, 1, src, first, count)
+// Results for a section that breaks a local limit or an HTTP rule, not
+// QPACK. Only its own stream is at fault, so the connection continues.
+fn tooLarge() -> u64 { return ~0 - 1 }
+fn invalidName() -> u64 { return ~0 - 2 }
+fn noFields() -> u64 { return ~0 - 3 }
+
+// The flattened form of a name takes 1..255 bytes. Uppercase ASCII makes
+// the HTTP message malformed (RFC 9114 section 4.2).
+fn checkName(src: u8[], first: u64, count: u64) -> u64 {
+    if count == 0 { return invalidName() }
+    if count > 255 { return tooLarge() }
+    for k in first..first + count {
+        if src[k] >= 'A' && src[k] <= 'Z' { return invalidName() }
     }
-    return hpack.emit(mut output, at, 2, src, first, count)
+    return 0
+}
+
+// Append src[first..first + count] after its length header and return the
+// next offset, or one of the results above. A value fits in 65535 bytes.
+fn qPutBytes(mut output: u8[], at: u64, src: u8[], first: u64, count: u64, name: bool) -> u64 {
+    width = 2
+    if name {
+        problem = checkName(src, first, count)
+        if problem != 0 { return problem }
+        width = 1
+    }
+    out = hpack.emit(mut output, at, width, src, first, count)
+    if out == 0 { return tooLarge() }
+    return out
 }
 
 // Read a string whose length uses `bits` prefix bits, with the Huffman flag
-// just above them, and append it to the output with its length header.
+// just above them, and append it to the output with its length header. On
+// failure next is zero and out tells why, with zero for malformed input.
 fn qString(input: u8[], n: u64, pos: u64, bits: u64, mut scratch: u8[],
            mut output: u8[], at: u64, name: bool) -> QStep {
     bad = QStep(0, 0)
@@ -168,8 +184,22 @@ fn qString(input: u8[], n: u64, pos: u64, bits: u64, mut scratch: u8[],
     } else {
         out = qPutBytes(mut output, at, input, size.end, size.value, name)
     }
-    if out == 0 { return bad }
+    if out > output.len { return QStep(0, out) }
     return QStep(stop, out)
+}
+
+// Read an inserted name without judging it. The peer may never use it in a
+// request. Return the name's length, or all-ones for malformed input.
+fn insertedName(data: u8[], n: u64, pos: u64, mut scratch: u8[]) -> QStep {
+    bad = QStep(0, ~0)
+    size = hpack.readInt(data, n, pos, 5)
+    if size.end == 0 || size.value > n - size.end { return bad }
+    stop = size.end + size.value
+    count = size.value
+    if (data[pos] & 32) != 0 { count = huff.decode(data, size.end, stop, mut scratch) }
+    else if qPutRaw(mut scratch, 0, data, size.end, count) > scratch.len { return bad }
+    if count == 0 || count > scratch.len { return bad }
+    return QStep(stop, count)
 }
 
 // The encoder stream may end in the middle of any instruction. A zero
@@ -203,6 +233,7 @@ fn instruction(mut table: u8[], data: u8[], pos: u64, n: u64) -> u64 {
     scratch = bytes(4096)
     at = index.end
     out = 0
+    excess = 0
     if b >= 192 {
         if index.value > 98 { return 0 }
         e = qEntry(index.value)
@@ -210,9 +241,22 @@ fn instruction(mut table: u8[], data: u8[], pos: u64, n: u64) -> u64 {
     } else if b >= 64 && b < 128 {
         end = literalEnd(data, pos, n, 5)
         if end == ~0 || end == 0 { return end }
-        name = qString(data, n, pos, 5, mut scratch, mut field, 0, true)
+        name = insertedName(data, n, pos, mut scratch)
+        if name.next == 0 { return 0 }
         at = name.next
-        out = name.out
+        count = name.out
+        if count > 255 {
+            // One length byte cannot hold this name. Keep an entry of the
+            // right table size that no section can use, so that both ends
+            // still evict the same entries. A zero byte marks it, ahead of
+            // the length that moves to the value.
+            excess = count - 255
+            count = 255
+            scratch[0] = 0
+            scratch[1] = excess >> 8
+            scratch[2] = excess & 255
+        } else if scratch[0] == 0 { scratch[0] = 'A' } // Invalid either way.
+        out = hpack.emit(mut field, 0, 1, scratch, 0, count)
     } else {
         // Relative to the latest insertion. Copy first because this entry
         // might itself be evicted by the new insertion or duplicate.
@@ -221,16 +265,27 @@ fn instruction(mut table: u8[], data: u8[], pos: u64, n: u64) -> u64 {
         if target == 0 { return 0 }
         count = table[target] + 1
         if b < 32 { count = qtable.entrySize(table, target) }
+        else if table[target + 1] == 0 && table[target] == 255 {
+            excess = table[target + 2] * 256 + table[target + 3]
+        }
         out = qPutRaw(mut field, 0, table, target, count)
     }
     if out == 0 || out > field.len { return 0 }
     if b >= 64 {
         end = literalEnd(data, at, n, 7)
         if end == ~0 || end == 0 { return end }
+        mark = out
         value = qString(data, n, at, 7, mut scratch, mut field, out, false)
         if value.next == 0 { return 0 }
         out = value.out
         at = value.next
+        if excess != 0 {
+            count = out - mark - 2 + excess
+            out = mark + 2 + count
+            if out > field.len { return 0 }
+            field[mark] = count >> 8
+            field[mark + 1] = count & 255
+        }
     }
     if !qtable.insert(mut table, field, 0, out) { return 0 }
     return at
@@ -274,11 +329,14 @@ fn decode(input: u8[], n: u64, mut output: u8[]) -> u64 {
 // Stateless callers retain the static codec and reject dynamic references.
 fn decodeRange(input: u8[], start: u64, n: u64, mut output: u8[]) -> u64 {
     empty = bytes(1)
-    return section(empty, input, start, n, mut output)
+    used = section(empty, input, start, n, mut output)
+    if used > output.len { return 0 }
+    return used
 }
 
-// A bounded output is the flattened field list. Zero means malformed or
-// empty and all-ones means wait for more data on the encoder stream.
+// A bounded output is the flattened field list. Zero means malformed and
+// all-ones means wait for more data on the encoder stream. The remaining
+// results above output.len are tooLarge, invalidName and noFields.
 fn section(table: u8[], input: u8[], start: u64, n: u64, mut output: u8[]) -> u64 {
     if start >= n || n > input.len { return 0 }
     insert = hpack.readInt(input, n, start, 8)
@@ -296,7 +354,8 @@ fn section(table: u8[], input: u8[], start: u64, n: u64, mut output: u8[]) -> u6
         base = need - delta.value - 1
     }
     if need > total { return ~0 }
-    scratch = bytes(8192)
+    // The shortest Huffman code has five bits, so any string fits.
+    scratch = heap((n - start) * 8 / 5 + 1)
     pos = delta.end
     out = 0
     highest = 0
@@ -305,7 +364,7 @@ fn section(table: u8[], input: u8[], start: u64, n: u64, mut output: u8[]) -> u6
         indexed = b >= 128 || (b >= 16 && b < 32)
         if b >= 32 && b < 64 {
             name = qString(input, n, pos, 3, mut scratch, mut output, out, true)
-            if name.next == 0 { return 0 }
+            if name.next == 0 { return name.out }
             pos = name.next
             out = name.out
         } else {
@@ -324,11 +383,8 @@ fn section(table: u8[], input: u8[], start: u64, n: u64, mut output: u8[]) -> u6
                 e = qEntry(index.value)
                 cut = qSplit(e)
                 out = qPutText(mut output, out, e, 0, cut, 1)
-                if out == 0 { return 0 }
-                if indexed {
-                    out = qPutText(mut output, out, e, cut + 1, e.len, 2)
-                    if out == 0 { return 0 }
-                }
+                if out != 0 && indexed { out = qPutText(mut output, out, e, cut + 1, e.len, 2) }
+                if out == 0 { return tooLarge() }
             } else {
                 // Both relative and post-base representations can name a
                 // whole entry or just its name, followed by a literal value.
@@ -341,20 +397,24 @@ fn section(table: u8[], input: u8[], start: u64, n: u64, mut output: u8[]) -> u6
                 if absolute + 1 > highest { highest = absolute + 1 }
                 at = qtable.locate(table, absolute)
                 if at == 0 { return 0 }
+                if table[at + 1] == 0 { return tooLarge() }
+                problem = checkName(table, at + 1, table[at])
+                if problem != 0 { return problem }
                 count = table[at] + 1
                 if indexed { count = qtable.entrySize(table, at) }
                 out = qPutRaw(mut output, out, table, at, count)
-                if out > output.len { return 0 }
+                if out > output.len { return tooLarge() }
             }
         }
         if !indexed {
             value = qString(input, n, pos, 7, mut scratch, mut output, out, false)
-            if value.next == 0 { return 0 }
+            if value.next == 0 { return value.out }
             pos = value.next
             out = value.out
         }
     }
     if highest != need { return 0 }
+    if out == 0 { return noFields() }
     return out
 }
 

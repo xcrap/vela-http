@@ -1,32 +1,75 @@
 // Public server: accept, acceptFor
 
+// Leave waiting peers in the backlog for a moment. Without this pause the
+// readable listener would spin while descriptors or memory are exhausted.
+fn hsPause(s: u64) { slotSet(s, 35, sock.now() + 100) }
+
+// Return error() when there is no connection to serve. Only a listener that
+// is no longer a socket ends the server. Any other error is about one peer
+// or a shortage that can pass.
+fn hsAccept(s: u64) -> Result<u64> {
+    fd = linuxsys.osAccept(slotGet(s, 0), 2048 + 524288)
+    if fd == 0 - 9 || fd == 0 - 88 { return failure("HTTP accept failed") }
+    if sock.acceptResult(fd) == sock.error() - 1 { return success(sock.error()) }
+    fd = sock.socketDescriptor(fd)
+    if fd == sock.error() { hsPause(s) }
+    return success(fd)
+}
+
+// Every step before admission concerns this one peer. A failure closes its
+// socket, counts a rejection and leaves the listener running.
+fn hsRefuse(s: u64, fd: u64) -> Result<u64> {
+    sock.close(fd)
+    hsCount(s, 14)
+    return success(0)
+}
+
+// A full table gives up its oldest unfinished handshake, never a peer that
+// has completed one. New peers join the tail, so the first one is oldest.
+fn hsMakeRoom(s: u64) -> bool {
+    if slotGet(s, 10) + slotGet(s, 36) < slotGet(s, 6) { return true }
+    p = slotGet(s, 17)
+    while p != 0 && slotGet(p, 2) != 6 { p = slotGet(p, 11) }
+    if p == 0 { return false }
+    hsCount(s, 14)
+    hsDrop(p, true)
+    return true
+}
+
+// Connections, streams and all other handles share 4096 slots. Keep the
+// last 1024 out of reach of unfinished requests.
+fn hsStreamRoom(s: u64) -> bool {
+    return slotGet(s, 10) + slotGet(s, 34) + slotGet(s, 36) < 3072
+}
+
 fn hsIncoming(s: u64) -> Result<u64> {
-    fd = sock.acceptResult(linuxsys.osAccept(slotGet(s, 0), 2048 + 524288))
-    if fd == sock.error() - 1 { return success(0) }
-    if sock.socketDescriptor(fd) == sock.error() { return failure("HTTP accept failed") }
+    fd = hsAccept(s)?
+    if fd == sock.error() { return success(0) }
     // Send small flow-control frames immediately. A peer can be waiting
     // for a WINDOW_UPDATE before it sends its next chunk of an upload.
     noDelay = bytes(4)
     noDelay[0] = 1
-    if linuxsys.osSetOption(fd, 6, 1, noDelay) != 0 {
-        sock.close(fd)
-        return failure("cannot configure TCP_NODELAY")
-    }
     remote = bytes(28)
-    if linuxsys.osPeer(fd, mut remote) != 0 {
-        sock.close(fd)
-        return failure("cannot read HTTP peer address")
-    }
+    // The peer may have reset the connection already. macOS then refuses
+    // the option and Linux no longer knows the peer's address.
+    if linuxsys.osSetOption(fd, 6, 1, noDelay) != 0 || linuxsys.osPeer(fd, mut remote) != 0 ||
+        !hsMakeRoom(s) { return hsRefuse(s, fd) }
     id = slotNew(2)
-    if id == 0 {
-        sock.close(fd)
-        return failure("HTTP connection setup failed")
-    }
+    if id == 0 { return hsRefuse(s, fd) }
     slotPut(id, 7, hsPeerName(remote))
     stream = hostAcceptFD(s, fd, id)
     if stream == sock.error() {
+        // No descriptors or processes left for a TLS relay.
         slotFree(id)
-        hsCount(s, 14)
+        hsPause(s)
+        return hsRefuse(s, stream)
+    }
+    if hostIsTLS(s) {
+        // The relay reports its handshake through the poll loop.
+        hsAttach(s, id, stream, 0, 15000, 0)
+        slotSet(id, 2, 6)
+        slotSet(s, 10, slotGet(s, 10) - 1)
+        hsCount(s, 36)
         return success(0)
     }
     hsAttach(s, id, stream, 0, slotGet(s, 7), 0)
@@ -51,8 +94,9 @@ fn hsPoll(key: string, deadline: u64) -> Result {
     first = true
     concurrent = slotGet(s, 23) != 0
     // Reserve room for the listener, UDP endpoint and up to 32 live
-    // QUIC peer reports in addition to TCP peers and stream workers.
-    capacity = slotGet(s, 6) + slotGet(s, 23) + 34
+    // QUIC peer reports in addition to TCP peers and both sockets of the
+    // workers that serve a stream.
+    capacity = slotGet(s, 6) + 2 * (slotGet(s, 29) + slotGet(s, 38)) + 34
     descriptors = heap(capacity * 8)
     pending = array(capacity)
     timeout = bytes(16)
@@ -65,21 +109,37 @@ fn hsPoll(key: string, deadline: u64) -> Result {
                 wait = 0
             } else { wait = deadline - now }
         }
+        if hsShed(s) && wait > 100 { wait = 100 }
         draining = slotGet(s, 25) != 0
         if draining {
             if now >= slotGet(s, 26) { return success("") }
-            wait = slotGet(s, 26) - now
+            if wait > slotGet(s, 26) - now { wait = slotGet(s, 26) - now }
         } else if concurrent && slotGet(s, 20) != 0 {
             if linuxsys.osDraining() != 0 { return success("") }
             if wait > 100 { wait = 100 }
         }
         first = false
         used = 0
+        buffered = false
         id = slotGet(s, 17)
         while id != 0 {
             next = slotGet(id, 11)
             mode = slotGet(id, 2)
-            if mode == 5 {
+            if mode == 6 || mode == 8 {
+                until = slotGet(id, 3)
+                if until <= now || (mode == 6 && draining) {
+                    if mode == 6 { hsCount(s, 14) }
+                    if until <= now && slotText(id, 13) != "" { hsCount(s, 15) }
+                    hsDrop(id, true)
+                } else {
+                    watch = slotGet(id, 0)
+                    if mode == 8 && slotText(id, 13) != "" { watch = hostNumber(id, 14) }
+                    hsPollEntry(mut descriptors, used, watch)
+                    pending[used] = id
+                    used = used + 1
+                    if wait > until - now { wait = until - now }
+                }
+            } else if mode == 5 {
                 if draining {
                     hsDrop(id, true)
                     return success("")
@@ -87,39 +147,11 @@ fn hsPoll(key: string, deadline: u64) -> Result {
                 hsPollEntry(mut descriptors, used, slotGet(id, 4))
                 pending[used] = id
                 used = used + 1
-            } else if mode == 3 {
-                until = slotGet(id, 3)
-                if slotGet(id, 8) == 0 && until <= now {
-                    hhClose(id)
-                    return success("")
-                }
-                hsPollEntry(mut descriptors, used, slotGet(id, 0))
-                pending[used] = id
-                used = used + 1
-                unread = slotBlob(id, 0)
-                if hhComplete(unread) { wait = 0 }
-                if slotGet(id, 8) == 0 && wait > until - now { wait = until - now }
-            } else if mode == 4 {
-                until = slotGet(id, 3)
-                if until <= now {
-                    hhCancel(id, 408)
-                    return success("")
-                }
-                if wait > until - now { wait = until - now }
-            } else if mode == 2 {
-                if hhStream(id) && slotGet(id, 23) == 0 {
-                    if slotGet(id, 12) != 6 {
-                        until = slotGet(id, 24)
-                        if until <= now {
-                            hhCancel(id, 408)
-                            return success("")
-                        }
-                        if wait > until - now { wait = until - now }
-                    }
-                    if hhReady(id) {
-                        hhService(id, 0)
-                        return success("")
-                    }
+            } else if mode == 3 || mode == 4 || mode == 7 || (mode == 2 && hhStream(id) && slotGet(id, 23) == 0) {
+                left = hhPoll(id, now)
+                if left == 0 { return success("") }
+                if wait > left { wait = left }
+                if mode == 2 || mode == 3 {
                     events = hhEvents(id)
                     if events != 0 {
                         hsPollEntry(mut descriptors, used, slotGet(id, 0))
@@ -127,27 +159,46 @@ fn hsPoll(key: string, deadline: u64) -> Result {
                         pending[used] = id
                         used = used + 1
                     }
-                } else {
-                    hsPollEntry(mut descriptors, used, slotGet(id, 4))
-                    pending[used] = id
-                    used = used + 1
+                    if mode == 2 {
+                        // Its reply goes first, then what the worker reports.
+                        hsPollEntry(mut descriptors, used, slotGet(id, 4))
+                        pending[used] = id
+                        used = used + 1
+                    }
                 }
+                unread = slotBlob(id, 0)
+                if mode == 3 && hhComplete(unread) {
+                    wait = 0
+                    buffered = true
+                }
+            } else if mode == 2 {
+                hsPollEntry(mut descriptors, used, slotGet(id, 4))
+                pending[used] = id
+                used = used + 1
             } else if !draining && mode == 0 {
                 until = slotGet(id, 3)
-                if until <= now { hsReject(id, slotGet(id, 26)) }
-                else {
+                if until <= now {
+                    hsReject(id, slotGet(id, 26))
+                    wait = 0
+                } else {
                     hsPollEntry(mut descriptors, used, slotGet(id, 0))
                     pending[used] = id
                     used = used + 1
                     unread = slotBlob(id, 0)
-                    if unread.len != 0 { wait = 0 }
+                    if unread.len != 0 {
+                        wait = 0
+                        buffered = true
+                    }
                     if wait > until - now { wait = until - now }
                 }
             }
             id = next
         }
         count = used
-        if concurrent || (!draining && slotGet(s, 10) < slotGet(s, 6)) {
+        pause = slotGet(s, 35)
+        if pause > now {
+            if wait > pause - now { wait = pause - now }
+        } else if concurrent || (!draining && slotGet(s, 10) < slotGet(s, 6)) {
             hsPollEntry(mut descriptors, used, slotGet(s, 0))
             count = count + 1
         }
@@ -172,38 +223,52 @@ fn hsPoll(key: string, deadline: u64) -> Result {
                 count = count + 1
             }
         }
-        if count == 0 { return failure("respond to outstanding HTTP requests first") }
+        if count == 0 && pause <= now { return failure("respond to outstanding HTTP requests first") }
         sock.pack(mut timeout, 0, wait / 1000, 8)
         sock.pack(mut timeout, 8, wait % 1000 * 1000000, 8)
         ready = linuxsys.osPollMany(mut descriptors, count, mut timeout)
-        if ready > count && ready != 0 - 4 { return failure("HTTP poll failed") }
+        if ready == 0 - 11 || ready == 0 - 12 {
+            // The kernel is short of memory. A listener never becomes
+            // writable, so this only waits before the next attempt.
+            sock.kWait(slotGet(s, 0), 1, 5)
+        } else if ready > count && ready != 0 - 4 { return failure("HTTP poll failed") }
         if ready <= count {
-            for i in reports..incoming {
-                if hsPollReady(descriptors, i) {
-                    slotPut(s, 10, text(pending[i]))
+            // QUIC goes first, but TCP peers that are ready get a pass after
+            // each batch of datagrams and after 32 reports of QUIC peers.
+            turn = slotGet(s, 37)
+            quic = turn < 32
+            if !quic && !buffered {
+                quic = true
+                for i in 0..reports { if hsPollReady(descriptors, i) { quic = false } }
+            }
+            slotSet(s, 37, 0)
+            if quic {
+                for i in reports..incoming {
+                    if hsPollReady(descriptors, i) {
+                        slotPut(s, 10, text(pending[i]))
+                        slotSet(s, 31, 2)
+                        slotSet(s, 37, turn + 1)
+                        return success("")
+                    }
+                }
+                if incoming < count && hsPollReady(descriptors, incoming) {
+                    slotPut(s, 10, "")
                     slotSet(s, 31, 2)
+                    slotSet(s, 37, 32)
                     return success("")
                 }
             }
-            if incoming < count && hsPollReady(descriptors, incoming) {
-                slotPut(s, 10, "")
-                slotSet(s, 31, 2)
-                return success("")
-            }
             if reports > used && hsPollReady(descriptors, used) {
-                if draining || slotGet(s, 10) >= slotGet(s, 6) {
-                    fd = linuxsys.osAccept(slotGet(s, 0), 2048 + 524288)
-                    if fd <= 2147483647 {
-                        if draining {
-                            block = bytes(160)
-                            state = array(1)
-                            state[0] = 503
-                            blank = bytes(1)
-                            n = directWrite(blank, mut block, state, 1)
-                            sock.kWrite(fd, block, 0, n)
-                        }
-                        sock.close(fd)
-                        hsCount(s, 14)
+                if draining {
+                    fd = hsAccept(s)?
+                    if fd != sock.error() {
+                        block = bytes(160)
+                        state = array(1)
+                        state[0] = 503
+                        blank = bytes(1)
+                        n = directWrite(blank, mut block, state, 1)
+                        sock.kWrite(fd, block, 0, n)
+                        refused = hsRefuse(s, fd)
                     }
                 } else {
                     fresh = hsIncoming(s)?
@@ -216,7 +281,23 @@ fn hsPoll(key: string, deadline: u64) -> Result {
             for i in 0..used {
                 peerId = pending[i]
                 rest = slotBlob(peerId, 0)
-                if slotGet(peerId, 2) == 5 {
+                if slotGet(peerId, 2) == 6 {
+                    if hsPollReady(descriptors, i) {
+                        report = hostReport(peerId)
+                        if report == 1 {
+                            slotSet(peerId, 2, 0)
+                            slotSet(peerId, 3, sock.now() + slotGet(s, 7))
+                            slotSet(s, 36, slotGet(s, 36) - 1)
+                            hsCount(s, 10)
+                            hsCount(s, 11)
+                        } else if report == 2 {
+                            hsCount(s, 14)
+                            hsDrop(peerId, true)
+                        }
+                    }
+                } else if slotGet(peerId, 2) == 8 {
+                    if hsPollReady(descriptors, i) && hostDiscard(peerId) { hsDrop(peerId, true) }
+                } else if slotGet(peerId, 2) == 5 {
                     if hsPollReady(descriptors, i) {
                         hsDrop(peerId, true)
                         return success("")
@@ -224,19 +305,15 @@ fn hsPoll(key: string, deadline: u64) -> Result {
                 } else if slotGet(peerId, 2) == 3 {
                     if hhComplete(rest) || hsPollReady(descriptors, i) {
                         hsRotate(s, peerId)
-                        code = hhRead(peerId)
-                        if code != 0 {
-                            if code != sock.error() { h2.goAway(slotGet(peerId, 0), slotGet(peerId, 5), code) }
-                            hhClose(peerId)
-                        }
+                        if hhRead(peerId) != 0 { hhClose(peerId) }
                         return success("")
                     }
                 } else if slotGet(peerId, 2) == 2 {
                     if hsPollReady(descriptors, i) {
-                        if hhStream(peerId) && slotGet(peerId, 23) == 0 {
+                        if (sock.unpack(descriptors, 8 * i) & 4294967295) != slotGet(peerId, 4) {
                             hsRotate(s, peerId)
                             hhService(peerId, descriptors[8 * i + 6])
-                        } else { hsReap(s, peerId, false) }
+                        } else { hsNotice(s, peerId) }
                         return success("")
                     }
                 } else if (rest.len != 0 || hsPollReady(descriptors, i)) && slotGet(peerId, 3) > sock.now() {

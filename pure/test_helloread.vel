@@ -1,4 +1,5 @@
 import helloread
+import hello
 
 // Known answers: the ServerHello of RFC 9001 appendix A.3, the ClientHello
 // of RFC 9001 appendix A.2 and the EncryptedExtensions of RFC 8448
@@ -690,8 +691,62 @@ fn pskVectors() {
     if helloread.identities(wire, 0, 100) { fail("trailing binder byte") }
 }
 
+// Write a plain ClientHello, then append the extensions spelled by tail.
+fn offering(mut data: u8[], alpn: string, tail: string) -> u64 {
+    random = bytes(32)
+    share = bytes(32)
+    empty = bytes(1)
+    put(mut share, 0, alicePublic())
+    n = hello.client(random, share, "localhost", alpn, empty, 0, mut data)
+    if n == 0 || n > 200 { fail("plain ClientHello") }
+    size = put(mut data, n, tail)
+    data[2] = (size - 4) / 256
+    data[3] = (size - 4) % 256
+    data[45] = (size - 47) / 256
+    data[46] = (size - 47) % 256
+    return size
+}
+
+// A ticket from a server that has restarted, or that owned this address
+// before, leads to a full handshake over TCP too.
+fn unknownTicket() {
+    zeros = "00000000000000000000000000000000"
+    modes = "002d00020101"
+    early = "002a0000"
+    // The identity aabb with age 0, then one 32-byte binder.
+    psk = "0029002d00080002aabb00000000002120" + zeros + zeros
+    data = heap(2048)
+    for i in 0..2 {
+        alpn = "http/1.1"
+        if i == 1 { alpn = "h2" }
+        n = offering(mut data, alpn, "")
+        if !acceptsClient(data, n, alpn) || helloread.carries(data, n, 41) ||
+            !helloread.carries(data, n, 16) || !helloread.carries(data, n, 43) { fail("plain hello") }
+        n = offering(mut data, alpn, modes + psk)
+        if !acceptsClient(data, n, alpn) || !helloread.carries(data, n, 41) ||
+            helloread.carries(data, n, 42) { fail("unknown ticket") }
+        n = offering(mut data, alpn, early + modes + psk)
+        if !acceptsClient(data, n, alpn) || !helloread.carries(data, n, 42) { fail("early data offer") }
+        for t in 0..n {
+            if acceptsClient(data, t, alpn) || helloread.carries(data, t, 99) { fail("truncated offer") }
+        }
+        // The offer still has to be the last extension, whole and usable.
+        n = offering(mut data, alpn, modes + psk + "0a0a0000")
+        if acceptsClient(data, n, alpn) { fail("ticket before another extension") }
+        n = offering(mut data, alpn, psk)
+        if acceptsClient(data, n, alpn) { fail("ticket without key exchange modes") }
+        n = offering(mut data, alpn, early)
+        if acceptsClient(data, n, alpn) { fail("early data without a ticket") }
+        n = offering(mut data, alpn, "002a000100" + modes + psk)
+        if acceptsClient(data, n, alpn) { fail("early data with a body") }
+        n = offering(mut data, alpn, modes + "0029002c00080002aabb0000000000201f" + zeros + "000000000000000000000000000000")
+        if acceptsClient(data, n, alpn) { fail("short binder") }
+    }
+}
+
 fn main() {
     pskVectors()
+    unknownTicket()
     serverTests()
     clientTests()
     clientLimits()

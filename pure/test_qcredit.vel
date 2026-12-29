@@ -1,0 +1,78 @@
+// Receive credit for one large upload, sent over loopback UDP.
+import linuxsys
+import sock
+import quic
+import qpath
+import qupdate
+
+fn receiver(mut port: u64[]) -> u64 {
+    fd = sock.socketDescriptor(linuxsys.osSocket(2, 2 + 2048 + 524288, 0))
+    if fd == ~0 { fail("UDP socket") }
+    addr = bytes(16)
+    random = bytes(8)
+    for attempt in 0..100 {
+        if linuxsys.osRandom(mut random, 0) != 8 { fail("random port") }
+        port[0] = 20000 + sock.unpack(random, 0) % 40000
+        sock.address(mut addr, 2130706433, port[0])
+        if linuxsys.osBind(fd, addr) == 0 { return fd }
+    }
+    fail("no free port")
+    return ~0
+}
+
+// The peer learns the client's address from its first datagram.
+fn meet(peer: u64, client: u64, mut address: u8[]) {
+    data = bytes(16)
+    if !sock.waitUntil(client, 1, sock.now() + 5000) || sock.kWrite(client, data, 0, 1) != 1 ||
+        !sock.waitUntil(peer, 0, sock.now() + 5000) ||
+        linuxsys.osRecvFrom(peer, mut data, mut address) != 1 { fail("loopback") }
+}
+
+// A full-size upload on one of two streams. Credit never runs dry, never
+// exceeds twice the received bytes plus the first window and ends exactly at
+// the arena. The other stream keeps its first window.
+fn growth() {
+    io = array(4608)
+    ids = bytes(60)
+    port = array(1)
+    address = bytes(16)
+    peer = receiver(mut port)
+    local = sock.udp(2130706433, port[0])
+    if local == ~0 || !quic.init(mut io, mut ids, true) { fail("connection") }
+    meet(peer, local, mut address)
+    secret = bytes(32)
+    if !qupdate.install(mut io, secret, secret) || !qpath.bind(mut io, address) { fail("connection state") }
+    io[12] = 1
+    io[22] = 1
+    io[27] = 16777216 + 32768
+    io[31] = 2
+    qpath.first(mut io, ids)
+    key = bytes(44)
+    progress = array(16)
+    updates = 0
+    for i in 0..io[27] / 1024 {
+        progress[14] = (i + 1) * 1024
+        before = quic.streamCredit(io, 1)
+        // With every frame bundle in flight the update waits for an ACK.
+        for j in 0..16 { io[32 + 150 * j] = 1 }
+        if !quic.grantCredit(local, mut io, ids, key, progress) || quic.streamCredit(io, 1) != before { fail("full queue") }
+        quic.acknowledge(mut io, 0, 0, ~0)
+        for j in 0..16 { io[32 + 150 * j] = 0 }
+        if !quic.grantCredit(local, mut io, ids, key, progress) { fail("credit") }
+        limit = quic.streamCredit(io, 1)
+        if limit != before {
+            updates = updates + 1
+            quic.acknowledge(mut io, 2, 0, ~0)
+        }
+        if limit < before || limit > io[27] || limit > 2 * progress[14] + 262144 { fail("too much credit") }
+        if limit != io[27] && (limit - progress[14]) * 2 <= progress[14] { fail("too little credit") }
+    }
+    if quic.streamCredit(io, 1) != io[27] || quic.streamCredit(io, 0) != 262144 || updates > 24 { fail("final credit") }
+    sock.close(peer)
+    sock.close(local)
+}
+
+fn main() {
+    growth()
+    linuxsys.osExit(0)
+}

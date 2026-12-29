@@ -1,3 +1,4 @@
+import cert
 import certfetch
 import sock
 
@@ -5,7 +6,44 @@ fn check(ip: u64) {
     if certfetch.publicAddress(ip) { fail("non-public certificate destination") }
 }
 
+// Bytes 40 onwards hold the location for issuer downloads, then a zero.
+fn allows(mode: u64, path: string, location: string) -> bool {
+    policy = heap(41 + path.len)
+    policy[3] = mode
+    policy[6] = path.len + 1
+    for i in 0..path.len { policy[40 + i] = path[i] }
+    // An AIA location is a URI [6] in the certificate.
+    uri = "http://127.0.0.1:8080" + location
+    der = heap(uri.len + 2)
+    der[0] = 134
+    der[1] = uri.len
+    for i in 0..uri.len { der[i + 2] = uri[i] }
+    return certfetch.approved(der, cert.field(der, 0, der.len, 134), policy)
+}
+
+fn locations() {
+    if allows(0, "", "/ca.der") || allows(3, "", "/ca.der") || allows(3, "/ca.der", "/ca.der") {
+        fail("followed an issuer location without permission")
+    }
+    if !allows(1, "", "/any?x=1") || !allows(2, "", "/any?x=1") { fail("unrestricted issuer location") }
+    if !allows(2, "/ca.der", "/ca.der") || allows(2, "/ca.der", "/ca.derx") || allows(2, "/ca.der", "/ca.de") ||
+        allows(2, "/ca.der", "/x/ca.der") || allows(2, "/ca.der", "/CA.der") || allows(2, "/ca.der", "") {
+        fail("exact issuer document")
+    }
+    if !allows(2, "/get?id=1/", "/get?id=1/") || allows(2, "/get?id=1/", "/get?id=1/2") { fail("query document") }
+    if !allows(2, "/pki/", "/pki/a.der") || !allows(2, "/pki/", "/pki/a/b.der") || !allows(2, "/pki/", "/pki/a%20b") ||
+        !allows(2, "/pki/", "/pki/..a/.b") || !allows(2, "/pki/", "/pki/") { fail("issuer directory") }
+    if allows(2, "/pki/", "/pki") || allows(2, "/pki/", "/pkix/a") || allows(2, "/pki/", "/pki/../a") ||
+        allows(2, "/pki/", "/pki/a/./b") || allows(2, "/pki/", "/pki/..") || allows(2, "/pki/", "/pki/a/.") ||
+        allows(2, "/pki/", "/pki/%2e%2E/a") || allows(2, "/pki/", "/pki/a%2fb") || allows(2, "/pki/", "/pki/a%5Cb") ||
+        allows(2, "/pki/", "/pki/a%252e") || allows(2, "/pki/", "/pki/a%0a") || allows(2, "/pki/", "/pki/a%7f") ||
+        allows(2, "/pki/", "/pki/a%3fb") || allows(2, "/pki/", "/pki/a%3bb") || allows(2, "/pki/", "/pki/a%23b") ||
+        allows(2, "/pki/", "/pki/a?b") || allows(2, "/pki/", "/pki/a#b") || allows(2, "/pki/", "/pki/a;b") ||
+        allows(2, "/pki/", "/pki/a%2") || allows(2, "/pki/", "/pki/a%gg") { fail("left the issuer directory") }
+}
+
 fn main() {
+    locations()
     check(0)
     check(0x0affffff)
     check(0x64400000)
@@ -38,6 +76,9 @@ fn main() {
         certfetch.destination(host, 0, host.len, 80, policy, 0) != ~0 {
         fail("certificate fetch origin port")
     }
+    // Status downloads alone may still use the configured origin.
+    policy[3] = 3
+    if certfetch.destination(host, 0, host.len, 8080, policy, 0) != 0x7f000001 { fail("status origin") }
     policy[3] = 1
     if certfetch.destination(host, 0, host.len, 80, policy, 0) != ~0 { fail("public loopback") }
 }

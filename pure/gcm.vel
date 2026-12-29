@@ -10,8 +10,12 @@
 // H = E(K, 0^128) and J0 = nonce || 00000001. The keystream starts at
 // inc32(J0) and the tag is GHASH_H(A || C || len64(A) || len64(C)) XOR
 // E(K, J0), with A and C zero padded to whole blocks and lengths in bits.
-// GHASH multiplies in GF(2^128) bit by bit with masks, without tables or
-// branches on secret data.
+// GHASH multiplies in GF(2^128) with integer multiplication and masks,
+// without tables or branches on secret data.
+//
+// The GHASH state is four words: the running value Y and then H, each as a
+// high and a low big-endian half. E(K, J0) is a separate block. Both and the
+// AES workspace are cleared before returning.
 import aes
 
 fn maxLength() -> u64 {
@@ -20,81 +24,101 @@ fn maxLength() -> u64 {
 
 // Big-endian word from data[at..at + 8].
 fn load64(data: u8[], at: u64) -> u64 {
-    value = 0
-    for k in 0..8 {
-        value = (value << 8) | data[at + k]
-    }
-    return value
+    return (data[at] << 56) | (data[at + 1] << 48) | (data[at + 2] << 40) | (data[at + 3] << 32) |
+        (data[at + 4] << 24) | (data[at + 5] << 16) | (data[at + 6] << 8) | data[at + 7]
 }
 
-// Counter block nonce[0..12] || be32(value).
-fn counterBlock(nonce: u8[], value: u64, mut block: u8[]) {
-    for k in 0..12 {
-        block[k] = nonce[k]
-    }
-    block[12] = (value >> 24) & 255
-    block[13] = (value >> 16) & 255
-    block[14] = (value >> 8) & 255
-    block[15] = value & 255
+// Reverse the bytes, or all the bits, of a word.
+fn swap(x: u64) -> u64 {
+    a = ((x >> 8) & 0x00ff00ff00ff00ff) | ((x & 0x00ff00ff00ff00ff) << 8)
+    b = ((a >> 16) & 0x0000ffff0000ffff) | ((a & 0x0000ffff0000ffff) << 16)
+    return (b >> 32) | (b << 32)
 }
 
-// state[0..2] holds Y and state[2..4] holds H, each as the high and low
-// big-endian halves of the block. Replace Y with Y * H. Bit 0 of a block is
-// the most significant bit of its first byte. Each step adds V to Z under a
-// mask from the next bit of Y, then shifts V one bit toward the end of the
-// block and folds the bit shifted out back in with R = 11100001 || 0^120.
+fn reverse(x: u64) -> u64 {
+    a = ((x >> 1) & 0x5555555555555555) | ((x & 0x5555555555555555) << 1)
+    b = ((a >> 2) & 0x3333333333333333) | ((a & 0x3333333333333333) << 2)
+    c = ((b >> 4) & 0x0f0f0f0f0f0f0f0f) | ((b & 0x0f0f0f0f0f0f0f0f) << 4)
+    return swap(c)
+}
+
+// The low 64 bits of the carry-less product. Each factor is split into four
+// parts that keep every fourth bit, so the integer product of two parts adds
+// ones only in every fourth column. A sum of at most fifteen carries into
+// the three unused columns above it, which the masks remove. Only the last
+// used column can reach sixteen, and that carry leaves the word.
+fn carryless(x: u64, y: u64) -> u64 {
+    m0 = 0x1111111111111111
+    m1 = 0x2222222222222222
+    m2 = 0x4444444444444444
+    m3 = 0x8888888888888888
+    x0 = x & m0
+    x1 = x & m1
+    x2 = x & m2
+    x3 = x & m3
+    y0 = y & m0
+    y1 = y & m1
+    y2 = y & m2
+    y3 = y & m3
+    z0 = (x0 * y0) ^ (x1 * y3) ^ (x2 * y2) ^ (x3 * y1)
+    z1 = (x0 * y1) ^ (x1 * y0) ^ (x2 * y3) ^ (x3 * y2)
+    z2 = (x0 * y2) ^ (x1 * y1) ^ (x2 * y0) ^ (x3 * y3)
+    z3 = (x0 * y3) ^ (x1 * y2) ^ (x2 * y1) ^ (x3 * y0)
+    return (z0 & m0) | (z1 & m1) | (z2 & m2) | (z3 & m3)
+}
+
+// Replace Y with Y * H. Bit 0 of a block is the most significant bit of its
+// first byte, so the integer product is the bit-reversed field product
+// shifted right by one.
+//
+// Karatsuba needs three 128-bit products. The high half of each comes from
+// the low half of the product of the reversed factors. Reduction replaces
+// x^128 by x^7 + x^2 + x + 1, twice.
 fn multiply(mut state: u64[]) {
-    xhi = state[0]
-    xlo = state[1]
-    vhi = state[2]
-    vlo = state[3]
-    zhi = 0
-    zlo = 0
-    r = 225 << 56
-    count = 0
-    while count < 128 {
-        take = 0 - (xhi >> 63)
-        zhi = zhi ^ (vhi & take)
-        zlo = zlo ^ (vlo & take)
-        xhi = (xhi << 1) | (xlo >> 63)
-        xlo = xlo << 1
-        fold = 0 - (vlo & 1)
-        vlo = (vlo >> 1) | (vhi << 63)
-        vhi = (vhi >> 1) ^ (r & fold)
-        count = count + 1
-    }
-    state[0] = zhi
-    state[1] = zlo
+    hi = state[0]
+    lo = state[1]
+    h1 = state[2]
+    h0 = state[3]
+    a = carryless(lo, h0)
+    b = carryless(hi, h1)
+    c = carryless(hi ^ lo, h1 ^ h0) ^ a ^ b
+    rh = reverse(hi)
+    rl = reverse(lo)
+    r1 = reverse(h1)
+    r0 = reverse(h0)
+    ra = carryless(rl, r0)
+    rb = carryless(rh, r1)
+    rc = reverse(carryless(rh ^ rl, r1 ^ r0) ^ ra ^ rb) >> 1
+    // The 255-bit product, low word first.
+    p1 = (reverse(ra) >> 1) ^ c
+    p2 = b ^ rc
+    p3 = reverse(rb) >> 1
+    // Shift left by one bit.
+    q3 = (p3 << 1) | (p2 >> 63)
+    q2 = (p2 << 1) | (p1 >> 63)
+    q1 = (p1 << 1) | (a >> 63)
+    q0 = a << 1
+    q2 = q2 ^ q0 ^ (q0 >> 1) ^ (q0 >> 2) ^ (q0 >> 7)
+    q1 = q1 ^ (q0 << 63) ^ (q0 << 62) ^ (q0 << 57)
+    state[0] = q3 ^ q1 ^ (q1 >> 1) ^ (q1 >> 2) ^ (q1 >> 7)
+    state[1] = q2 ^ (q1 << 63) ^ (q1 << 62) ^ (q1 << 57)
 }
 
-// XOR data[start..start + 16] into Y, reading zero at and beyond stop, and
-// multiply by H. The caller keeps stop within data.
-fn absorb(mut state: u64[], data: u8[], start: u64, stop: u64) {
-    hi = 0
-    lo = 0
-    for k in 0..16 {
-        b = 0
-        if start + k < stop {
-            b = data[start + k]
-        }
-        if k < 8 {
-            hi = (hi << 8) | b
-        } else {
-            lo = (lo << 8) | b
-        }
-    }
-    state[0] = state[0] ^ hi
-    state[1] = state[1] ^ lo
-    multiply(mut state)
-}
-
-// GHASH the first n bytes of data, zero padded to whole blocks.
+// GHASH the first n bytes of data, zero padded to whole blocks. The caller
+// keeps n within data.
 fn absorbAll(mut state: u64[], data: u8[], n: u64) {
-    at = 0
-    while at < n {
-        absorb(mut state, data, at, n)
-        at = at + 16
+    whole = n / 16
+    for i in 0..whole {
+        state[0] = state[0] ^ load64(data, 16 * i)
+        state[1] = state[1] ^ load64(data, 16 * i + 8)
+        multiply(mut state)
     }
+    rest = n % 16
+    if rest == 0 { return }
+    for i in 0..rest {
+        state[i / 8] = state[i / 8] ^ (data[16 * whole + i] << (56 - 8 * (i % 8)))
+    }
+    multiply(mut state)
 }
 
 // Final GHASH block: the AAD and text lengths in bits as 64-bit words.
@@ -104,60 +128,67 @@ fn absorbLengths(mut state: u64[], an: u64, n: u64) {
     multiply(mut state)
 }
 
-// Expand the key, set Y = 0 and H = E(K, 0^128) in state and write E(K, J0)
-// to first.
-fn prepare(key: u8[], nonce: u8[], mut schedule: u8[], mut state: u64[], mut first: u8[]) -> bool {
-    if key.len != 16 || nonce.len != 12 || state.len < 4 || first.len < 16 { return false }
-    if !aes.expand(key, mut schedule) { return false }
-    zero = bytes(16)
-    h = bytes(16)
-    if !aes.block(schedule, zero, mut h) { return false }
+// Set AES block i to nonce[0..12] || be32(value).
+fn counterBlock(mut w: u64[], i: u64, nonce: u8[], value: u64) {
+    tail = nonce[8] | (nonce[9] << 8) | (nonce[10] << 16) | (nonce[11] << 24)
+    w[8 + 2 * i] = aes.load(nonce, 0)
+    w[9 + 2 * i] = tail | swap(value & 0xffffffff)
+}
+
+// Load the round keys, set Y = 0 and H = E(K, 0^128) in state and write
+// E(K, J0) to first. The other two blocks of the pass go unused.
+fn prepare(key: u8[], nonce: u8[], mut w: u64[], mut state: u64[], mut first: u8[]) -> bool {
+    if key.len != 16 || nonce.len != 12 { return false }
+    schedule = bytes(176)
+    ok = aes.expand(key, mut schedule) && aes.keys(schedule, mut w)
+    for i in 0..176 { schedule[i] = 0 }
+    if !ok { return false }
+    for i in 8..16 { w[i] = 0 }
+    counterBlock(mut w, 1, nonce, 1)
+    if !aes.four(mut w) { return false }
     state[0] = 0
     state[1] = 0
-    state[2] = load64(h, 0)
-    state[3] = load64(h, 8)
-    j0 = bytes(16)
-    counterBlock(nonce, 1, mut j0)
-    return aes.block(schedule, j0, mut first)
+    state[2] = swap(w[8])
+    state[3] = swap(w[9])
+    aes.store(mut first, 0, w[10])
+    aes.store(mut first, 8, w[11])
+    return true
 }
 
 // XOR input[0..n] with the keystream that starts at counter 2 into out[0..n].
-// When sealing, each ciphertext block is also absorbed from a local copy,
-// zero padded after a partial final block.
-fn crypt(schedule: u8[], nonce: u8[], input: u8[], n: u64, mut out: u8[], mut state: u64[],
-    sealing: bool) -> bool {
-    counter = bytes(16)
-    stream = bytes(16)
-    piece = bytes(16)
+fn crypt(mut w: u64[], nonce: u8[], input: u8[], n: u64, mut out: u8[]) -> bool {
     value = 2
     at = 0
     while at < n {
-        counterBlock(nonce, value, mut counter)
-        if !aes.block(schedule, counter, mut stream) { return false }
-        count = n - at
-        if count > 16 {
-            count = 16
+        for i in 0..4 { counterBlock(mut w, i, nonce, value + i) }
+        if !aes.four(mut w) { return false }
+        if n - at >= 64 {
+            for i in 0..8 {
+                x = aes.load(input, at + 8 * i) ^ w[8 + i]
+                aes.store(mut out, at + 8 * i, x)
+            }
+        } else {
+            for i in 0..n - at {
+                out[at + i] = input[at + i] ^ ((w[8 + i / 8] >> (8 * (i % 8))) & 255)
+            }
         }
-        for k in 0..count {
-            piece[k] = input[at + k] ^ stream[k]
-            out[at + k] = piece[k]
-        }
-        if sealing {
-            absorb(mut state, piece, 0, count)
-        }
-        value = (value + 1) & 4_294_967_295
-        at = at + 16
+        value = value + 4
+        at = at + 64
     }
     return true
 }
 
 // Write GHASH XOR E(K, J0) as 16 bytes at out[at].
 fn writeTag(state: u64[], first: u8[], mut out: u8[], at: u64) {
-    for k in 0..8 {
-        shift = 56 - 8 * k
-        out[at + k] = ((state[0] >> shift) & 255) ^ first[k]
-        out[at + 8 + k] = ((state[1] >> shift) & 255) ^ first[8 + k]
-    }
+    aes.store(mut out, at, swap(state[0]) ^ aes.load(first, 0))
+    aes.store(mut out, at + 8, swap(state[1]) ^ aes.load(first, 8))
+}
+
+// Clear the AES workspace, H and E(K, J0).
+fn wipe(mut w: u64[], mut state: u64[], mut first: u8[]) {
+    aes.wipe(mut w)
+    aes.wipe(mut state)
+    for i in 0..first.len { first[i] = 0 }
 }
 
 // Encrypt input[0..n] under key and nonce with aad[0..an]. Write the
@@ -165,15 +196,18 @@ fn writeTag(state: u64[], first: u8[], mut out: u8[], at: u64) {
 fn seal(key: u8[], nonce: u8[], aad: u8[], an: u64, input: u8[], n: u64, mut out: u8[]) -> bool {
     if an > maxLength() || n > maxLength() || an > aad.len || n > input.len ||
         out.len < n + 16 { return false }
-    schedule = bytes(176)
+    w = array(aes.workWords())
     state = array(4)
     first = bytes(16)
-    if !prepare(key, nonce, mut schedule, mut state, mut first) { return false }
-    absorbAll(mut state, aad, an)
-    if !crypt(schedule, nonce, input, n, mut out, mut state, true) { return false }
-    absorbLengths(mut state, an, n)
-    writeTag(state, first, mut out, n)
-    return true
+    ok = prepare(key, nonce, mut w, mut state, mut first) && crypt(mut w, nonce, input, n, mut out)
+    if ok {
+        absorbAll(mut state, aad, an)
+        absorbAll(mut state, out, n)
+        absorbLengths(mut state, an, n)
+        writeTag(state, first, mut out, n)
+    }
+    wipe(mut w, mut state, mut first)
+    return ok
 }
 
 // Verify and decrypt input[0..n], a ciphertext followed by its 16-byte tag.
@@ -183,20 +217,19 @@ fn open(key: u8[], nonce: u8[], aad: u8[], an: u64, input: u8[], n: u64, mut out
     if n < 16 || n - 16 > maxLength() || an > maxLength() || an > aad.len || n > input.len ||
         out.len < n - 16 { return false }
     size = n - 16
-    schedule = bytes(176)
+    w = array(aes.workWords())
     state = array(4)
     first = bytes(16)
-    if !prepare(key, nonce, mut schedule, mut state, mut first) { return false }
-    absorbAll(mut state, aad, an)
-    absorbAll(mut state, input, size)
-    absorbLengths(mut state, an, size)
-    expected = bytes(16)
-    writeTag(state, first, mut expected, 0)
-    // Accumulate every difference, then branch once on the public verdict.
-    diff = 0
-    for k in 0..16 {
-        diff = diff | (expected[k] ^ input[size + k])
+    ok = prepare(key, nonce, mut w, mut state, mut first)
+    if ok {
+        absorbAll(mut state, aad, an)
+        absorbAll(mut state, input, size)
+        absorbLengths(mut state, an, size)
+        // Combine every difference, then branch once on the public verdict.
+        ok = ((swap(state[0]) ^ aes.load(first, 0) ^ aes.load(input, size)) |
+            (swap(state[1]) ^ aes.load(first, 8) ^ aes.load(input, size + 8))) == 0
     }
-    if diff != 0 { return false }
-    return crypt(schedule, nonce, input, size, mut out, mut state, false)
+    if ok { ok = crypt(mut w, nonce, input, size, mut out) }
+    wipe(mut w, mut state, mut first)
+    return ok
 }

@@ -14,10 +14,19 @@ fn hcOrigin(origin: HostURL) -> string {
     return "http://" + hcAuthority(origin, false)
 }
 
-fn hcClose(ch: tlsio.Channel) -> bool {
-    if ch.pid != 0 { return tlsio.finish(ch) }
+// Neither a stalled peer nor a stalled relay can hold the caller past until.
+// A relay that was forked for another job may have inherited a plain socket,
+// so end the connection itself and not only this descriptor.
+fn hcClose(ch: tlsio.Channel, near: u64, complete: bool, until: u64) -> bool {
+    if ch.pid != 0 { return tlsio.closeBy(ch, near, complete, until) }
+    linuxsys.osShutdown(ch.fd, 2)
     sock.close(ch.fd)
     return true
+}
+
+// Everything except a body that runs to EOF has a boundary of its own.
+fn hcBounded(head: HcHead, method: string) -> bool {
+    return head.framing != 0 || head.status == 204 || head.status == 304 || method == "HEAD"
 }
 
 fn hcConnect(origin: HostURL, ms: u64) -> Result<u64> {
@@ -43,18 +52,18 @@ fn hcLines(fields: string) -> string {
     return fields + "\r\n"
 }
 
-fn hcRequest(ch: tlsio.Channel, deadline: u64, origin: HostURL, absolute: bool, keep: bool,
-    method: string, fields: string, body: u8[]) -> Result {
+fn hcRequest(origin: HostURL, absolute: bool, keep: bool, method: string, fields: string,
+    count: u64) -> string {
     target = origin.target
     if absolute { target = hcOrigin(origin) + target }
     connection = "close"
     if keep { connection = "keep-alive" }
     head = method + " " + target + " HTTP/1.1\r\nHost: " + hcAuthority(origin, false) +
         "\r\nConnection: " + connection + "\r\n" + hcLines(fields)
-    if body.len != 0 || method == "POST" || method == "PUT" || method == "PATCH" {
-        head = head + "Content-Length: " + text(body.len) + "\r\n"
+    if count != 0 || method == "POST" || method == "PUT" || method == "PATCH" {
+        head = head + "Content-Length: " + text(count) + "\r\n"
     }
-    return hcWrite(ch.fd, deadline, head + "\r\n", body)
+    return head + "\r\n"
 }
 
 // first..last in input holds bytes read past the final head. Separate
@@ -127,25 +136,12 @@ fn hcTunnel(fd: u64, origin: HostURL, deadline: u64) -> Result {
     return success("")
 }
 
-// A nested TLS connection has two relays. Close the origin first, then
-// the proxy. A stalled relay must not grant the attempt a second deadline.
-fn hcProxyFinish(ch: tlsio.Channel, complete: bool, deadline: u64) -> bool {
-    if ch.pid == 0 { return hcClose(ch) }
-    if deadline != 0 {
-        linuxsys.osShutdown(ch.fd, 1)
-        drain = bytes(1024)
-        while sock.waitUntil(ch.fd, 0, deadline) {
-            n = sock.kRead(ch.fd, mut drain, 0, drain.len)
-            if n == 0 || n == ~0 { return tlsio.finishMessage(ch, complete) }
-        }
-    }
-    linuxsys.osKill(ch.pid, 9)
-    tlsio.finish(ch)
-    return false
-}
-
+// near receives the exit watch of the returned channel, then the one of an
+// HTTPS proxy underneath it. Slots 27 and 28 hold that outer channel.
 fn hcDial(origin: HostURL, proxy: string, tunnel: bool, job: u64, alpn: string,
-    connectMs: u64, deadline: u64) -> Result<tlsio.Channel> {
+    connectMs: u64, deadline: u64, mut near: u64[]) -> Result<tlsio.Channel> {
+    near[0] = ~0
+    near[1] = ~0
     peer = origin
     if proxy != "" {
         peer = hostURL(proxy)?
@@ -160,36 +156,47 @@ fn hcDial(origin: HostURL, proxy: string, tunnel: bool, job: u64, alpn: string,
         // origin is allowed to receive a configured client certificate.
         empty = heap(0)
         trust = slotBlob(job, 5)
-        transport = tlsio.clientAuth(fd, peer.host, "http/1.1", trust, empty, empty, deadline)
+        guard = tlsio.watch()
+        transport = tlsio.clientAuth(fd, peer.host, "http/1.1", trust, empty, empty, deadline, guard.far)
+        sock.close(guard.far)
         sock.close(fd)
-        if transport.fd == ~0 { return failure("HTTPS proxy TLS handshake failed") }
+        if transport.fd == ~0 {
+            sock.close(guard.near)
+            return failure("HTTPS proxy TLS handshake failed")
+        }
+        near[0] = guard.near
     }
     if proxy != "" && (origin.secure || tunnel) {
         result = hcTunnel(transport.fd, origin, deadline)
         if !result.ok {
-            hcProxyFinish(transport, false, 0)
+            hcClose(transport, near[0], false, 0)
             return failure(result.error)
         }
     }
     if !origin.secure { return success(transport) }
+    guard = tlsio.watch()
     ch = tlsio.unavailable()
     if job == 0 {
-        ch = openTLSUntil(transport.fd, origin.host, alpn, "", deadline)
+        ch = openTLSUntil(transport.fd, origin.host, alpn, "", deadline, guard.far)
     } else {
         trust = slotBlob(job, 5)
         certificate = slotBlob(job, 6)
         seed = slotBlob(job, 7)
-        ch = tlsio.clientAuth(transport.fd, origin.host, alpn, trust, seed, certificate, deadline)
+        ch = tlsio.clientAuth(transport.fd, origin.host, alpn, trust, seed, certificate, deadline, guard.far)
     }
+    sock.close(guard.far)
     if ch.fd == ~0 {
-        hcProxyFinish(transport, false, 0)
+        sock.close(guard.near)
+        hcClose(transport, near[0], false, 0)
         return failure("HTTP TLS handshake failed")
     }
     if transport.pid == 0 { sock.close(transport.fd) }
     else {
         slotSet(job, 27, transport.fd)
         slotSet(job, 28, transport.pid)
+        near[1] = near[0]
     }
+    near[0] = guard.near
     return success(ch)
 }
 
@@ -215,12 +222,15 @@ fn hcBody(fd: u64, deadline: u64, head: HcHead, method: string, limit: u64,
     return snapshot(data, 0, cursor.end)
 }
 
-fn hcReadText(ch: tlsio.Channel, deadline: u64, method: string, mut code: u64[]) -> Result {
+// info receives the final status and whether the message had a boundary.
+fn hcExchange(fd: u64, deadline: u64, request: string, data: u8[], method: string,
+    mut info: u64[]) -> Result<Blob> {
+    hcWrite(fd, deadline, request, data)?
     input = bytes(8192)
-    head = hcHead(ch.fd, deadline, 0, mut input)?
-    code[0] = head.status
-    body = hcBody(ch.fd, deadline, head, method, 16_777_216, mut input)?
-    return bytesText(body)
+    head = hcHead(fd, deadline, 0, mut input)?
+    info[0] = head.status
+    if hcBounded(head, method) { info[1] = 1 }
+    return hcBody(fd, deadline, head, method, 16_777_216, mut input)
 }
 
 fn fetchNative(url: string, data: string, media: string, connectMs: u64, timeoutMs: u64,
@@ -231,13 +241,16 @@ fn fetchNative(url: string, data: string, media: string, connectMs: u64, timeout
     deadline = sock.now() + timeoutMs
     method = "GET"
     if media != "" { method = "POST" }
-    ch = hcDial(origin, "", false, 0, "http/1.1", connectMs, deadline)?
-    sent = hcRequest(ch, deadline, origin, false, false, method, media, body)
-    if !sent.ok {
-        hcClose(ch)
-        return failure(sent.error)
+    near = array(2)
+    ch = hcDial(origin, "", false, 0, "http/1.1", connectMs, deadline, mut near)?
+    info = array(2)
+    request = hcRequest(origin, false, false, method, media, body.len)
+    response = hcExchange(ch.fd, deadline, request, body, method, mut info)
+    code[0] = info[0]
+    if !response.ok {
+        hcClose(ch, near[0], false, 0)
+        return failure(response.error)
     }
-    response = hcReadText(ch, deadline, method, mut code)
-    if !hcClose(ch) { return failure("HTTP TLS transfer failed") }
-    return response
+    if !hcClose(ch, near[0], info[1] != 0, deadline) { return failure("HTTP TLS transfer failed") }
+    return bytesText(response.value)
 }

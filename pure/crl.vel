@@ -2,6 +2,7 @@
 // result is only evidence after the caller verifies the exact signed bytes.
 import cert
 import certnames
+import dns
 
 fn same(a: u8[], start: u64, end: u64, b: u8[], first: u64, last: u64) -> bool {
     return end >= start && last >= first && end - start == last - first &&
@@ -48,6 +49,139 @@ fn dateEnd(data: u8[], at: u64, end: u64) -> u64 {
     t = cert.field(data, at, end, data[at])
     if t.end - t.data != 13 + 2 * (data[at] - 23) || certnames.stamp(data, t.data, t.end) == ~0 { return 0 }
     return t.end
+}
+
+// The issuer Name of a CertificateList lies between p[0] and p[1]. The
+// signed part ends at p[2] and the list at p[3].
+fn heading(data: u8[], mut p: u64[]) -> bool {
+    envelope = cert.field(data, 0, data.len, 48)
+    if envelope.end == 0 || envelope.end != data.len { return false }
+    tbs = cert.field(data, envelope.data, envelope.end, 48)
+    if tbs.end == 0 || tbs.end == tbs.data { return false }
+    pos = tbs.data
+    if data[pos] == 2 {
+        version = cert.field(data, pos, tbs.end, 2)
+        if version.end - version.data != 1 || data[version.data] != 1 { return false }
+        pos = version.end
+    }
+    alg = cert.field(data, pos, tbs.end, 48)
+    issuer = cert.field(data, alg.end, tbs.end, 48)
+    if alg.end == 0 || issuer.end == 0 || issuer.data == issuer.end { return false }
+    p[0] = alg.end
+    p[1] = issuer.end
+    p[2] = tbs.end
+    p[3] = envelope.end
+    return true
+}
+
+// What a configured list can be used for, whatever its dates, scope or
+// signer. 0 is not a CertificateList. 2 is a delta or indirect list, which
+// is never usable alone and can hold revocations that no other configured
+// list shows. Every other list is 1 and is judged each time it is used.
+fn kind(data: u8[]) -> u64 {
+    p = array(4)
+    if !heading(data, mut p) { return 0 }
+    signer = cert.field(data, p[2], p[3], 48)
+    sealed = cert.field(data, signer.end, p[3], 3)
+    at = dateEnd(data, p[1], p[2])
+    if signer.end == 0 || sealed.end != p[3] || sealed.end <= sealed.data + 1 || at == 0 { return 0 }
+    if at < p[2] && (data[at] == 23 || data[at] == 24) { at = dateEnd(data, at, p[2]) }
+    if at == 0 { return 0 }
+    if at < p[2] && data[at] == 48 {
+        entries = cert.field(data, at, p[2], 48)
+        if entries.end == 0 { return 0 }
+        at = entries.end
+    }
+    if at == p[2] { return 1 }
+    wrapper = cert.field(data, at, p[2], 160)
+    list = cert.field(data, wrapper.data, wrapper.end, 48)
+    if wrapper.end != p[2] || list.end != p[2] { return 0 }
+    at = list.data
+    while at < list.end {
+        ext = cert.field(data, at, list.end, 48)
+        oid = cert.field(data, ext.data, ext.end, 6)
+        if ext.end == 0 || oid.end == 0 || oid.end == ext.end { return 0 }
+        if oid.end - oid.data == 3 && data[oid.data] == 85 && data[oid.data + 1] == 29 {
+            code = data[oid.data + 2]
+            if code == 27 || (code == 28 && indirect(data, oid.end, ext.end)) { return 2 }
+        }
+        at = ext.end
+    }
+    return 1
+}
+
+// issuingDistributionPoint with indirectCRL [4]. Treat bad framing as set.
+fn indirect(data: u8[], start: u64, end: u64) -> bool {
+    pos = start
+    if data[pos] == 1 {
+        flag = cert.field(data, pos, end, 1)
+        if flag.end == 0 || flag.end == end { return true }
+        pos = flag.end
+    }
+    value = cert.field(data, pos, end, 4)
+    point = cert.field(data, value.data, value.end, 48)
+    if value.end != end || point.end != end { return true }
+    at = point.data
+    while at < end {
+        item = cert.field(data, at, end, data[at])
+        if item.end == 0 || (data[at] == 132 && (item.data == item.end || data[item.data] != 0)) { return true }
+        at = item.end
+    }
+    return false
+}
+
+// Whether a list speaks for the certificate's issuer, whatever its state.
+// A list with the same names in another string type or case cannot be used
+// as evidence, so it counts as well rather than being passed over.
+fn claims(data: u8[], leaf: u8[], lp: u64[]) -> bool {
+    p = array(4)
+    if lp.len < 19 || !heading(data, mut p) { return true }
+    if same(data, p[0], p[1], leaf, lp[6], lp[7]) { return true }
+    return resembles(data, p[0], p[1], leaf, lp[6], lp[7])
+}
+
+fn resembles(a: u8[], start: u64, end: u64, b: u8[], first: u64, last: u64) -> bool {
+    left = cert.field(a, start, end, 48)
+    right = cert.field(b, first, last, 48)
+    i = left.data
+    j = right.data
+    while i < left.end && j < right.end {
+        if a[i] == 49 || a[i] == 48 {
+            // The same RDN and attribute structure on both sides.
+            if b[j] != a[i] { return false }
+            x = cert.field(a, i, left.end, a[i])
+            y = cert.field(b, j, right.end, b[j])
+            if x.end == 0 || y.end == 0 { return false }
+            i = x.data
+            j = y.data
+        } else {
+            x = cert.field(a, i, left.end, a[i])
+            y = cert.field(b, j, right.end, b[j])
+            if x.end == 0 || y.end == 0 || (a[i] == 6) != (b[j] == 6) { return false }
+            if a[i] == 6 {
+                if !same(a, x.data, x.end, b, y.data, y.end) { return false }
+            } else if !sameText(a, x.data, x.end, b, y.data, y.end) { return false }
+            i = x.end
+            j = y.end
+        }
+    }
+    return left.end != 0 && i == left.end && j == right.end
+}
+
+// Compare printable text without case, spaces or the zero bytes of a
+// two-byte string type.
+fn sameText(a: u8[], start: u64, end: u64, b: u8[], first: u64, last: u64) -> bool {
+    i = start
+    j = first
+    while true {
+        while i < end && (a[i] == 32 || a[i] == 0) { i = i + 1 }
+        while j < last && (b[j] == 32 || b[j] == 0) { j = j + 1 }
+        if i == end || j == last { return i == end && j == last }
+        if dns.foldByte(a[i]) != dns.foldByte(b[j]) { return false }
+        i = i + 1
+        j = j + 1
+    }
+    return false
 }
 
 // 0 malformed, 1 not listed, 2 revoked. Keep parsing after a match.

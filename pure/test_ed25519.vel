@@ -1,4 +1,5 @@
 import ed25519
+import sha256
 
 // Lowercase hexadecimal digit value, or 16 for any other byte.
 fn digit(c: u64) -> u64 {
@@ -164,4 +165,35 @@ fn main() {
     if ed25519.verify(key2, msg2, 2, sig2) { fail("verify with n beyond the message") }
     if ed25519.verify(key2, msg2, 1, shortSig) { fail("verify with a 63-byte signature") }
     if ed25519.verify(shortKey, msg2, 1, sig2) { fail("verify with a 31-byte key") }
+    signatureChain()
+}
+
+// Sixteen different keys and message lengths. digest is SHA-256 over the
+// previous digest and the signature. OpenSSL 3 computed the expected end.
+fn signatureChain() {
+    seed = bytes(33)
+    message = bytes(135)
+    signature = bytes(64)
+    key = bytes(32)
+    chain = bytes(96)
+    digest = bytes(32)
+    for n in 0..16 {
+        seed[32] = n
+        if !sha256.hash(seed, 33, mut digest) { fail("chain seed") }
+        for i in 0..32 { seed[i] = digest[i] }
+        size = n * 9
+        for i in 0..size { message[i] = (n * 17 + i * 3) & 255 }
+        if !ed25519.publicKey(seed, mut key) || !ed25519.sign(seed, message, size, mut signature) ||
+            !ed25519.verify(key, message, size, signature) {
+            fail("chain signature")
+        }
+        for i in 0..64 { chain[32 + i] = signature[i] }
+        if !sha256.hash(chain, 96, mut digest) { fail("chain digest") }
+        for i in 0..32 { chain[i] = digest[i] }
+    }
+    expected = bytes(32)
+    if !unhex("3faea53952e126dc4716b6bef242edae8b9f203ca23fd360f5de8ea0b8af9eee", mut expected) ||
+        !same(digest, expected, 32) {
+        fail("signature chain")
+    }
 }

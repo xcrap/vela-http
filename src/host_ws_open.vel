@@ -9,8 +9,8 @@
 //            the TLS relay process encrypts. Use sock.read and sock.send on
 //            field 0 in every case.
 //   field 4  tlsio.Channel.pid of that relay process, 0 without client TLS.
-//   Shutdown: if field 4 != 0 call tlsio.finish(tlsio.Channel(field 0,
-//            field 4)), which also closes field 0, else sock.close(field 0).
+//   field 12 the exit watch + 1 of that relay, see tlsio.watch.
+//   Shutdown: call hOpenFinish, which stops the relay and closes field 0.
 //            Then OR bit 4 into field 6.
 //   The parent's copy of a wss:// TCP descriptor is closed here as soon as
 //   openTLS succeeds. The relay process is then its only owner.
@@ -41,17 +41,27 @@ fn hOpenSlot(client: u64, timeout: u64) -> u64 {
     return id
 }
 
-// Undo a partial open: finish the TLS relay or close the socket, then free.
-fn hOpenRelease(id: u64) {
+// Stop the TLS relay at once, or give it at most half a second to flush a
+// close frame. A peer that stopped reading must not hold the caller longer.
+// The relay of another connection may have inherited a client's plain
+// socket, so end that connection itself and not only this descriptor.
+fn hOpenFinish(id: u64, graceful: bool) {
     fd = slotGet(id, 0)
-    pid = slotGet(id, 4)
-    if fd != sock.error() {
-        if pid != 0 {
-            tlsio.finish(tlsio.Channel(fd, pid))
-        } else {
-            sock.close(fd)
-        }
+    if fd > 2147483647 { return }
+    if slotGet(id, 1) != 1 {
+        sock.close(fd)
+        return
     }
+    near = slotGet(id, 12) - 1
+    slotSet(id, 12, 0)
+    until = 0
+    if graceful { until = sock.now() + 500 }
+    hcClose(tlsio.Channel(fd, slotGet(id, 4)), near, true, until)
+}
+
+// Undo a partial open: stop the TLS relay or close the socket, then free.
+fn hOpenRelease(id: u64) {
+    hOpenFinish(id, false)
     slotFree(id)
 }
 
@@ -184,16 +194,20 @@ fn hOpenClient(id: u64, host: string, port: u64, secure: bool, timeout: u64, hea
     tcp = connection.value
     fd = tcp
     if secure {
-        channel = openTLSUntil(tcp, host, "http/1.1", "", deadline)
+        guard = tlsio.watch()
+        channel = openTLSUntil(tcp, host, "http/1.1", "", deadline, guard.far)
+        sock.close(guard.far)
         if channel.fd == sock.error() || channel.pid == 0 {
             if channel.fd != sock.error() && channel.fd != tcp { sock.close(channel.fd) }
             sock.close(tcp)
+            sock.close(guard.near)
             return failure("WebSocket TLS handshake or certificate verification failed")
         }
         // The relay process holds its own copy of the TCP descriptor.
         if channel.fd != tcp { sock.close(tcp) }
         fd = channel.fd
         slotSet(id, 4, channel.pid)
+        slotSet(id, 12, guard.near + 1)
     }
     slotSet(id, 0, fd)
     left = hOpenLeft(deadline)

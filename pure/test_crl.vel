@@ -1,0 +1,144 @@
+// Classify revocation lists and bound name constraint work.
+import constraints
+import crl
+
+fn nibble(c: u64) -> u64 {
+    if c >= 'a' { return c - 'a' + 10 }
+    return c - '0'
+}
+
+fn hex(value: string) -> u8[] {
+    out = heap(value.len / 2)
+    for i in 0..out.len { out[i] = nibble(value[i * 2]) * 16 + nibble(value[i * 2 + 1]) }
+    return move out
+}
+
+fn join(a: u8[], b: u8[]) -> u8[] {
+    out = heap(a.len + b.len)
+    for i in 0..a.len { out[i] = a[i] }
+    for i in 0..b.len { out[a.len + i] = b[i] }
+    return move out
+}
+
+fn wrap(tag: u64, content: u8[]) -> u8[] {
+    long = 0
+    if content.len > 127 { long = 1 }
+    out = heap(2 + long + content.len)
+    out[0] = tag
+    if long == 1 { out[1] = 129 }
+    out[1 + long] = content.len
+    for i in 0..content.len { out[2 + long + i] = content[i] }
+    return move out
+}
+
+// A Name with one commonName of the given string type.
+fn named(tag: u64, value: string) -> u8[] {
+    text = hex(value)
+    item = wrap(tag, text)
+    id = hex("0603550403")
+    pair = join(id, item)
+    attribute = wrap(48, pair)
+    set = wrap(49, attribute)
+    return wrap(48, set)
+}
+
+fn signed(body: u8[]) -> u8[] {
+    tbs = wrap(48, body)
+    signature = hex("300506032b6570030300aabb")
+    whole = join(tbs, signature)
+    return wrap(48, whole)
+}
+
+fn list(issuer: u8[], extensions: u8[]) -> u8[] {
+    start = hex("020101300506032b6570")
+    dates = hex("170d3236303130313030303030305a170d3236303230313030303030305a")
+    head = join(start, issuer)
+    body = join(head, dates)
+    if extensions.len == 0 { return signed(body) }
+    items = wrap(48, extensions)
+    more = wrap(160, items)
+    full = join(body, more)
+    return signed(full)
+}
+
+// The kind of a list with one critical 2.5.29 extension.
+fn extended(id: u64, value: string) -> u64 {
+    head = hex("0603551d000101ff")
+    head[4] = id
+    raw = hex(value)
+    octets = wrap(4, raw)
+    both = join(head, octets)
+    item = wrap(48, both)
+    ca = named(12, "4341")
+    data = list(ca, item)
+    return crl.kind(data)
+}
+
+fn kinds() {
+    ca = named(12, "4341")
+    none = heap(0)
+    plain = list(ca, none)
+    if crl.kind(plain) != 1 { fail("list") }
+    if extended(20, "020101") != 1 { fail("list number") }
+    if extended(28, "30038101ff") != 1 { fail("scoped list") }
+    if extended(27, "020101") != 2 { fail("delta list") }
+    if extended(28, "30038401ff") != 2 { fail("indirect list") }
+    if extended(28, "3003840100") != 1 { fail("list that is not indirect") }
+    if extended(28, "3003840200") != 2 { fail("malformed distribution point") }
+    short = hex("3003020101")
+    unnamed = hex("3000")
+    anonymous = list(unnamed, none)
+    if crl.kind(none) != 0 || crl.kind(short) != 0 || crl.kind(anonymous) != 0 { fail("not a list") }
+    for n in 0..plain.len {
+        part = heap(n)
+        for i in 0..n { part[i] = plain[i] }
+        if crl.kind(part) != 0 { fail("truncated list") }
+    }
+    zero = heap(1)
+    longer = join(plain, zero)
+    if crl.kind(longer) != 0 { fail("trailing byte") }
+}
+
+// Only the issuer Name at lp[6] to lp[7] of the certificate matters.
+fn claims(leaf: u8[]) -> bool {
+    ca = named(12, "5465737420434131")
+    none = heap(0)
+    data = list(ca, none)
+    lp = array(19)
+    lp[7] = leaf.len
+    return crl.claims(data, leaf, lp)
+}
+
+fn issuers() {
+    same = named(12, "5465737420434131")
+    spelled = named(19, "544553542020636131")
+    wide = named(30, "00540065007300740020004300410031")
+    if !claims(same) || !claims(spelled) || !claims(wide) { fail("same issuer") }
+    other = named(12, "5465737420434132")
+    prefix = named(12, "54657374204341")
+    empty = hex("3000")
+    if claims(other) || claims(prefix) || claims(empty) { fail("another issuer") }
+    lp = array(19)
+    broken = hex("3003020101")
+    if !crl.claims(broken, same, lp) { fail("unreadable list was passed over") }
+}
+
+fn allowance() {
+    // Two permitted DNS trees and a certificate with three DNS names.
+    ca = hex("3010a00e30058203612e6230058203632e64")
+    good = hex("30118203612e628203632e648205782e612e62")
+    bad = hex("300f8203612e628203632e648203652e66")
+    left = array(1)
+    left[0] = 6
+    if !constraints.permitted(ca, 0, ca.len, good, 0, good.len, mut left) || left[0] != 0 { fail("name constraints") }
+    left[0] = 5
+    if constraints.permitted(ca, 0, ca.len, good, 0, good.len, mut left) { fail("ran past the allowance") }
+    left[0] = 100
+    if constraints.permitted(ca, 0, ca.len, bad, 0, bad.len, mut left) { fail("name outside the constraints") }
+}
+
+fn main() {
+    kinds()
+    issuers()
+    allowance()
+}

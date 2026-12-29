@@ -11,7 +11,7 @@ fn hcIdle(origin: HostURL, take: bool) -> u64 {
             if take && saved != 0 && slotText(id, 1) == hcOrigin(origin) {
                 slotSet(id, 1, 0)
                 if sock.kWait(saved - 1, 0, 0) == 0 { return saved }
-                sock.close(saved - 1)
+                hcClose(tlsio.Channel(saved - 1, 0), ~0, true, 0)
             }
         }
     }
@@ -40,6 +40,54 @@ fn hcFields(id: u64, origin: HostURL) -> string {
     return fields
 }
 
+// Start a direct plain connection without blocking. True means that the
+// caller can send this request itself: the connection is open, reused or
+// refused, and the request fits an empty send buffer. A connection that is
+// still in progress goes to the carrier, never a second one. The spent
+// lookup deadline admits only addresses and names known on this machine.
+fn hcPrepared(id: u64) -> bool {
+    parsed = hostURL(slotText(id, 1))
+    if !parsed.ok { return true }
+    origin = parsed.value
+    fields = slotText(id, 2)
+    body = slotBlob(id, 3)
+    if origin.secure || slotText(id, 4) != "" || fields.len + body.len > 8192 { return false }
+    saved = 0
+    if slotGet(id, 0) != 2 { saved = hcIdle(origin, true) }
+    if saved == 0 {
+        found = hostAddress(origin.host, origin.port, 0)
+        if !found.ok { return false }
+        addr = found.value
+        fd = sock.tcp(addr[0])
+        if fd == ~0 { return false }
+        result = linuxsys.osConnect(fd, addr)
+        if result != 0 && result != 0 - 115 {
+            sock.close(fd)
+            return false
+        }
+        saved = fd + 1
+    }
+    slotSet(id, 26, saved)
+    return sock.waitUntil(saved - 1, 1, sock.now() + 2)
+}
+
+fn hcPlain(id: u64, origin: HostURL, deadline: u64) -> Result<u64> {
+    ms = client.remaining(deadline)
+    if slotGet(id, 3) < ms { ms = slotGet(id, 3) }
+    saved = slotGet(id, 26)
+    slotSet(id, 26, 0)
+    if saved == 0 && slotGet(id, 0) != 2 {
+        saved = hcIdle(origin, true)
+        if saved != 0 { return success(saved - 1) }
+    }
+    if saved == 0 { return hcConnect(origin, ms) }
+    if sock.waitUntil(saved - 1, 1, sock.now() + ms) && sock.kConnected(saved - 1) == 1 {
+        return success(saved - 1)
+    }
+    sock.close(saved - 1)
+    return failure("HTTP connection failed")
+}
+
 fn hcBegin(id: u64) -> Result {
     origin = hostURL(slotText(id, 1))?
     fields = hcFields(id, origin)
@@ -52,19 +100,20 @@ fn hcBegin(id: u64) -> Result {
     if version == 30 { return hcQuic(id, origin, method, fields, body) }
     alpn = "http/1.1"
     if version == 20 { alpn = "h2" }
-    direct = !origin.secure && proxy == "" && version < 20 && slotGet(id, 0) != 2
-    idle = 0
-    if direct { idle = hcIdle(origin, true) }
-    ch = tlsio.Channel(idle - 1, 0)
-    if idle == 0 {
-        ch = hcDial(origin, proxy, tunnel, id, alpn, slotGet(id, 3), deadline)?
-    }
-    slotSet(id, 10, 1)
-    slotSet(id, 11, ch.fd)
-    slotSet(id, 12, ch.pid)
+    direct = !origin.secure && proxy == "" && version < 20
+    near = array(2)
+    ch = tlsio.unavailable()
+    if direct {
+        ch = tlsio.Channel(hcPlain(id, origin, deadline)?, 0)
+        near[0] = ~0
+        near[1] = ~0
+    } else { ch = hcDial(origin, proxy, tunnel, id, alpn, slotGet(id, 3), deadline, mut near)? }
+    hcAttach(id, ch, near)
     if version == 20 { return hcH2(id, origin, method, fields, body) }
-    keep = direct && hcIdle(origin, false) != 0
-    return hcRequest(ch, deadline, origin, proxy != "" && !tunnel, keep, method, fields, body)
+    // Only the caller's own process can keep the connection for later.
+    keep = direct && slotGet(id, 0) != 2 && slotGet(id, 25) == 0 && hcIdle(origin, false) != 0
+    request = hcRequest(origin, proxy != "" && !tunnel, keep, method, fields, body.len)
+    return hcWrite(ch.fd, deadline, request, body)
 }
 
 fn hcSchedule(id: u64, fields: u8[]) -> bool {
@@ -96,23 +145,30 @@ fn hcReject(id: u64, reason: string) {
 
 // Submission is side effect free on the network. The first wait or poll
 // dispatches all pending jobs before blocking for a particular response.
+// Nothing here blocks for any other job. Its connection, handshake and
+// upload run in a process of their own unless they can finish at once.
 fn hcDispatch(waiting: u64) {
     for i in 0..4096 {
         id = slotAt(i, 3)
-        if id != 0 && (id != waiting || slotGet(id, 1) < 20) &&
-            slotGet(id, 10) == 0 && slotGet(id, 23) <= sock.now() {
-            if slotGet(id, 1) >= 20 {
-                started = hcLaunch(id)
-                if !started.ok { hcReject(id, started.error) }
-            } else {
+        if id != 0 && id != waiting && slotGet(id, 10) == 0 && slotGet(id, 23) <= sock.now() {
+            slotSet(id, 25, 0)
+            slotSet(id, 26, 0)
+            if slotGet(id, 1) < 20 && hcPrepared(id) {
                 result = hcBegin(id)
                 if !result.ok { hcReject(id, result.error) }
+            } else {
+                // The carrier has its own copy of a connection in progress.
+                pending = slotGet(id, 26)
+                started = hcLaunch(id)
+                sock.close(pending - 1)
+                if !started.ok { hcReject(id, started.error) }
             }
         }
     }
     // A direct wait on the selected job needs no extra process.
-    if waiting != 0 && slotGet(waiting, 1) >= 20 && slotGet(waiting, 10) == 0 &&
-        slotGet(waiting, 23) <= sock.now() {
+    if waiting != 0 && slotGet(waiting, 10) == 0 && slotGet(waiting, 23) <= sock.now() {
+        slotSet(waiting, 25, 0)
+        slotSet(waiting, 26, 0)
         result = hcBegin(waiting)
         if !result.ok { hcReject(waiting, result.error) }
     }
@@ -224,7 +280,7 @@ fn hcStore(id: u64, head: HcHead, body: u8[]) -> Result {
 }
 
 fn hcEnd(id: u64, head: HcHead, origin: HostURL) -> bool {
-    if head.version == 11 && !origin.secure && slotText(id, 4) == "" && head.framing == 2 &&
+    if head.version == 11 && slotGet(id, 12) == 0 && slotText(id, 4) == "" && head.framing == 2 &&
         head.status != 204 && head.status != 304 && slotText(id, 0) != "HEAD" &&
         head.last - head.first <= head.length {
         connection = findHeader(head.fields, "connection")
@@ -236,14 +292,14 @@ fn hcEnd(id: u64, head: HcHead, origin: HostURL) -> bool {
             return true
         }
     }
-    return hcDetachResponse(id, head.framing != 0 || head.status == 204 || head.status == 304 ||
-        slotText(id, 0) == "HEAD")
+    return hcDetachResponse(id, hcBounded(head, slotText(id, 0)))
 }
 
 fn hcReceive(id: u64) -> Result {
     if slotGet(id, 24) != 0 { return hcReadReport(id) }
     if slotGet(id, 1) == 20 { return hcH2Read(id) }
     deadline = slotGet(id, 4)
+    hcStarted(id, deadline)?
     origin = hostURL(slotText(id, 1))?
     fd = slotGet(id, 11)
     staged = slotBlob(id, 14)
@@ -409,7 +465,9 @@ fn poll(handle: string, timeout: u64) -> Result {
             hcDelay(client.remaining(wake))
         } else {
             if phase == 1 && slotGet(id, 1) < 20 {
-                if !hcPollBody(id, until) { return success("0") }
+                started = hcStarted(id, until)
+                if !started.ok { hcReject(id, started.error) }
+                else if !started.value || !hcPollBody(id, until) { return success("0") }
             } else {
                 ready = sock.kWait(slotGet(id, 11), 0, client.remaining(until))
                 while ready == 2 && client.remaining(until) != 0 {

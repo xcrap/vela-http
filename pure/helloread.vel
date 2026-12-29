@@ -211,6 +211,20 @@ fn extensionsAt(input: u8[], n: u64) -> u64 {
     return at + 4
 }
 
+// True when a ClientHello that accepts() has validated carries extension
+// kind. A server needs this to tell a missing offer from an unusable one.
+fn carries(input: u8[], n: u64, kind: u64) -> bool {
+    at = extensionsAt(input, n)
+    if at == 0 { return false }
+    while n - at >= 4 {
+        if be16(input, at) == kind { return true }
+        size = be16(input, at + 2)
+        if size > n - at - 4 { return false }
+        at = at + 4 + size
+    }
+    return false
+}
+
 struct Offered {
     name: u64
     size: u64
@@ -310,10 +324,12 @@ fn accepts(input: u8[], n: u64, alpn: string, scheme: u64, mut pub: u8[], mut se
                 if input[j] == 0 { return false }
             }
         } else if kind == 41 {
-            if !isH3(alpn) || stop != n || !identities(input, pos, stop) { return false }
+            // An offer nobody selects still leads to a full handshake
+            // (RFC 8446 section 4.2.11). It has to be well formed and last.
+            if stop != n || !identities(input, pos, stop) { return false }
             have = have | 64
         } else if kind == 42 {
-            if !isH3(alpn) || size != 0 { return false }
+            if size != 0 { return false }
             have = have | 128
         } else if kind == 45 {
             if size < 2 || input[pos] != size - 1 { return false }

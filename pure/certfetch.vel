@@ -1,5 +1,17 @@
 // The certificate controls a URI, never credentials, redirects, cookies,
 // anchors, proxy configuration or an unrestricted connection target.
+//
+// Trust policy header, 40 bytes before the settings text:
+//  0      254, never the first byte of a certificate
+//  1      layout version, 1
+//  2      revocation: 0 off, 1 required, 2 advertised
+//  3      downloads: 0 none, 1 public addresses, 2 one origin and
+//         3 one origin for CRL and OCSP status only
+//  4, 5   origin port, 6, 7 length of the settings text
+//  8..15  origin address, 16..23 resolver, 24..31 offset of the anchors
+//  32..39 deadline of this connection, or zero
+// The settings text holds the location for issuer downloads, a zero byte
+// and the CRL file name. The CRLs follow it, then the trusted anchors.
 import cert
 import certnames
 import client
@@ -107,7 +119,7 @@ fn destination(der: u8[], first: u64, last: u64, port: u64, policy: u8[], deadli
     ip = 0
     if certnames.ipv4Range(der, first, last, mut addr, 0) {
         for i in 0..4 { ip = ip * 256 + addr[i] }
-        if policy[3] == 2 && ip == sock.unpack(policy, 8) &&
+        if policy[3] >= 2 && ip == sock.unpack(policy, 8) &&
             port == policy[4] + policy[5] * 256 { return ip }
     } else {
         resolver = sock.unpack(policy, 16)
@@ -128,6 +140,69 @@ fn destination(der: u8[], first: u64, last: u64, port: u64, policy: u8[], deadli
     }
     if policy[3] == 1 && port == 80 && publicAddress(ip) { return ip }
     return ~0
+}
+
+fn lists(policy: u8[]) -> u64 { return 40 + policy[6] + policy[7] * 256 }
+
+// The configured path for issuer downloads ends at the first zero byte.
+fn issuerPath(policy: u8[]) -> u64 {
+    if policy.len < 40 { return 0 }
+    stop = lists(policy)
+    if stop > policy.len { stop = policy.len }
+    at = 40
+    while at < stop && policy[at] != 0 { at = at + 1 }
+    return at - 40
+}
+
+// A path that ends in a slash and has no query covers a directory. Any
+// other path names one document.
+fn directory(path: u8[], first: u64, n: u64) -> bool {
+    for i in first..first + n { if path[i] == '?' { return false } }
+    return n != 0 && path[first + n - 1] == '/'
+}
+
+// A path search follows caIssuers before it has verified anything, so the
+// peer chooses this URI. Keep it inside the configured location. CRL and
+// OCSP locations come from a verified certificate and need no such rule.
+fn approved(der: u8[], uri: cert.Field, policy: u8[]) -> bool {
+    if policy[3] == 0 || policy[3] == 3 || uri.end > der.len { return false }
+    n = issuerPath(policy)
+    if policy[3] == 1 || n == 0 { return true }
+    at = uri.data + 7
+    while at < uri.end && der[at] != '/' { at = at + 1 }
+    if at >= uri.end || uri.end - at < n || !certnames.equal(der, at, policy, 40, n, false) { return false }
+    if !directory(policy, 40, n) { return uri.end - at == n }
+    return plainPath(der, at + n, uri.end)
+}
+
+// The rest of a path below a directory. Refuse everything that a server
+// could resolve to another directory or treat as a request parameter.
+fn plainPath(data: u8[], first: u64, end: u64) -> bool {
+    part = first
+    i = first
+    while i < end {
+        c = data[i]
+        if c == '?' || c == '#' || c == ';' || c == 92 { return false }
+        if c == '/' {
+            if dots(data, part, i) { return false }
+            part = i + 1
+        } else if c == '%' {
+            if end - i < 3 { return false }
+            high = certnames.ipHex(data[i + 1])
+            low = certnames.ipHex(data[i + 2])
+            if high > 15 || low > 15 { return false }
+            v = high * 16 + low
+            if v < 32 || v == '.' || v == '/' || v == 92 || v == '%' || v == '?' || v == '#' || v == ';' ||
+                v == 127 { return false }
+            i = i + 2
+        }
+        i = i + 1
+    }
+    return !dots(data, part, end)
+}
+
+fn dots(data: u8[], first: u64, end: u64) -> bool {
+    return first < end && data[first] == '.' && (end - first == 1 || (end - first == 2 && data[first + 1] == '.'))
 }
 
 // Resolve once, filter the final address and connect to that same number.

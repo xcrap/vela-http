@@ -135,17 +135,12 @@ fn hReceiveShutdown(slot: u64) {
     state = slotGet(slot, 6)
     if (state & 4) != 0 { return }
     slotSet(slot, 6, state | 4)
-    fd = slotGet(slot, 0)
-    pid = slotGet(slot, 4)
-    if pid != 0 {
-        tlsio.finish(tlsio.Channel(fd, pid))
-    } else if fd <= 2_147_483_647 {
-        sock.close(fd)
-    }
+    hOpenFinish(slot, true)
 }
 
 // Enter the terminal state. A nonzero code is sent as a best-effort close
-// frame unless one was already sent. The transport closes immediately.
+// frame unless one was already sent. A peer that stopped reading gets no
+// more than a moment for it. The transport closes immediately.
 fn hReceiveFail(slot: u64, code: u64, why: string) {
     if slotKind(slot) != 5 { return }
     state = slotGet(slot, 6)
@@ -153,8 +148,7 @@ fn hReceiveFail(slot: u64, code: u64, why: string) {
         data = bytes(2)
         data[0] = code >> 8
         data[1] = code & 255
-        sent = hostWSControl(slot, 8, data)
-        if sent.ok { slotSet(slot, 6, slotGet(slot, 6) | 1) }
+        hSendControl(slot, 8, data, sock.now() + 250)
     }
     hReceiveShutdown(slot)
     empty = heap(0)

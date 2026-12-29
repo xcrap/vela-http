@@ -1,19 +1,72 @@
 // Public server: listenTls
 
+// Text fields 13 and 14 of a TLS connection hold the relay process and the
+// descriptor that reports its exit. Empty fields mean a plaintext socket.
+fn hostNumber(id: u64, field: u64) -> u64 {
+    value = slotText(id, field)
+    if value == "" { return sock.error() }
+    parsed = rangeNumber(value, 0, value.len)
+    if !parsed.ok { return sock.error() }
+    return parsed.value
+}
+
+// By now a relay has exited or used up its time. The signal makes the
+// wait immediate in either case, whatever its peer is doing.
 fn hostReleaseFD(id: u64) {
-    fd = slotGet(id, 0)
-    pid = slotText(id, 13)
-    tcp = slotText(id, 14)
-    if pid != "" && tcp != "" {
-        child = rangeNumber(pid, 0, pid.len)
-        original = rangeNumber(tcp, 0, tcp.len)
-        if child.ok && original.ok {
-            tlsio.finish(tlsio.Channel(fd, child.value))
-            sock.close(original.value)
-            return
-        }
+    pid = hostNumber(id, 13)
+    if pid != sock.error() {
+        linuxsys.osKill(pid, 9)
+        status = bytes(4)
+        result = linuxsys.osWait(pid, mut status)
+        while result == 0 - 4 { result = linuxsys.osWait(pid, mut status) }
+        sock.close(hostNumber(id, 14))
     }
-    sock.close(fd)
+    sock.close(slotGet(id, 0))
+}
+
+// Let a relay deliver its last bytes and close_notify without waiting for
+// it. The half-close ends its input. Closing the local socket now would
+// make it stop early, and EOF there only means that the peer has finished
+// sending. hsPoll releases the slot when the exit descriptor closes or at
+// this absolute deadline. Until then it still counts as a connection.
+//
+// A plaintext connection stays for a moment as well if it was answered before
+// its request had arrived. Closing a socket with unread input resets the
+// connection, and the reset can overtake the reply.
+fn hostLinger(id: u64, mode: u64) -> bool {
+    relay = slotText(id, 13) != ""
+    if mode == 6 || mode == 8 || (!relay && slotGet(id, 39) == 0) { return false }
+    linuxsys.osShutdown(slotGet(id, 0), 1)
+    for i in 0..13 { slotPut(id, i, "") }
+    slotPut(id, 15, "")
+    now = sock.now()
+    slotSet(id, 2, 8)
+    slotSet(id, 3, now + 1000)
+    slotSet(id, 38, 0)
+    slotSet(id, 39, now + 5000)
+    if relay {
+        delay = slotGet(slotGet(id, 1), 8)
+        if delay < 10000 { delay = 10000 }
+        slotSet(id, 3, now + delay)
+    }
+    return true
+}
+
+// Read and discard what still arrives on a lingering connection, until its
+// peer closes, for a second without input and for five seconds or 64 MiB in
+// all. Return true to close it. A relay does the same by itself and has
+// finished once this is called.
+fn hostDiscard(id: u64) -> bool {
+    if slotText(id, 13) != "" { return true }
+    input = heap(65536)
+    n = hsRead(id, mut input)
+    if n == sock.error() - 1 { return false }
+    if n == 0 || n > input.len { return true }
+    slotSet(id, 38, slotGet(id, 38) + n)
+    until = sock.now() + 1000
+    if until > slotGet(id, 39) { until = slotGet(id, 39) }
+    slotSet(id, 3, until)
+    return slotGet(id, 38) > 67108864
 }
 
 fn hostIsTLS(s: u64) -> bool { return slotText(s, 5) != "" }
@@ -35,7 +88,10 @@ fn hostIdentity(s: u64, certPath: string, keyPath: string) -> Result {
 }
 
 fn hostReload(s: u64) -> Result {
-    return hostIdentity(s, slotText(s, 5), slotText(s, 6))
+    trusted = policyRefresh(slotBlob(s, 12))?
+    hostIdentity(s, slotText(s, 5), slotText(s, 6))?
+    slotSave(s, 12, trusted)
+    return success("")
 }
 
 fn hostClientCA(s: u64, path: string) -> Result {
@@ -64,35 +120,90 @@ fn listenTls(host: string, number: u64, certificate: string, key: string) -> Res
     return failure("cannot bind HTTP/3 endpoint")
 }
 
+// Fork before the TLS handshake, so that no peer can make the supervisor
+// wait. The child owns the TCP socket. It handshakes, reports the result on
+// the local pair and then relays. Only the child holds the second pair's
+// other end, which therefore closes exactly when that process exits.
 fn hostAcceptFD(s: u64, fd: u64, id: u64) -> u64 {
     if !hostIsTLS(s) { return fd }
-    seed = slotBlob(s, 7)
-    der = slotBlob(s, 8)
-    selected = array(1)
-    issuer = slotBlob(s, 12)
-    peer = heap(16387)
-    channel = tlsio.negotiateAuth(fd, "http", seed, der, der.len, mut selected, issuer, mut peer)
-    if channel.fd == sock.error() {
+    pair = bytes(8)
+    if linuxsys.osSocketPair(mut pair) != 0 {
         sock.close(fd)
         return sock.error()
     }
-    if issuer.len != 0 { slotAppend(id, 8, peer, 3, tls.length(peer, 0)) }
-    if selected[0] == 2 { slotPut(id, 9, "h2") }
-    slotPut(id, 13, text(channel.pid))
-    slotPut(id, 14, text(fd))
-    return channel.fd
+    local = sock.unpack(pair, 0) & 4294967295
+    remote = sock.unpack(pair, 0) >> 32
+    watch = sock.error()
+    alive = sock.error()
+    pid = sock.error()
+    if linuxsys.osSocketPair(mut pair) == 0 {
+        watch = sock.unpack(pair, 0) & 4294967295
+        alive = sock.unpack(pair, 0) >> 32
+        parent = linuxsys.osPid()
+        pid = linuxsys.osFork()
+        if pid == 0 {
+            sock.close(local)
+            sock.close(watch)
+            if hsChildSetup(s, id, parent) {
+                seed = slotBlob(s, 7)
+                der = slotBlob(s, 8)
+                issuer = slotBlob(s, 12)
+                tlsio.serveChild(fd, remote, alive, "http", seed, der, issuer)
+            }
+            sock.quit(1)
+        }
+    }
+    sock.close(fd)
+    sock.close(remote)
+    sock.close(alive)
+    if pid > 2147483647 {
+        sock.close(local)
+        sock.close(watch)
+        return sock.error()
+    }
+    slotPut(id, 13, text(pid))
+    slotPut(id, 14, text(watch))
+    return local
+}
+
+// Collect the handshake report without blocking. Read exactly its bytes,
+// because the peer's first request can follow at once. Return 0 while it
+// is incomplete, 1 when the connection is ready and 2 for a failure.
+fn hostReport(id: u64) -> u64 {
+    s = slotGet(id, 1)
+    while true {
+        head = slotBlob(id, 0)
+        size = 0
+        if head.len >= 8 {
+            size = sock.unpack(head, 0) >> 32
+            if head[0] != 1 || head[1] > 2 || size > 16384 { return 2 }
+            if head.len == 8 + size {
+                issuer = slotBlob(s, 12)
+                if (issuer.len != 0) != (size != 0) { return 2 }
+                if size != 0 && !slotAppend(id, 8, head, 8, size) { return 2 }
+                if head[1] == 2 { slotPut(id, 9, "h2") }
+                slotPut(id, 0, "")
+                return 1
+            }
+        }
+        data = heap(8 + size - head.len)
+        n = sock.kRead(slotGet(id, 0), mut data, 0, data.len)
+        if n == sock.error() - 1 { return 0 }
+        if n == 0 || n > data.len || !slotAppend(id, 0, data, 0, n) { return 2 }
+    }
+    return 2
 }
 
 fn openTLS(fd: u64, host: string, alpn: string, ca: string) -> tlsio.Channel {
-    return openTLSUntil(fd, host, alpn, ca, sock.now() + 15000)
+    return openTLSUntil(fd, host, alpn, ca, sock.now() + 15000, ~0)
 }
 
-fn openTLSUntil(fd: u64, host: string, alpn: string, ca: string, deadline: u64) -> tlsio.Channel {
+fn openTLSUntil(fd: u64, host: string, alpn: string, ca: string, deadline: u64, alive: u64) -> tlsio.Channel {
     pin = hostPin(ca)
     if !pin.ok { return tlsio.unavailable() }
     empty = heap(0)
     timed = trustUntil(pin.value, deadline)
-    return tlsio.clientAuth(fd, host, alpn, timed, empty, empty, deadline)
+    return tlsio.clientAuth(fd, host, alpn, timed, empty, empty, deadline, alive)
 }
 
 fn hostRemainder(key: string) -> Result<Blob> {

@@ -44,20 +44,25 @@ fn epoch(state: u8[], server: bool, app: bool, mut traffic: u8[]) -> bool {
     secret = bytes(32)
     empty = bytes(1)
     iv = bytes(12)
-    if traffic.len != 36 || !tls.secret(state, server, app, mut secret) { return false }
-    if !hkdf.label(secret, "key", empty, 0, mut traffic, 16) ||
-        !hkdf.label(secret, "iv", empty, 0, mut iv, 12) { return false }
-    for i in 0..12 { traffic[16 + i] = iv[i] }
-    sock.pack(mut traffic, 28, 0, 8)
-    return true
+    ok = traffic.len == 36 && tls.secret(state, server, app, mut secret) &&
+        hkdf.label(secret, "key", empty, 0, mut traffic, 16) &&
+        hkdf.label(secret, "iv", empty, 0, mut iv, 12)
+    if ok {
+        for i in 0..12 { traffic[16 + i] = iv[i] }
+        sock.pack(mut traffic, 28, 0, 8)
+    }
+    hkdf.wipe(mut secret)
+    hkdf.wipe(mut iv)
+    return ok
 }
 
-// Apply the RFC 8446 nonce construction. Keep each AES-GCM epoch below
-// 2^24 records, including any KeyUpdate and close alerts.
-fn material(mut traffic: u8[], mut key: u8[], mut nonce: u8[]) -> bool {
+// Apply the RFC 8446 nonce construction. We seal at most 2^24 records per
+// AES-GCM epoch, including any KeyUpdate and close alerts. Section 5.5 binds
+// the sender alone, so a peer's records open until the sequence would wrap.
+fn material(mut traffic: u8[], limit: u64, mut key: u8[], mut nonce: u8[]) -> bool {
     if traffic.len != 36 { return false }
     sequence = sock.unpack(traffic, 28)
-    if sequence >= 16777216 { return false }
+    if sequence >= limit { return false }
     for i in 0..16 { key[i] = traffic[i] }
     for i in 0..12 { nonce[i] = traffic[16 + i] }
     for i in 0..8 { nonce[11 - i] = nonce[11 - i] ^ traffic[28 + i] }
@@ -82,8 +87,10 @@ fn seal(mut traffic: u8[], kind: u64, mut plain: u8[], n: u64, mut wire: u8[]) -
     aad = bytes(5)
     prefix(mut aad, 23, n + 17)
     plain[n] = kind
-    if !material(mut traffic, mut key, mut nonce) ||
-        !gcm.seal(key, nonce, aad, 5, plain, n + 1, mut wire) { return 0 }
+    ok = material(mut traffic, 16777216, mut key, mut nonce) &&
+        gcm.seal(key, nonce, aad, 5, plain, n + 1, mut wire)
+    hkdf.wipe(mut key)
+    if !ok { return 0 }
     for i in 0..n + 17 { wire[n + 21 - i] = wire[n + 16 - i] }
     for i in 0..5 { wire[i] = aad[i] }
     return n + 22
@@ -96,6 +103,7 @@ struct Frame {
     size: u64
 }
 
+// A record that does not authenticate leaves the sequence where it was.
 fn decrypt(mut traffic: u8[], header: u8[], wire: u8[], mut plain: u8[]) -> Frame {
     if header.len != 5 || header[0] != 23 || header[1] != 3 || header[2] != 3 { return Frame(0, 10) }
     size = be16(header, 3)
@@ -104,8 +112,13 @@ fn decrypt(mut traffic: u8[], header: u8[], wire: u8[], mut plain: u8[]) -> Fram
     if size < 17 || size > 16401 || size > wire.len || size - 16 > plain.len { return Frame(0, 22) }
     key = bytes(16)
     nonce = bytes(12)
-    if !material(mut traffic, mut key, mut nonce) ||
-        !gcm.open(key, nonce, header, 5, wire, size, mut plain) { return Frame(0, 20) }
+    if !material(mut traffic, ~0, mut key, mut nonce) { return Frame(0, 20) }
+    ok = gcm.open(key, nonce, header, 5, wire, size, mut plain)
+    hkdf.wipe(mut key)
+    if !ok {
+        sock.pack(mut traffic, 28, sock.unpack(traffic, 28) - 1, 8)
+        return Frame(0, 20)
+    }
     end = size - 16
     while end != 0 && plain[end - 1] == 0 { end = end - 1 }
     if end == 0 { return Frame(0, 10) }
@@ -193,9 +206,12 @@ fn readHello(fd: u64, deadline: u64, afterClientHello: bool, mut msg: u8[]) -> u
 }
 
 // Only protected handshake messages contribute to this flight's transcript.
+// A client can send early data with a ticket that this server does not know.
+// Its records use keys we never had. RFC 8446 section 4.2.10 discards them by
+// trial decryption until the first record that opens, up to `early` bytes.
 fn receiveFlight(fd: u64, deadline: u64, server: bool, alpn: string, host: string, pin: u8[],
     mut state: u8[], mut rx: u8[], mut tx: u8[], seed: u8[], der: u8[], issuer: u8[],
-    mut peerDer: u8[]) -> u64 {
+    mut peerDer: u8[], early: u64) -> u64 {
     header = bytes(5)
     wire = heap(16401)
     plain = heap(16385)
@@ -204,13 +220,19 @@ fn receiveFlight(fd: u64, deadline: u64, server: bool, alpn: string, host: strin
     reply = heap(32768)
     peer = bytes(4096)
     used = 0
+    budget = early
     while true {
         if !exact(fd, deadline, mut header, 5) { return 0 }
         n = be16(header, 3)
         if n == 0 || n > wire.len { return 22 }
         if !exact(fd, deadline, mut wire, n) { return 0 }
-        if header[0] != 20 || n != 1 || wire[0] != 1 {
-            frame = decrypt(mut rx, header, wire, mut plain)
+        // decrypt never returns kind 20, which stands for a compatibility CCS.
+        frame = Frame(20, 0)
+        if header[0] != 20 || n != 1 || wire[0] != 1 { frame = decrypt(mut rx, header, wire, mut plain) }
+        if frame.kind == 0 && frame.size == 20 && n + 5 <= budget {
+            budget = budget - n - 5
+        } else if frame.kind != 20 {
+            budget = 0
             if frame.kind == 0 { return frame.size }
             if frame.kind == 21 { return 0 }
             if frame.kind != 22 { return 10 }
@@ -376,19 +398,21 @@ struct Writer {
     progress: u64
 }
 
-fn transmit(fd: u64, local: u64, server: bool, writer: Writer, acknowledge: bool,
+// change is 1 to answer the peer's KeyUpdate and 2 to ask for one.
+fn transmit(fd: u64, local: u64, server: bool, writer: Writer, change: u64,
     mut state: u8[], mut tx: u8[], mut plain: u8[], mut wire: u8[]) -> Writer {
     w = writer
     failed = Writer(0, ~0, false, 0)
     if w.first == w.end {
         w.first = 0
-        if acknowledge || sock.unpack(tx, 28) >= 16777215 {
+        if change != 0 || sock.unpack(tx, 28) >= 16777215 {
             // KeyUpdate itself uses the current sending key.
             plain[0] = 24
             plain[1] = 0
             plain[2] = 0
             plain[3] = 1
             plain[4] = 0
+            if change == 2 { plain[4] = 1 }
             w.end = seal(mut tx, 22, mut plain, 5, mut wire)
             if !tls.update(mut state, server) || !epoch(state, server, true, mut tx) { return failed }
         } else {
@@ -422,7 +446,14 @@ fn transmit(fd: u64, local: u64, server: bool, writer: Writer, acknowledge: bool
     return w
 }
 
+// A peer may seal more records than we would. Ask once for a new key after
+// 2^23 and keep reading in any case, since only the peer's sender is bound.
+fn overdue(state: u8[], rx: u8[]) -> bool {
+    return sock.unpack(rx, 28) >= 8388608 && tls.established(state)
+}
+
 fn relayCode(fd: u64, local: u64, server: bool, mut state: u8[], mut rx: u8[], mut tx: u8[]) -> u64 {
+    tls.settle(mut state)
     head = bytes(5)
     incoming = heap(16401)
     decrypted = heap(16385)
@@ -434,18 +465,27 @@ fn relayCode(fd: u64, local: u64, server: bool, mut state: u8[], mut rx: u8[], m
     idle = sock.now()
     written = idle
     answering = false
+    asked = false
+    peer = server
     while true {
         beforeRead = r.progress
         beforeWrite = w.progress
         ready = w.first == w.end
+        change = 0
+        if r.acknowledge { change = 1 }
+        else if !overdue(state, rx) { asked = false }
+        else if !asked && !r.closed { change = 2 }
         if ready && r.acknowledge { answering = true }
-        w = transmit(fd, local, server, w, r.acknowledge, mut state, mut tx, mut payload, mut outgoing)
+        w = transmit(fd, local, server, w, change, mut state, mut tx, mut payload, mut outgoing)
         if w.end == ~0 {
             // All application data was written before the closing record.
             if w.closing && r.closed { return 0 }
             return 1
         }
-        if ready { r.acknowledge = false }
+        if ready {
+            r.acknowledge = false
+            if change == 2 { asked = true }
+        }
         if w.closing && w.first == w.end {
             linuxsys.osShutdown(fd, 1)
             return 0
@@ -465,18 +505,25 @@ fn relayCode(fd: u64, local: u64, server: bool, mut state: u8[], mut rx: u8[], m
         now = sock.now()
         if ready || w.progress != beforeWrite { written = now }
         if now - written > 10000 { return 1 }
+        // An unfinished record or handshake message owes us more bytes.
+        partial = r.used != 0 || r.post != 0
         if r.progress != beforeRead || w.progress != beforeWrite {
             idle = now
+            peer = w.progress != beforeWrite || r.used != 0
         } else {
-            if now - idle > 30000 { return 1 }
+            quiet = now - idle
+            if tls12.abandoned(quiet, partial) {
+                if w.first == w.end { alert(fd, 80, true, mut tx) }
+                return 1
+            }
             // osPoll handles one descriptor. Sleep only when neither side
             // advanced and always retry both after a bounded poll slice.
             if w.first < w.end {
                 sock.kWait(fd, 1, 4)
             } else if r.first < r.end {
-                sock.kWait(local, 1, 4)
+                sock.kWait(local, 1, tls12.interval(quiet))
             } else {
-                sock.kWait(local, 0, 4)
+                tls12.pause(fd, local, quiet, peer && !r.closed)
             }
         }
     }
@@ -485,13 +532,50 @@ fn relayCode(fd: u64, local: u64, server: bool, mut state: u8[], mut rx: u8[], m
 
 // Fork only after the handshake has authenticated the peer. Neither the
 // application nor a second worker ever encrypts under this connection's keys.
-fn bridge(fd: u64, server: bool, mut state: u8[], mut rx: u8[], mut tx: u8[]) -> Channel {
+fn bridge(fd: u64, server: bool, alive: u64, mut state: u8[], mut rx: u8[], mut tx: u8[]) -> Channel {
     if !epoch(state, !server, true, mut rx) || !epoch(state, server, true, mut tx) { return unavailable() }
-    return startRelay(fd, server, mut state, mut rx, mut tx)
+    return forkRelay(fd, server, alive, mut state, mut rx, mut tx)
+}
+
+// Handshake and relay in the calling process, which the owner of the
+// listener forked right after accept. It never returns. The other end of
+// local receives tls12.announce or, after a failed handshake, only EOF.
+// alive stays open until this process ends, which tells the owner so. The
+// process that accepts connections never holds their traffic secrets.
+fn serveChild(fd: u64, local: u64, alive: u64, protocol: string, seed: u8[], der: u8[], issuer: u8[]) {
+    tls12.isolate(fd, local, alive)
+    selected = array(2)
+    selected[1] = local
+    peer = heap(16387)
+    failed = negotiateAuth(fd, protocol, seed, der, der.len, mut selected, issuer, mut peer)
+    sock.close(local)
+    sock.close(fd)
+    sock.quit(1)
+}
+
+fn attach(fd: u64, selected: u64[], peerDer: u8[], mut state: u8[], mut rx: u8[], mut tx: u8[]) -> Channel {
+    if selected.len < 2 { return bridge(fd, true, ~0, mut state, mut rx, mut tx) }
+    local = selected[1]
+    code = 1
+    if epoch(state, false, true, mut rx) && epoch(state, true, true, mut tx) &&
+        tls12.announce(local, selected[0], peerDer) {
+        code = relayCode(fd, local, true, mut state, mut rx, mut tx)
+    }
+    retire(mut state, mut rx, mut tx)
+    if code == 0 && selected[0] != 2 { tls12.linger(fd) }
+    sock.close(local)
+    sock.close(fd)
+    sock.quit(code)
+    return unavailable()
 }
 
 // Internal process setup. Use client or server to authenticate and set keys.
 fn startRelay(fd: u64, server: bool, mut state: u8[], mut rx: u8[], mut tx: u8[]) -> Channel {
+    return forkRelay(fd, server, ~0, mut state, mut rx, mut tx)
+}
+
+// The relay keeps alive open until it exits, and nothing else of its owner.
+fn forkRelay(fd: u64, server: bool, alive: u64, mut state: u8[], mut rx: u8[], mut tx: u8[]) -> Channel {
     pair = bytes(8)
     if linuxsys.osSocketPair(mut pair) != 0 { return unavailable() }
     raw = sock.unpack(pair, 0)
@@ -508,8 +592,10 @@ fn startRelay(fd: u64, server: bool, mut state: u8[], mut rx: u8[], mut tx: u8[]
         sock.close(local)
         code = 1
         if linuxsys.osParentSignal(1, 9, 0, 0, 0) == 0 && linuxsys.osParent() == parent {
+            tls12.isolate(fd, remote, alive)
             code = relayCode(fd, remote, server, mut state, mut rx, mut tx)
         }
+        retire(mut state, mut rx, mut tx)
         sock.close(remote)
         sock.close(fd)
         sock.quit(code)
@@ -542,19 +628,39 @@ fn finishMessage(channel: Channel, complete: bool) -> bool {
 }
 
 fn client(fd: u64, host: string, alpn: string, pin: u8[]) -> Channel {
+    return clientWatched(fd, host, alpn, pin, ~0)
+}
+
+// alive is the far end of a Watch, or ~0. See watch below.
+fn clientWatched(fd: u64, host: string, alpn: string, pin: u8[], alive: u64) -> Channel {
     empty = heap(0)
-    return clientAuth(fd, host, alpn, pin, empty, empty, sock.now() + 15000)
+    return clientAuth(fd, host, alpn, pin, empty, empty, sock.now() + 15000, alive)
 }
 
 fn clientAuth(fd: u64, host: string, alpn: string, pin: u8[], seed: u8[], der: u8[],
-              deadline: u64) -> Channel {
+              deadline: u64, alive: u64) -> Channel {
     if fd > 2147483647 || pin.len < 32 { return unavailable() }
     if (seed.len != 0 || der.len != 0) && !tls.keyMatches(seed, der, der.len) { return unavailable() }
-    issuer = heap(0)
-    unused = bytes(1)
     state = heap(131072)
     rx = bytes(36)
     tx = bytes(36)
+    channel = clientOpen(fd, host, alpn, pin, seed, der, deadline, alive, mut state, mut rx, mut tx)
+    retire(mut state, mut rx, mut tx)
+    return channel
+}
+
+// The relay owns its own copy of the keys. This process has no further use
+// for them, whether the handshake succeeded or not.
+fn retire(mut state: u8[], mut rx: u8[], mut tx: u8[]) {
+    tls.wipe(mut state)
+    hkdf.wipe(mut rx)
+    hkdf.wipe(mut tx)
+}
+
+fn clientOpen(fd: u64, host: string, alpn: string, pin: u8[], seed: u8[], der: u8[],
+              deadline: u64, alive: u64, mut state: u8[], mut rx: u8[], mut tx: u8[]) -> Channel {
+    issuer = heap(0)
+    unused = bytes(1)
     empty = bytes(1)
     msg = heap(32768)
     sent = tls.clientHello(mut state, host, alpn, empty, 0, mut msg)
@@ -566,12 +672,12 @@ fn clientAuth(fd: u64, host: string, alpn: string, pin: u8[], seed: u8[], der: u
         return unavailable()
     }
     result = receiveFlight(fd, deadline, false, alpn, host, pin, mut state, mut rx, mut tx,
-        seed, der, issuer, mut unused)
+        seed, der, issuer, mut unused, 0)
     if result != 256 {
         alert(fd, result, true, mut tx)
         return unavailable()
     }
-    return bridge(fd, false, mut state, mut rx, mut tx)
+    return bridge(fd, false, alive, mut state, mut rx, mut tx)
 }
 
 fn server(fd: u64, alpn: string, seed: u8[], der: u8[], dn: u64) -> Channel {
@@ -587,15 +693,38 @@ fn negotiate(fd: u64, protocol: string, seed: u8[], der: u8[], dn: u64, mut sele
     return negotiateAuth(fd, protocol, seed, der, dn, mut selected, issuer, mut unused)
 }
 
+// RFC 7301 section 3.2 requires alert 120 when a client names protocols and
+// we speak none of them. Accepting it would let a connection meant for another
+// service with the same certificate reach this one. A missing extension means
+// HTTP/1.1. A hello that is unusable for any other reason keeps alert 40.
+fn refusal(msg: u8[], n: u64, alpn: string, scheme: u64) -> u64 {
+    share = bytes(32)
+    session = bytes(32)
+    peer = bytes(4096)
+    parsed = array(2)
+    if !helloread.accepts(msg, n, alpn, scheme, mut share, mut session, mut peer, mut parsed) &&
+        helloread.accepts(msg, n, "", scheme, mut share, mut session, mut peer, mut parsed) &&
+        helloread.carries(msg, n, 16) { return 120 }
+    return 40
+}
+
 fn negotiateAuth(fd: u64, protocol: string, seed: u8[], der: u8[], dn: u64, mut selected: u64[],
                  issuer: u8[], mut peerDer: u8[]) -> Channel {
     if selected.len == 0 { return unavailable() }
     selected[0] = 0
     if fd > 2147483647 || seed.len < 32 || dn == 0 || dn > der.len || dn > 16384 { return unavailable() }
-    deadline = sock.now() + 15000
     state = heap(131072)
     rx = bytes(36)
     tx = bytes(36)
+    channel = serverOpen(fd, protocol, seed, der, dn, mut selected, issuer, mut peerDer,
+        mut state, mut rx, mut tx)
+    retire(mut state, mut rx, mut tx)
+    return channel
+}
+
+fn serverOpen(fd: u64, protocol: string, seed: u8[], der: u8[], dn: u64, mut selected: u64[],
+              issuer: u8[], mut peerDer: u8[], mut state: u8[], mut rx: u8[], mut tx: u8[]) -> Channel {
+    deadline = sock.now() + 15000
     empty = bytes(1)
     peer = bytes(4096)
     msg = heap(65536)
@@ -623,22 +752,94 @@ fn negotiateAuth(fd: u64, protocol: string, seed: u8[], der: u8[], dn: u64, mut 
         } else if helloread.accepts(msg, n, "http/1.1", scheme, mut share, mut session, mut peer, mut parsed) {
             alpn = "http/1.1"
             selected[0] = 1
+        } else if refusal(msg, n, "http/1.1", scheme) == 120 {
+            alert(fd, 120, false, mut tx)
+            return unavailable()
         }
     }
     if issuer.len != 0 && !tls.requestClientIdentity(mut state) { return unavailable() }
     total = tls.serverFlight(mut state, msg, n, alpn, empty, 0, seed, der, dn, mut peer, mut flight, mut info)
     if total == 0 || !epoch(state, true, false, mut tx) || !epoch(state, false, false, mut rx) {
-        alert(fd, 40, false, mut tx)
+        alert(fd, refusal(msg, n, alpn, tls.identityScheme(seed, der, dn)), false, mut tx)
         return unavailable()
     }
+    // Up to 16 KiB of early data, the usual limit, and its record headers.
+    early = 0
+    if helloread.carries(msg, n, 42) { early = 20480 }
     if !sendFlight(fd, deadline, mut tx, false, flight, 0, info[0]) ||
         !sendFlight(fd, deadline, mut tx, true, flight, info[0], total) ||
         !epoch(state, true, true, mut tx) { return unavailable() }
     result = receiveFlight(fd, deadline, true, alpn, "", empty, mut state, mut rx, mut tx,
-        seed, der, issuer, mut peerDer)
+        seed, der, issuer, mut peerDer, early)
     if result != 256 {
         alert(fd, result, true, mut tx)
         return unavailable()
     }
-    return bridge(fd, true, mut state, mut rx, mut tx)
+    return attach(fd, selected, peerDer, mut state, mut rx, mut tx)
+}
+
+// near reports the exit of a client relay. Open the pair before the
+// handshake forks that relay, pass far to the handshake and close it here
+// afterward. The relay closes every other inherited descriptor but keeps far
+// until it exits, and no bytes ever cross. The channel's own socket cannot
+// tell once this side has half-closed it.
+struct Watch {
+    near: u64
+    far: u64
+}
+
+fn watch() -> Watch {
+    pair = bytes(8)
+    if linuxsys.osSocketPair(mut pair) != 0 { return Watch(~0, ~0) }
+    raw = sock.unpack(pair, 0)
+    near = sock.socketDescriptor(raw & 4294967295)
+    far = sock.socketDescriptor(raw >> 32)
+    if near != ~0 && far != ~0 { return Watch(near, far) }
+    sock.close(near)
+    sock.close(far)
+    return Watch(~0, ~0)
+}
+
+// How the input of a client channel stands: 0 not at its end, 1 ended by a
+// relay that still held its socket, 2 ended by one that has closed it.
+// A relay half-closes the socket only for an authenticated close_notify, so
+// 1 already proves a clean end. For 2 the exit status has to tell.
+// An empty write moves no bytes and fails once the other side is closed.
+// Ask before half-closing this side, which would fail it as well.
+fn inputEnd(fd: u64) -> u64 {
+    byte = bytes(1)
+    if sock.kRead(fd, mut byte, 0, 1) != 0 { return 0 }
+    if linuxsys.osWrite(fd, byte, 0, 0) == 0 { return 1 }
+    return 2
+}
+
+// Finish a client channel exactly once and never later than the deadline.
+// Zero stops the relay at once, for a cancelled or failed exchange. Else it
+// gets at most half a second to flush its output and send close_notify.
+// A complete message has a boundary proven by authenticated bytes. Nothing
+// that follows can change it, so the result stands even if the peer omits
+// close_notify. Any other message must have been read to its end, and that
+// end counts only with the peer's close_notify. A missing one is a
+// truncation. An unwatched relay (near is ~0) gets no time to flush.
+fn closeBy(channel: Channel, near: u64, complete: bool, deadline: u64) -> bool {
+    if channel.fd > 2147483647 || channel.pid == 0 || channel.pid > 2147483647 {
+        sock.close(near)
+        return false
+    }
+    end = inputEnd(channel.fd)
+    if deadline != 0 {
+        until = sock.now() + 500
+        if until > deadline { until = deadline }
+        linuxsys.osShutdown(channel.fd, 1)
+        sock.waitUntil(near, 0, until)
+    }
+    // The signal does not alter the status of a relay that has exited. One
+    // that closed its socket is about to, so let it report.
+    if end != 2 { linuxsys.osKill(channel.pid, 9) }
+    status = bytes(4)
+    result = linuxsys.osWait(channel.pid, mut status)
+    while result == 0 - 4 { result = linuxsys.osWait(channel.pid, mut status) }
+    sock.close(channel.fd)
+    sock.close(near)
+    return complete || end == 1 || (end == 2 && result == channel.pid && status[0] == 0 && status[1] == 0)
 }

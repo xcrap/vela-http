@@ -15,7 +15,7 @@
 // That call releases the handle only after a write error, as before.
 //
 // Descriptor 0 carries application octets for both plain TCP and TLS. A TLS
-// relay (field 4 != 0) is finished through tlsio.finish, which also closes
+// relay (field 4 != 0) is finished through hOpenFinish, which also closes
 // the descriptor. Bit 4 of field 6 records that the transport is closed.
 
 fn hSendInvalid() -> string { return "unknown or closed WebSocket" }
@@ -201,14 +201,7 @@ fn hSendShutdown(slot: u64, graceful: bool) {
     state = slotGet(slot, 6)
     if (state & 4) != 0 { return }
     slotSet(slot, 6, state | 4)
-    fd = slotGet(slot, 0)
-    pid = slotGet(slot, 4)
-    if pid != 0 {
-        if !graceful { linuxsys.osKill(pid, 9) }
-        tlsio.finish(tlsio.Channel(fd, pid))
-    } else if fd <= 2147483647 {
-        sock.close(fd)
-    }
+    hOpenFinish(slot, graceful)
 }
 
 fn hSendRelease(slot: u64) {

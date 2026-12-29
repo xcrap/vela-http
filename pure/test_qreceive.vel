@@ -1,0 +1,206 @@
+// Rejected datagrams in front of a valid one, over loopback UDP.
+import linuxsys
+import sock
+import quic
+import qpacket
+import qpath
+import qupdate
+
+fn receiver(mut port: u64[]) -> u64 {
+    fd = sock.socketDescriptor(linuxsys.osSocket(2, 2 + 2048 + 524288, 0))
+    if fd == ~0 { fail("UDP socket") }
+    addr = bytes(16)
+    random = bytes(8)
+    for attempt in 0..100 {
+        if linuxsys.osRandom(mut random, 0) != 8 { fail("random port") }
+        port[0] = 20000 + sock.unpack(random, 0) % 40000
+        sock.address(mut addr, 2130706433, port[0])
+        if linuxsys.osBind(fd, addr) == 0 { return fd }
+    }
+    fail("no free port")
+    return ~0
+}
+
+// The peer learns the client's address from its first datagram.
+fn meet(peer: u64, client: u64, mut address: u8[]) {
+    data = bytes(16)
+    if !sock.waitUntil(client, 1, sock.now() + 5000) || sock.kWrite(client, data, 0, 1) != 1 ||
+        !sock.waitUntil(peer, 0, sock.now() + 5000) ||
+        linuxsys.osRecvFrom(peer, mut data, mut address) != 1 { fail("loopback") }
+}
+
+fn post(peer: u64, data: u8[], n: u64, address: u8[]) {
+    if linuxsys.osSendTo(peer, data, n, address) != n { fail("send") }
+}
+
+fn junk(peer: u64, address: u8[], ids: u8[]) {
+    data = bytes(1400)
+    post(peer, data, 0, address)
+    post(peer, data, 1, address)
+    post(peer, data, 1351, address)
+    for i in 0..1400 { data[i] = 90 }
+    post(peer, data, 1400, address)
+    post(peer, data, 30, address)
+    // An observed connection ID with a body that fails authentication.
+    data[0] = 65
+    if !linuxsys.copy(mut data, 1, ids, 20, 8) { fail("connection ID") }
+    post(peer, data, 60, address)
+    post(peer, data, 1200, address)
+    // Version Negotiation with foreign connection IDs.
+    for i in 0..32 { data[i] = 0 }
+    data[0] = 128
+    data[5] = 8
+    data[14] = 8
+    data[26] = 29
+    post(peer, data, 27, address)
+}
+
+fn shortPacket(ids: u8[], material: u8[], pn: u64, mut out: u8[]) -> u64 {
+    head = bytes(11)
+    head[0] = 65
+    head[9] = pn / 256
+    head[10] = pn % 256
+    body = bytes(40)
+    body[0] = 1
+    if !linuxsys.copy(mut head, 1, ids, 20, 8) { fail("header") }
+    return qpacket.seal(material, pn, head, 11, body, body.len, mut out)
+}
+
+fn established() {
+    io = array(4608)
+    ids = bytes(60)
+    port = array(1)
+    address = bytes(16)
+    peer = receiver(mut port)
+    client = sock.udp(2130706433, port[0])
+    if client == ~0 || !quic.init(mut io, mut ids, false) { fail("client") }
+    meet(peer, client, mut address)
+    tx = bytes(32)
+    rx = bytes(32)
+    for i in 0..32 { rx[i] = i }
+    if !qupdate.install(mut io, tx, rx) { fail("keys") }
+    material = bytes(44)
+    if !qpacket.keys(rx, mut material) { fail("peer keys") }
+    io[12] = 1
+    // Ten accepted packets are left, fewer than the junk in front of one.
+    io[13] = 32758
+    state = bytes(1)
+    datagram = heap(23000)
+    payload = bytes(1350)
+    packet = bytes(1350)
+    for turn in 0..3 {
+        junk(peer, address, ids)
+        n = shortPacket(ids, material, turn, mut packet)
+        post(peer, packet, n, address)
+        if quic.receive(client, state, mut io, mut ids, 2, material, mut datagram, mut payload) != 40 ||
+            io[19] != turn { fail("valid packet after junk") }
+    }
+    if io[13] != 32761 { fail("only accepted packets use the budget") }
+    // A repeated packet is dropped as well, and the budget still ends.
+    post(peer, packet, 67, address)
+    io[13] = 32767
+    n = shortPacket(ids, material, 9, mut packet)
+    post(peer, packet, n, address)
+    if quic.receive(client, state, mut io, mut ids, 2, material, mut datagram, mut payload) != 40 || io[19] != 9 ||
+        quic.receive(client, state, mut io, mut ids, 2, material, mut datagram, mut payload) != 0 { fail("budget") }
+    sock.close(peer)
+    sock.close(client)
+}
+
+fn handshake() {
+    io = array(4608)
+    ids = bytes(60)
+    port = array(1)
+    address = bytes(16)
+    peer = receiver(mut port)
+    client = sock.udp(2130706433, port[0])
+    if client == ~0 || !quic.init(mut io, mut ids, false) { fail("client") }
+    meet(peer, client, mut address)
+    secret = bytes(32)
+    material = bytes(44)
+    if !qpacket.initial(ids, 8, true, mut secret) || !qpacket.keys(secret, mut material) { fail("Initial keys") }
+    body = bytes(1140)
+    body[0] = 1
+    // Flags, version, both connection IDs, an empty token, the length and a
+    // two-byte packet number.
+    header = bytes(28)
+    header[0] = 193
+    header[4] = 1
+    header[5] = 8
+    header[14] = 8
+    for i in 0..8 { header[15 + i] = 70 + i }
+    header[24] = 64 + (body.len + 18) / 256
+    header[25] = (body.len + 18) % 256
+    if !linuxsys.copy(mut header, 6, ids, 20, 8) { fail("header") }
+    packet = bytes(1350)
+    n = qpacket.seal(material, 0, header, 28, body, body.len, mut packet)
+    if n != 1184 { fail("Initial packet") }
+    // The packet in front of a nonzero tail still counts.
+    packet[n + 1] = 1
+    state = bytes(1)
+    datagram = heap(23000)
+    payload = bytes(1350)
+    junk(peer, address, ids)
+    post(peer, packet, n + 2, address)
+    if quic.receive(client, state, mut io, mut ids, 0, material, mut datagram, mut payload) != body.len ||
+        io[12] != 1 || ids[40] != 70 || ids[47] != 77 { fail("Initial after junk") }
+    sock.close(peer)
+    sock.close(client)
+}
+
+// The hosted event loop gets control back and expired frames are sent again
+// while rejected datagrams keep coming.
+fn flood() {
+    io = array(4608)
+    ids = bytes(60)
+    port = array(1)
+    address = bytes(16)
+    peer = receiver(mut port)
+    local = sock.udp(2130706433, port[0])
+    if local == ~0 || !quic.init(mut io, mut ids, true) { fail("connection") }
+    meet(peer, local, mut address)
+    secret = bytes(32)
+    if !qupdate.install(mut io, secret, secret) || !qpath.bind(mut io, address) { fail("connection state") }
+    io[12] = 1
+    io[22] = 1
+    io[27] = 65536
+    io[31] = 1
+    qpath.first(mut io, ids)
+    state = bytes(1)
+    key = bytes(44)
+    ping = bytes(1)
+    ping[0] = 1
+    if !quic.transmit(local, mut io, ids, 2, key, ping, 1) || !sock.waitUntil(peer, 0, sock.now() + 5000) { fail("frame") }
+    data = bytes(76)
+    data[0] = 65
+    if !linuxsys.copy(mut data, 1, ids, 20, 8) || !linuxsys.copy(mut data, 60, address, 0, 16) { fail("junk") }
+    for i in 0..40 { post(peer, data, data.len, address) }
+    // Loopback keeps the order, so this reply arrives after all of them.
+    marker = sock.udp(2130706433, port[0])
+    other = bytes(16)
+    scratch = bytes(1400)
+    if sock.kWrite(marker, data, 0, 1) != 1 { fail("marker") }
+    n = 0
+    while n != 1 {
+        if !sock.waitUntil(peer, 0, sock.now() + 5000) { fail("marker") }
+        n = linuxsys.osRecvFrom(peer, mut scratch, mut other)
+    }
+    post(peer, data, 1, other)
+    if !sock.waitUntil(marker, 0, sock.now() + 5000) { fail("marker reply") }
+    io[34] = sock.now()
+    datagram = heap(23000)
+    payload = bytes(1350)
+    if quic.receive(local, state, mut io, mut ids, 2, key, mut datagram, mut payload) != ~0 { fail("rejected flood") }
+    if io[35] != 1 { fail("frame was not sent again") }
+    if sock.kRead(local, mut scratch, 0, 1400) != data.len { fail("the flood kept the event loop") }
+    sock.close(marker)
+    sock.close(peer)
+    sock.close(local)
+}
+
+fn main() {
+    established()
+    handshake()
+    flood()
+    linuxsys.osExit(0)
+}

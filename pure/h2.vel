@@ -127,14 +127,18 @@ fn send(fd: u64, frame: Frame, data: u8[], start: u64) -> bool {
 fn sendUntil(fd: u64, frame: Frame, data: u8[], start: u64, deadline: u64) -> bool {
     if start > data.len || frame.size > data.len - start || frame.size > 16384 { return false }
     head = bytes(9)
-    store(mut head, 0, (frame.size << 8) | frame.kind)
-    head[4] = frame.flags
-    store(mut head, 5, frame.id)
+    frameHead(mut head, 0, frame)
     now = sock.now()
     if now >= deadline || sock.send(fd, head, 0, 9, deadline - now) != 9 { return false }
     if frame.size == 0 { return true }
     now = sock.now()
     return now < deadline && sock.send(fd, data, start, frame.size, deadline - now) == frame.size
+}
+
+fn frameHead(mut data: u8[], at: u64, frame: Frame) {
+    store(mut data, at, (frame.size << 8) | frame.kind)
+    data[at + 4] = frame.flags
+    store(mut data, at + 5, frame.id)
 }
 
 fn goAway(fd: u64, last: u64, code: u64) -> u64 {

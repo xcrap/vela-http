@@ -1,34 +1,35 @@
 // RFC 7541 Appendix B Huffman decoding for HPACK and QPACK string literals.
 // The code is canonical. Within one code length, consecutive codes belong to
-// symbols in ascending order, so a decoder needs only the symbols of each
-// length. Bits are read most significant first, one at a time.
+// symbols in ascending order, and longer codes have larger leading bits.
+// Comparing the next 30 bits with the last code of each length therefore
+// finds a length, and the distance from the first code finds the symbol. The
+// cost per symbol is a few comparisons, whatever bits a peer chooses.
 
-// Symbols of one code length in ascending order, two hex digits each.
-// Lengths 1..4, 9, 16..18 and 29 have no codes. EOS (256) follows the three
-// listed symbols of length 30 and owns the all-ones code.
-fn huffSymbols(bits: u64) -> string {
-    if bits == 5 { return "303132616365696f7374" }
-    if bits == 6 { return "20252d2e2f333435363738393d415f62646667686c6d6e707275" }
-    if bits == 7 { return "3a42434445464748494a4b4c4d4e4f5051525354555657596a6b71767778797a" }
-    if bits == 8 { return "262a2c3b585a" }
-    if bits == 10 { return "212228293f" }
-    if bits == 11 { return "272b7c" }
-    if bits == 12 { return "233e" }
-    if bits == 13 { return "0024405b5d7e" }
-    if bits == 14 { return "5e7d" }
-    if bits == 15 { return "3c607b" }
-    if bits == 19 { return "5cc3d0" }
-    if bits == 20 { return "808283a2b8c2e0e2" }
-    if bits == 21 { return "99a1a7acb0b1b3d1d8d9e3e5e6" }
-    if bits == 22 { return "8184858688929a9ca0a3a4a9aaadb2b5b9babbbdbec4c6e4e8e9" }
-    if bits == 23 { return "0187898a8b8c8d8f93959697989b9d9ea5a6a8aeafb4b6b7bcbfc5e7ef" }
-    if bits == 24 { return "098e9091949fabced7e1eced" }
-    if bits == 25 { return "c7cfeaeb" }
-    if bits == 26 { return "c0c1c8c9cacdd2d5dadbeef0f2f3ff" }
-    if bits == 27 { return "cbccd3d4d6dddedff1f4f5f6f7f8fafbfcfdfe" }
-    if bits == 28 { return "020304050607080b0c0e0f1011121314151718191a1b1c1d1e1f7fdcf9" }
-    if bits == 30 { return "0a0d16" }
-    return ""
+// Codes of 10 to 30 bits, numbered in order from zero. Return the number
+// times 32 plus the length. The end-of-string code comes last, at 182.
+fn huffLong(top: u64) -> u64 {
+    if top < 0x3fd00000 { return huffPlace(top, 10, 1016) }
+    if top < 0x3fe80000 { return huffPlace(top, 11, 2037) }
+    if top < 0x3ff00000 { return huffPlace(top, 12, 4082) }
+    if top < 0x3ffc0000 { return huffPlace(top, 13, 8174) }
+    if top < 0x3ffe0000 { return huffPlace(top, 14, 16364) }
+    if top < 0x3fff8000 { return huffPlace(top, 15, 32746) }
+    if top < 0x3fff9800 { return huffPlace(top, 19, 524251) }
+    if top < 0x3fffb800 { return huffPlace(top, 20, 1048526) }
+    if top < 0x3fffd200 { return huffPlace(top, 21, 2097084) }
+    if top < 0x3fffec00 { return huffPlace(top, 22, 4194213) }
+    if top < 0x3ffffa80 { return huffPlace(top, 23, 8388497) }
+    if top < 0x3ffffd80 { return huffPlace(top, 24, 16777094) }
+    if top < 0x3ffffe00 { return huffPlace(top, 25, 33554300) }
+    if top < 0x3ffffef0 { return huffPlace(top, 26, 67108716) }
+    if top < 0x3fffff88 { return huffPlace(top, 27, 134217563) }
+    if top < 0x3ffffffc { return huffPlace(top, 28, 268435276) }
+    return huffPlace(top, 30, 1073741641)
+}
+
+// Skip is the first code of this length minus its number.
+fn huffPlace(top: u64, bits: u64, skip: u64) -> u64 {
+    return ((top >> (30 - bits)) - skip) * 32 + bits
 }
 
 fn huffHex(c: u64) -> u64 {
@@ -41,38 +42,63 @@ fn huffHex(c: u64) -> u64 {
 // symbol, or final padding longer than seven bits or not a prefix of EOS.
 // After an error the output may already hold part of the decoded text.
 fn decode(input: u8[], start: u64, stop: u64, mut output: u8[]) -> u64 {
+    return decodeAt(input, start, stop, mut output, 0, output.len)
+}
+
+// The same, writing output[at..limit).
+fn decodeAt(input: u8[], start: u64, stop: u64, mut output: u8[], at: u64, limit: u64) -> u64 {
     bad = 18446744073709551615
-    if start > stop || stop > input.len { return bad }
-    count = 0
-    code = 0   // bits read since the last complete symbol
-    first = 0  // first canonical code of the current length
-    bits = 0   // current code length
-    for i in start..stop {
-        byte = input[i]
-        shift = 8
-        while shift > 0 {
-            shift = shift - 1
-            code = code * 2 + ((byte >> shift) & 1)
-            bits = bits + 1
-            table = huffSymbols(bits)
-            n = table.len / 2
-            if bits == 30 { n = n + 1 }
-            if code >= first && code - first < n {
-                k = (code - first) * 2
-                if k >= table.len { return bad }
-                if count >= output.len { return bad }
-                output[count] = huffHex(table[k]) * 16 + huffHex(table[k + 1])
-                count = count + 1
-                code = 0
-                first = 0
-                bits = 0
+    if start > stop || stop > input.len || at > limit || limit > output.len { return bad }
+    // The 74 codes of 5 to 8 bits in order.
+    common = "012aceiost %-./3456789=A_bdfghlmnpru:BCDEFGHIJKLMNOPQRSTUVWYjkqvwxyz&*,;XZ"
+    // The 182 longer codes in order, as two hex digits each.
+    rare = "212228293f272b7c233e0024405b5d7e5e7d3c607b5cc3d0808283a2b8c2e0e299a1a7acb0b1b3d1d8d9e3e5e68184858688929a9ca0a3a4a9aaadb2b5b9babbbdbec4c6e4e8e90187898a8b8c8d8f93959697989b9d9ea5a6a8aeafb4b6b7bcbfc5e7ef098e9091949fabced7e1ecedc7cfeaebc0c1c8c9cacdd2d5dadbeef0f2f3ffcbccd3d4d6dddedff1f4f5f6f7f8fafbfcfdfe020304050607080b0c0e0f1011121314151718191a1b1c1d1e1f7fdcf90a0d16"
+    out = at
+    next = start
+    word = 0   // unread bits are its low end
+    have = 0   // number of unread bits
+    while true {
+        while have <= 48 && next < stop {
+            word = (word << 8) | input[next]
+            have = have + 8
+            next = next + 1
+        }
+        if have == 0 { return out - at }
+        // Bits past the end read as ones, like valid padding.
+        top = 0
+        if have < 30 { top = (((word + 1) << (30 - have)) - 1) & 0x3fffffff }
+        else { top = (word >> (have - 30)) & 0x3fffffff }
+        bits = 5
+        place = top >> 25
+        if top >= 0x14000000 {
+            if top < 0x2e000000 {
+                bits = 6
+                place = (top >> 24) - 10
+            } else if top < 0x3e000000 {
+                bits = 7
+                place = (top >> 23) - 56
+            } else if top < 0x3f800000 {
+                bits = 8
+                place = (top >> 22) - 180
             } else {
-                if bits >= 30 { return bad }
-                first = (first + n) * 2
+                found = huffLong(top)
+                bits = found & 31
+                place = 74 + found / 32
             }
         }
+        if bits > have {
+            // An unfinished code is padding: at most seven bits, all ones.
+            if have > 7 || top != 0x3fffffff { return bad }
+            return out - at
+        }
+        if out >= limit || place >= 256 { return bad }
+        if place < 74 { output[out] = common[place] }
+        else {
+            digit = (place - 74) * 2
+            output[out] = huffHex(rare[digit]) * 16 + huffHex(rare[digit + 1])
+        }
+        out = out + 1
+        have = have - bits
     }
-    // An unfinished code is padding: at most seven bits, all ones.
-    if bits > 7 || code + 1 != (1 << bits) { return bad }
-    return count
+    return bad
 }

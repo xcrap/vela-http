@@ -29,37 +29,133 @@ fn hhProbe(id: u64, data: u8[], n: u64) -> u64 {
     h2.store(mut settings, 8, slotGet(s, 18))
     settings[13] = 6
     h2.store(mut settings, 14, slotGet(s, 5))
-    if !h2.send(slotGet(id, 0), h2.Frame(4, 0, 0, 18), settings, 0) { return sock.error() }
     // Connection words 5..8 are highest client stream, initial stream
-    // window, connection send window and open stream count.
+    // window, connection send window and open stream count. Words 22..28 are
+    // the write deadline, a pending fatal error, the control frame allowance
+    // and its time, the number of replies that outlived their worker, whether
+    // one of those can send more, and upload bytes not yet credited.
     slotSet(id, 2, 3)
     slotSet(id, 6, 65535)
     slotSet(id, 7, 65535)
-    slotSet(id, 3, sock.now() + slotGet(s, 9))
+    slotSet(id, 24, 1000)
+    slotSet(id, 25, sock.now())
+    slotSet(id, 3, slotGet(id, 25) + slotGet(s, 9))
+    if !hhSend(id, h2.Frame(4, 0, 0, 18), settings, 0) { return sock.error() }
     return 0
+}
+
+// The supervisor owns every peer, so it never waits for one of them. A frame
+// goes out at once if the socket takes it. Whatever remains stays in blob 3,
+// always starting at the next unsent byte, until the socket is writable.
+// Handlers' replies are only taken when the queue is empty, which leaves the
+// rest of it to control replies. A peer that lets those pile up is closed.
+fn hhSend(conn: u64, frame: h2.Frame, data: u8[], start: u64) -> bool {
+    if slotGet(conn, 23) != 0 || start > data.len || frame.size > data.len - start { return false }
+    waiting = slotBlob(conn, 3)
+    if waiting.len + 9 + frame.size > 32768 {
+        slotSet(conn, 23, 11)
+        return false
+    }
+    wire = heap(9 + frame.size)
+    h2.frameHead(mut wire, 0, frame)
+    copyBytes(mut wire, 9, data, start, frame.size)
+    if waiting.len != 0 { return slotAppend(conn, 3, wire, 0, wire.len) }
+    slotSet(conn, 22, sock.now() + hsPatience(slotGet(conn, 1)))
+    slotSet(conn, 29, 0)
+    return hhWire(conn, wire)
+}
+
+fn hhControl(conn: u64, kind: u64, number: u64, value: u64) -> bool {
+    data = bytes(4)
+    h2.store(mut data, 0, value)
+    return hhSend(conn, h2.Frame(kind, 0, number, 4), data, 0)
+}
+
+// Write once and keep the rest. The write deadline moves for every 16 KiB
+// that the peer takes, counted in word 29, and starts anew with each queue.
+fn hhWire(conn: u64, data: u8[]) -> bool {
+    n = sock.kWrite(slotGet(conn, 0), data, 0, data.len)
+    if n == sock.error() - 1 {
+        if !hhSent(conn) { return true }
+        n = 0
+    } else if n == 0 || n > data.len {
+        slotSet(conn, 23, sock.error())
+        return false
+    }
+    s = slotGet(conn, 1)
+    if n == data.len {
+        slotPut(conn, 3, "")
+        slotSet(conn, 22, 0)
+        return true
+    }
+    slotSet(conn, 29, slotGet(conn, 29) + n)
+    if slotGet(conn, 29) >= 16384 {
+        slotSet(conn, 22, sock.now() + hsPatience(s))
+        slotSet(conn, 29, 0)
+    }
+    rest = snapshot(data, n, data.len - n)
+    if !rest.ok { return false }
+    slotSave(conn, 3, rest.value)
+    return true
+}
+
+fn hhSent(conn: u64) -> bool {
+    waiting = slotBlob(conn, 3)
+    return waiting.len == 0
+}
+
+// One attempt to say why, behind the frame that may be partly written. The
+// connection closes whether or not the peer takes it.
+fn hhGoAway(conn: u64, code: u64) {
+    waiting = slotBlob(conn, 3)
+    wire = heap(waiting.len + 17)
+    copyBytes(mut wire, 0, waiting, 0, waiting.len)
+    h2.frameHead(mut wire, waiting.len, h2.Frame(7, 0, 0, 8))
+    h2.store(mut wire, waiting.len + 9, slotGet(conn, 5))
+    h2.store(mut wire, waiting.len + 13, code)
+    sock.kWrite(slotGet(conn, 0), wire, 0, wire.len)
+}
+
+// Frames that carry no request data are cheap to send but cost a pass of the
+// supervisor. Allow a burst of 1000 and then 100 per second. Response frames
+// add to the allowance, because a peer acknowledges them with credit.
+fn hhCharge(conn: u64) -> bool {
+    now = sock.now()
+    left = slotGet(conn, 24)
+    earned = (now - slotGet(conn, 25)) / 10
+    if earned != 0 {
+        slotSet(conn, 25, slotGet(conn, 25) + earned * 10)
+        if left < 1000 {
+            left = left + earned
+            if left > 1000 { left = 1000 }
+        }
+    }
+    if left == 0 { return false }
+    slotSet(conn, 24, left - 1)
+    return true
+}
+
+fn hhEarn(conn: u64, n: u64) {
+    left = slotGet(conn, 24) + 2 + n / 1024
+    if left > 100000 { left = 100000 }
+    slotSet(conn, 24, left)
 }
 
 fn hhCreate(conn: u64, number: u64) -> u64 {
     s = slotGet(conn, 1)
-    if slotGet(s, 25) != 0 || slotGet(conn, 8) >= slotGet(s, 18) { return 0 }
-    pair = bytes(8)
-    if linuxsys.osSocketPair(mut pair) != 0 { return 0 }
-    first = sock.unpack(pair, 0) & 4294967295
-    second = sock.unpack(pair, 0) >> 32
+    if slotGet(s, 25) != 0 || slotGet(conn, 8) >= slotGet(s, 18) || !hsStreamRoom(s) { return 0 }
     id = slotNew(2)
-    if id == 0 {
-        sock.close(first)
-        sock.close(second)
-        return 0
-    }
-    hsAttach(s, id, first, 0, slotGet(s, 7), 0)
+    if id == 0 { return 0 }
+    // hsLaunch creates the socket pair once a worker is free.
+    hsAttach(s, id, sock.error(), 0, slotGet(s, 7), 0)
+    hsCount(s, 34)
     // Logical streams count against admission, not physical connections.
     slotSet(s, 10, slotGet(s, 10) - 1)
     hsCount(conn, 8)
     slotSet(id, 2, 4)
     slotSet(id, 15, conn)
     slotSet(id, 16, number)
-    slotSet(id, 17, second)
+    slotSet(id, 17, sock.error())
     slotSet(id, 18, slotGet(conn, 6))
     slotSet(id, 22, 65535)
     slotPut(id, 7, slotText(conn, 7))
@@ -73,10 +169,12 @@ fn hhBlock(conn: u64, number: u64, flags: u64) -> u64 {
     compressed = slotBlob(conn, 1)
     slotPut(conn, 1, "")
     slotSet(conn, 12, 0)
-    fields = heap(65536)
-    n = hhDecode(conn, compressed, mut fields)
-    if n == sock.error() { return 9 }
     s = slotGet(conn, 1)
+    limit = hhListLimit(s)
+    fields = heap(limit + 4096)
+    n = hhDecode(conn, compressed, limit, mut fields)
+    if n == sock.error() - 1 { return 11 }
+    if n > fields.len { return 9 }
     id = hhFind(conn, number)
     trailer = id != 0
     done = (flags & 1) != 0
@@ -98,7 +196,10 @@ fn hhBlock(conn: u64, number: u64, flags: u64) -> u64 {
         if !hhStatus(conn, number, 100) { return 2 }
     }
     if status == 0 { status = hhInput(id, fields, 0, 0, 0, done) }
-    if status != 0 { hhCancel(id, status) }
+    if status != 0 {
+        hhCancel(id, status)
+        if status != 503 && !hhCharge(conn) { return 11 }
+    }
     return 0
 }
 
@@ -138,8 +239,20 @@ fn hhSettings(conn: u64, data: u8[], flags: u64) -> u64 {
             p = slotGet(p, 11)
         }
     }
-    if !h2.send(slotGet(conn, 0), h2.Frame(4, 1, 0, 0), data, 0) { return 2 }
+    if !hhSend(conn, h2.Frame(4, 1, 0, 0), data, 0) { return 2 }
     return 0
+}
+
+// Return connection credit for an upload in batches of half a window, so a
+// peer always has some left and tiny DATA frames cannot demand a reply each.
+// Each stream's own window holds back a peer whose handler is not reading.
+fn hhReceived(conn: u64, n: u64) {
+    used = slotGet(conn, 28) + n
+    if used >= 32768 {
+        hhControl(conn, 8, 0, used)
+        used = 0
+    }
+    slotSet(conn, 28, used)
 }
 
 fn hhFrame(conn: u64, kind: u64, flags: u64, number: u64, data: u8[]) -> u64 {
@@ -147,16 +260,18 @@ fn hhFrame(conn: u64, kind: u64, flags: u64, number: u64, data: u8[]) -> u64 {
         if kind != 4 || (flags & 1) != 0 { return 1 }
         slotSet(conn, 14, 1)
     }
-    fd = slotGet(conn, 0)
     continuation = slotGet(conn, 12)
     if continuation != 0 && (kind != 9 || number != continuation) { return 1 }
+    // Requests and uploads have their own limits. A final empty DATA frame
+    // ends an upload. Any other empty one makes no progress.
+    if kind != 1 && (kind != 0 || (data.len == 0 && (flags & 1) == 0)) && !hhCharge(conn) { return 11 }
     if kind == 4 {
         if number != 0 { return 1 }
         return hhSettings(conn, data, flags)
     }
     if kind == 6 {
         if number != 0 || data.len != 8 { return 6 }
-        if (flags & 1) == 0 && !h2.send(fd, h2.Frame(6, 1, 0, 8), data, 0) { return 2 }
+        if (flags & 1) == 0 && !hhSend(conn, h2.Frame(6, 1, 0, 8), data, 0) { return 2 }
         return 0
     }
     if kind == 8 {
@@ -187,9 +302,10 @@ fn hhFrame(conn: u64, kind: u64, flags: u64, number: u64, data: u8[]) -> u64 {
         id = hhFind(conn, number)
         if id == 0 {
             if number > slotGet(conn, 5) { return 1 }
-            if data.len != 0 { h2.control(fd, 8, 0, data.len) }
+            hhReceived(conn, data.len)
             return 0
         }
+        hhReceived(conn, data.len)
         code = hhInput(id, data, start, stop - start, data.len, (flags & 1) != 0)
         if code != 0 { hhCancel(id, code) }
         return 0
@@ -217,7 +333,7 @@ fn hhComplete(data: u8[]) -> bool {
 
 // Consume one complete frame per pass, leaving partial network reads in
 // the peer slot. A slow preface or incomplete frame cannot stop a sibling.
-fn hhRead(conn: u64) -> u64 {
+fn hhNext(conn: u64) -> u64 {
     raw = slotBlob(conn, 0)
     if !hhComplete(raw) {
         packet = bytes(16384)
@@ -236,4 +352,23 @@ fn hhRead(conn: u64) -> u64 {
     slotSave(conn, 0, rest.value)
     slotSet(conn, 3, sock.now() + slotGet(slotGet(conn, 1), 9))
     return hhFrame(conn, raw[3], raw[4], h2.word(raw, 5) & 2147483647, data.value)
+}
+
+// Serve a connection whose socket is readable, writable or both. Queued bytes
+// go first, then one incoming frame, then a reply that was waiting for either.
+// Return nonzero when the caller must close the connection. A peer that broke
+// the protocol has then already been told.
+fn hhRead(conn: u64) -> u64 {
+    waiting = slotBlob(conn, 3)
+    if waiting.len != 0 {
+        if !hhWire(conn, waiting) { return sock.error() }
+        // A reply that has just left the queue starts a new idle period.
+        slotSet(conn, 3, sock.now() + slotGet(slotGet(conn, 1), 9))
+    }
+    code = hhNext(conn)
+    if code == 0 { hhDeliver(conn) }
+    if slotGet(conn, 23) != 0 { code = slotGet(conn, 23) }
+    if code == 0 { return 0 }
+    if code != sock.error() { hhGoAway(conn, code) }
+    return sock.error()
 }

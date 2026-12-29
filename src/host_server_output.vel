@@ -1,7 +1,85 @@
 // Public server responses: respond, respondBytes, headLength, start, chunk,
 //   chunkBytes, finish
 
+// A slow peer gets the time it needs for a long reply, as long as it takes
+// 16 KiB in every two write timeouts. One would be too short. When a reader
+// opens a closed TCP window again, macOS can notice it only with a probe after
+// five seconds, which is also the default timeout.
+fn hsPatience(s: u64) -> u64 { return 2 * slotGet(s, 8) }
+
+// Word 37 of a request is the current write deadline and word 38 counts what
+// the peer has taken since it last moved.
+fn hsWriting(id: u64, ms: u64) {
+    slotSet(id, 37, sock.now() + ms)
+    slotSet(id, 38, 0)
+}
+
+// Tell the supervisor how a handler is getting on. The kinds are 1 when it
+// starts to wait for its peer, 2 when it goes on, 3 for the final report and
+// 4 when a peer that it waits for has taken more.
+fn hsTell(s: u64, kind: u64, n: u64) -> bool {
+    channel = slotText(s, 15)
+    if channel == "" { return false }
+    fd = rangeNumber(channel, 0, channel.len)
+    if !fd.ok { return false }
+    notice = bytes(16)
+    notice[0] = kind
+    sock.pack(mut notice, 8, n, 8)
+    return sock.send(fd.value, notice, 0, notice.len, 1000) == notice.len
+}
+
+// Wait for room in the socket. A handler that has waited 25 ms gives its
+// place among the workers to another request until it can go on. Try to write
+// again now and then, because Linux reports a socket with a large buffer as
+// writable only once a good part of it is empty. Another process enforces the
+// deadline of an HTTP/2 or HTTP/3 reply, which can share its connection.
+fn hsBlocked(id: u64, left: u64) -> bool {
+    now = sock.now()
+    ms = 100
+    if slotGet(id, 34) == 0 { ms = 25 }
+    if !hhStream(id) && slotText(id, 9) != "HTTP/3" {
+        until = slotGet(id, 37)
+        if now >= until { return false }
+        if ms > until - now { ms = until - now }
+    }
+    if sock.kWait(slotGet(id, 0), 1, ms) == 0 && slotGet(id, 34) == 0 && hsTell(slotGet(id, 1), 1, left) {
+        slotSet(id, 34, 1)
+        slotSet(id, 35, sock.now())
+    }
+    return true
+}
+
+fn hsResume(id: u64) {
+    if slotGet(id, 34) == 0 { return }
+    slotSet(id, 34, 0)
+    told = hsTell(slotGet(id, 1), 2, 0)
+}
+
+fn hsSend(id: u64, data: u8[], start: u64, n: u64) -> bool {
+    if start > data.len || n > data.len - start { return false }
+    fd = slotGet(id, 0)
+    at = start
+    end = start + n
+    while at < end {
+        sent = sock.kWrite(fd, data, at, end - at)
+        if sent == sock.error() - 1 {
+            if !hsBlocked(id, end - at) { return false }
+        } else {
+            if sent == 0 || sent > end - at { return false }
+            at = at + sent
+            slotSet(id, 38, slotGet(id, 38) + sent)
+            if slotGet(id, 38) >= 16384 { hsWriting(id, hsPatience(slotGet(id, 1))) }
+            if slotGet(id, 34) != 0 && sock.now() >= slotGet(id, 35) + 100 {
+                slotSet(id, 35, sock.now())
+                told = hsTell(slotGet(id, 1), 4, 0)
+            }
+        }
+    }
+    return true
+}
+
 fn hsDone(id: u64, sent: bool) -> Result {
+    hsResume(id)
     s = slotGet(id, 1)
     pending = slotBlob(id, 0)
     if slotGet(s, 27) != 0 {
@@ -35,6 +113,7 @@ fn hsDone(id: u64, sent: bool) -> Result {
             return success("")
         }
     }
+    if sent { hsAnswered(id) }
     hsDrop(id, true)
     if !sent { return failure("HTTP response write failed or timed out") }
     return success("")
@@ -86,13 +165,14 @@ fn hsReply(key: string, status: u64, fields: string, data: u8[], n: u64,
     if size == 0 || size > out.len { return failure("HTTP response headers too large") }
     slotSet(id, 8, words[6])
     if status >= 500 { hsCount(s, 16) }
-    deadline = sock.now() + slotGet(s, 8)
-    if !hsSend(id, out, 0, size, deadline) { return hsDone(id, false) }
+    hsWriting(id, slotGet(s, 8))
+    if !hsSend(id, out, 0, size) { return hsDone(id, false) }
     if stream != 0 {
         slotSet(id, 9, 1)
+        hsResume(id)
         return success("")
     }
-    return hsDone(id, words[3] != 0 || hsSend(id, data, 0, n, deadline))
+    return hsDone(id, words[3] != 0 || hsSend(id, data, 0, n))
 }
 
 fn respondBytes(key: string, status: u64, fields: string, data: u8[]) -> Result {
@@ -129,11 +209,11 @@ fn hsChunk(key: string, data: u8[], done: bool) -> Result {
     state[0] = n
     size = directWrite(data, mut frame, state, 2)
     if size < 5 || size > frame.len { return hsDone(id, false) }
-    deadline = sock.now() + slotGet(slotGet(id, 1), 8)
-    if done { return hsDone(id, hsSend(id, frame, 0, size, deadline)) }
-    if !hsSend(id, frame, 0, size - 2, deadline) ||
-        !hsSend(id, data, 0, n, deadline) ||
-        !hsSend(id, frame, size - 2, 2, deadline) { return hsDone(id, false) }
+    hsWriting(id, slotGet(slotGet(id, 1), 8))
+    if done { return hsDone(id, hsSend(id, frame, 0, size)) }
+    if !hsSend(id, frame, 0, size - 2) || !hsSend(id, data, 0, n) ||
+        !hsSend(id, frame, size - 2, 2) { return hsDone(id, false) }
+    hsResume(id)
     return success("")
 }
 

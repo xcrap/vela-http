@@ -8,6 +8,10 @@ fn main() {
     longStrings()
     rejections()
     smallOutput()
+    requestSequence()
+    responseSequence()
+    tableUpdates()
+    tableLimits()
 }
 
 fn digit(c: u64) -> u64 {
@@ -187,4 +191,192 @@ fn smallOutput() {
     if hpack.lengthPrefix(mut exact, 0, 0, 0) != 0 { fail("invalid length width") }
     if hpack.putInt(mut exact, 0, 9, 0, 300) != 0 { fail("oversized prefix") }
     if hpack.putInt(mut exact, 0, 7, 1, 0) != 0 { fail("flags overlap prefix") }
+}
+
+// Decode one block with the table left by the previous one. Compare its
+// fields and the table's size under RFC 7541, and return the new table.
+fn follow(table: u8[], mut words: u64[], block: string, expected: u8[], want: u64, held: u64, what: string) -> u8[] {
+    input = bytes(512)
+    n = unhex(block, mut input)
+    output = heap(8192)
+    next = heap(4096)
+    words[1] = 4096
+    got = hpack.decodeTable(input, n, table, mut words, mut next, mut output)
+    if !same(output, got, expected, want) { fail(what) }
+    size = words[2]
+    if size == ~0 { size = table.len }
+    kept = heap(size)
+    for i in 0..size {
+        if words[2] == ~0 { kept[i] = table[i] }
+        else { kept[i] = next[i] }
+    }
+    total = 0
+    at = 0
+    while at < kept.len {
+        end = hpack.entryEnd(kept, at)
+        if end == 0 { fail(what + " table") }
+        total = total + end - at + 29
+        at = end
+    }
+    if total != held { fail(what + " table size") }
+    return move kept
+}
+
+// RFC 7541 C.3 and C.4: three requests on one connection.
+fn requestSequence() {
+    for coded in 0..2 {
+        words = array(3)
+        words[0] = 4096
+        first = "828684410f7777772e6578616d706c652e636f6d"
+        second = "828684be58086e6f2d6361636865"
+        third = "828785bf400a637573746f6d2d6b65790c637573746f6d2d76616c7565"
+        if coded == 1 {
+            first = "828684418cf1e3c2e5f23a6ba0ab90f4ff"
+            second = "828684be5886a8eb10649cbf"
+            third = "828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf"
+        }
+        expected = bytes(256)
+        want = requestFields(mut expected)
+        empty = heap(0)
+        one = follow(empty, mut words, first, expected, want, 57, "RFC 7541 C.3.1 sequence")
+        want = putField(mut expected, want, "cache-control", "no-cache")
+        two = follow(one, mut words, second, expected, want, 110, "RFC 7541 C.3.2 sequence")
+        want = putField(mut expected, 0, ":method", "GET")
+        want = putField(mut expected, want, ":scheme", "https")
+        want = putField(mut expected, want, ":path", "/index.html")
+        want = putField(mut expected, want, ":authority", "www.example.com")
+        want = putField(mut expected, want, "custom-key", "custom-value")
+        three = follow(two, mut words, third, expected, want, 164, "RFC 7541 C.3.3 sequence")
+        // The newest entry comes first.
+        want = putField(mut expected, 0, "custom-key", "custom-value")
+        want = putField(mut expected, want, "cache-control", "no-cache")
+        want = putField(mut expected, want, ":authority", "www.example.com")
+        if !same(three, three.len, expected, want) { fail("RFC 7541 C.3.3 entries") }
+    }
+}
+
+fn responseFields(mut out: u8[], status: string, date: string) -> u64 {
+    at = putField(mut out, 0, ":status", status)
+    at = putField(mut out, at, "cache-control", "private")
+    at = putField(mut out, at, "date", date)
+    return putField(mut out, at, "location", "https://www.example.com")
+}
+
+// RFC 7541 C.5 and C.6: a table of 256 bytes, so later entries evict others.
+fn responseSequence() {
+    for coded in 0..2 {
+        words = array(3)
+        words[0] = 256
+        first = "4803333032580770726976617465611d4d6f6e2c203231204f63742032303133" +
+            "2032303a31333a323120474d546e1768747470733a2f2f7777772e6578616d706c652e636f6d"
+        second = "4803333037c1c0bf"
+        third = "88c1611d4d6f6e2c203231204f637420323031332032303a31333a323220474d54c05a04677a6970" +
+            "7738666f6f3d4153444a4b48514b425a584f5157454f50495541585157454f49553b206d61782d6167" +
+            "653d333630303b2076657273696f6e3d31"
+        if coded == 1 {
+            first = "488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff" +
+                "6e919d29ad171863c78f0b97c8e9ae82ae43d3"
+            second = "4883640effc1c0bf"
+            third = "88c16196d07abe941054d444a8200595040b8166e084a62d1bffc05a839bd9ab" +
+                "77ad94e7821dd7f2e6c7b335dfdfcd5b3960d5af27087f3672c1ab270fb5291f9587316065c003ed4ee5b1063d5007"
+        }
+        expected = bytes(512)
+        want = responseFields(mut expected, "302", "Mon, 21 Oct 2013 20:13:21 GMT")
+        empty = heap(0)
+        one = follow(empty, mut words, first, expected, want, 222, "RFC 7541 C.5.1")
+        want = responseFields(mut expected, "307", "Mon, 21 Oct 2013 20:13:21 GMT")
+        two = follow(one, mut words, second, expected, want, 222, "RFC 7541 C.5.2")
+        want = responseFields(mut expected, "200", "Mon, 21 Oct 2013 20:13:22 GMT")
+        want = putField(mut expected, want, "content-encoding", "gzip")
+        want = putField(mut expected, want, "set-cookie",
+            "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1")
+        three = follow(two, mut words, third, expected, want, 215, "RFC 7541 C.5.3")
+        if three[0] != 10 { fail("RFC 7541 C.5.3 entries") }
+    }
+}
+
+fn tableUpdates() {
+    words = array(3)
+    words[0] = 4096
+    expected = bytes(256)
+    empty = heap(0)
+    want = putField(mut expected, 0, "a", "b")
+    one = follow(empty, mut words, "4001610162", expected, want, 34, "insertion")
+    // A block that only reads the table leaves it alone.
+    kept = follow(one, mut words, "be", expected, want, 34, "indexed field")
+    if words[2] != ~0 { fail("a read changed the table") }
+    // A limit of 34 still holds the entry. A limit of 33 does not.
+    exact = follow(kept, mut words, "3f03be", expected, want, 34, "exact limit")
+    none = follow(exact, mut words, "3f02", expected, 0, 0, "limit below the entry")
+    if words[0] != 33 { fail("the new limit was not kept") }
+    input = bytes(16)
+    next = heap(4096)
+    output = heap(8192)
+    n = unhex("be", mut input)
+    if hpack.decodeTable(input, n, none, mut words, mut next, mut output) != ~0 { fail("evicted entry found") }
+    // An entry larger than the limit is decoded, but not kept.
+    want = putField(mut expected, 0, "ab", "cd")
+    still = follow(none, mut words, "40026162026364", expected, want, 0, "entry over the limit")
+    // Two updates may lower and raise the limit. A third is an error, as is
+    // one after a field or above the advertised size.
+    want = putField(mut expected, 0, "a", "b")
+    again = follow(still, mut words, "203fe11f4001610162", expected, want, 34, "two updates")
+    if words[0] != 4096 { fail("the limit was not raised again") }
+    refused(again, "2020203fe11f")
+    refused(again, "8220")
+    refused(again, "3fe21f")
+    refused(again, "bf")
+    refused(again, "7f0061")
+    refused(again, "80")
+    refused(again, "40")
+}
+
+fn refused(table: u8[], block: string) {
+    input = bytes(16)
+    n = unhex(block, mut input)
+    words = array(3)
+    words[0] = 4096
+    words[1] = 4096
+    next = heap(4096)
+    output = heap(8192)
+    if hpack.decodeTable(input, n, table, mut words, mut next, mut output) != ~0 { fail("accepted " + block) }
+}
+
+// The cost of an insertion must not depend on the size of the table, and an
+// oversized list must stop the decoder.
+fn tableLimits() {
+    words = array(3)
+    words[0] = 4096
+    words[1] = 200000
+    next = heap(4096)
+    output = heap(262144)
+    empty = heap(0)
+    input = heap(12004)
+    // The first field is "a: ". Each following pair repeats it as a new entry.
+    unhex("40016100", mut input)
+    for i in 0..6000 {
+        input[4 + 2 * i] = 126
+        input[5 + 2 * i] = 0
+    }
+    n = hpack.decodeTable(input, input.len, empty, mut words, mut next, mut output)
+    if n != 6001 * 4 { fail("many insertions") }
+    // 124 entries of 33 bytes fit in 4096 bytes.
+    if words[2] != 124 * 4 { fail("table after many insertions") }
+    words[0] = 4096
+    words[1] = 6001 * 33
+    if hpack.decodeTable(input, input.len, empty, mut words, mut next, mut output) != n { fail("exact list limit") }
+    words[0] = 4096
+    words[1] = 6001 * 33 - 1
+    if hpack.decodeTable(input, input.len, empty, mut words, mut next, mut output) != ~0 - 1 { fail("list over the limit") }
+    // A string that cannot fit is too large. One beyond the block is invalid.
+    words[0] = 4096
+    words[1] = 64
+    short = heap(96)
+    long = heap(205)
+    unhex("0001617f49", mut long)
+    if hpack.decodeTable(long, long.len, empty, mut words, mut next, mut short) != ~0 - 1 { fail("long string") }
+    if hpack.decodeTable(long, long.len - 1, empty, mut words, mut next, mut short) != ~0 { fail("cut string") }
+    // The output must have room for the list and the table.
+    words[1] = 97
+    if hpack.decodeTable(long, long.len, empty, mut words, mut next, mut short) != ~0 { fail("small output") }
 }

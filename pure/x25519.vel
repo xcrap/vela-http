@@ -1,4 +1,5 @@
-// X25519 Diffie-Hellman (RFC 7748 section 5) over Curve25519.
+// X25519 Diffie-Hellman (RFC 7748 section 5) over Curve25519, and the field
+// arithmetic that ed25519 shares.
 //
 // exchange borrows a 32-byte scalar and a 32-byte peer u-coordinate and
 // writes the 32-byte shared u-coordinate at out[0..32]. Pass the base point
@@ -7,39 +8,22 @@
 // than 32 bytes (nothing is written then) or when the result is all zero,
 // which happens for a low-order peer point.
 //
-// Field elements mod p = 2^255 - 19 use 16 unsigned limbs of 16 bits in one
-// u64 workspace, addressed by slot offsets. Every operation reads its inputs
-// completely before writing its output, so an output slot may equal an
-// input slot. Values stay nonnegative throughout:
-//   - multiplication and squaring outputs have limbs 1..15 below 2^16 and
-//     limb 0 at most 2^16 + 37,
-//   - subtraction adds 4p in a limb form whose limbs (at least 130996)
-//     exceed any subtrahend limb, so sums and differences stay below 2^18,
-//   - a product of two such inputs accumulates at most 16 terms below 2^36
-//     plus a 38-fold of the upper half, which stays below 2^46.
+// Field elements mod p = 2^255 - 19 use ten unsigned limbs of 26 bits in one
+// u64 workspace, addressed by slot offsets. 2^260 is 608 mod p. Every
+// operation reads its inputs completely before writing its output, so an
+// output slot may equal an input slot. Values stay nonnegative throughout.
+// With u = 2^26:
+//   - products, squares and scaled elements have limbs below 1.01 u,
+//   - a sum of two of those stays below 2.02 u. A difference adds 64 p in a
+//     limb form just below 2 u, which exceeds any such subtrahend limb,
+//   - fieldMul and fieldSquare accept limbs below 8 u. A column then has at
+//     most ten terms below 2^58 and fits one word.
 // The ladder runs a fixed sequence of field operations for every scalar and
 // swaps with masks, so neither branches nor addresses depend on the scalar.
 
-// Workspace slot offsets (16 limbs each) and the 32-limb product scratch.
-fn slotX1() -> u64 { return 0 }
-fn slotX2() -> u64 { return 16 }
-fn slotZ2() -> u64 { return 32 }
-fn slotX3() -> u64 { return 48 }
-fn slotZ3() -> u64 { return 64 }
-fn slotA() -> u64 { return 80 }
-fn slotAA() -> u64 { return 96 }
-fn slotB() -> u64 { return 112 }
-fn slotBB() -> u64 { return 128 }
-fn slotE() -> u64 { return 144 }
-fn slotC() -> u64 { return 160 }
-fn slotD() -> u64 { return 176 }
-fn slotDA() -> u64 { return 192 }
-fn slotCB() -> u64 { return 208 }
-fn slotT1() -> u64 { return 224 }
-fn slotT2() -> u64 { return 240 }
-fn slotBias() -> u64 { return 256 }
-fn slotScratch() -> u64 { return 272 }
-fn workspaceSize() -> u64 { return 304 }
+// Workspace slots of ten limbs.
+fn slot(i: u64) -> u64 { return 10 * i }
+fn workspaceSize() -> u64 { return 200 }
 
 fn exchange(scalar: u8[], peer: u8[], mut out: u8[]) -> bool {
     if scalar.len < 32 || peer.len < 32 || out.len < 32 { return false }
@@ -51,39 +35,30 @@ fn exchange(scalar: u8[], peer: u8[], mut out: u8[]) -> bool {
     k[31] = (k[31] & 127) | 64
 
     w = array(workspaceSize())
-    for i in 0..workspaceSize() { w[i] = 0 }
-    x1 = slotX1()
-    x2 = slotX2()
-    z2 = slotZ2()
-    x3 = slotX3()
-    z3 = slotZ3()
-    fa = slotA()
-    faa = slotAA()
-    fb = slotB()
-    fbb = slotBB()
-    fe = slotE()
-    fc = slotC()
-    fd = slotD()
-    fda = slotDA()
-    fcb = slotCB()
-    t1 = slotT1()
-    t2 = slotT2()
-    bias = slotBias()
+    x1 = slot(0)
+    x2 = slot(1)
+    z2 = slot(2)
+    x3 = slot(3)
+    z3 = slot(4)
+    fa = slot(5)
+    faa = slot(6)
+    fb = slot(7)
+    fbb = slot(8)
+    fe = slot(9)
+    fc = slot(10)
+    fd = slot(11)
+    fda = slot(12)
+    fcb = slot(13)
+    t1 = slot(14)
+    t2 = slot(15)
 
     // decodeUCoordinate: little-endian with bit 255 masked off. Values in
     // [p, 2^255) are accepted and reduce naturally.
-    for i in 0..16 {
-        w[x1 + i] = peer[2 * i] | (peer[2 * i + 1] << 8)
-    }
-    w[x1 + 15] = w[x1 + 15] & 32767
-
-    // 4p = 2^257 - 76 as limbs 2^17 - 76, then fifteen limbs of 2^17 - 2.
-    w[bias] = 130996
-    for i in 1..16 { w[bias + i] = 131070 }
+    fieldLoad(mut w, x1, peer, 0)
 
     // x_2 = 1, z_2 = 0, x_3 = u, z_3 = 1.
     w[x2] = 1
-    for i in 0..16 { w[x3 + i] = w[x1 + i] }
+    for i in 0..10 { w[x3 + i] = w[x1 + i] }
     w[z3] = 1
 
     swapBit = 0
@@ -91,22 +66,21 @@ fn exchange(scalar: u8[], peer: u8[], mut out: u8[]) -> bool {
         pos = 254 - i
         bit = (k[pos >> 3] >> (pos & 7)) & 1
         swapBit = swapBit ^ bit
-        fieldSwap(mut w, x2, x3, swapBit)
-        fieldSwap(mut w, z2, z3, swapBit)
+        fieldSwap(mut w, x2, x3, 20, swapBit)
         swapBit = bit
 
         fieldAdd(mut w, fa, x2, z2)            // A = x_2 + z_2
         fieldSquare(mut w, faa, fa)            // AA = A^2
-        fieldSub(mut w, fb, x2, z2, bias)      // B = x_2 - z_2
+        fieldSub(mut w, fb, x2, z2)            // B = x_2 - z_2
         fieldSquare(mut w, fbb, fb)            // BB = B^2
-        fieldSub(mut w, fe, faa, fbb, bias)    // E = AA - BB
+        fieldSub(mut w, fe, faa, fbb)          // E = AA - BB
         fieldAdd(mut w, fc, x3, z3)            // C = x_3 + z_3
-        fieldSub(mut w, fd, x3, z3, bias)      // D = x_3 - z_3
+        fieldSub(mut w, fd, x3, z3)            // D = x_3 - z_3
         fieldMul(mut w, fda, fd, fa)           // DA = D * A
         fieldMul(mut w, fcb, fc, fb)           // CB = C * B
         fieldAdd(mut w, t1, fda, fcb)
         fieldSquare(mut w, x3, t1)             // x_3 = (DA + CB)^2
-        fieldSub(mut w, t1, fda, fcb, bias)
+        fieldSub(mut w, t1, fda, fcb)
         fieldSquare(mut w, t2, t1)
         fieldMul(mut w, z3, x1, t2)            // z_3 = x_1 * (DA - CB)^2
         fieldMul(mut w, x2, faa, fbb)          // x_2 = AA * BB
@@ -114,150 +88,276 @@ fn exchange(scalar: u8[], peer: u8[], mut out: u8[]) -> bool {
         fieldAdd(mut w, t1, faa, t1)
         fieldMul(mut w, z2, fe, t1)            // z_2 = E * (AA + a24 * E)
     }
-    fieldSwap(mut w, x2, x3, swapBit)
-    fieldSwap(mut w, z2, z3, swapBit)
+    fieldSwap(mut w, x2, x3, 20, swapBit)
 
     // x_2 * z_2^(p - 2), then the canonical encoding.
-    fieldInvert(mut w, t1, z2, t2)
+    fieldInvert(mut w, t1, z2, fa)
     fieldMul(mut w, x2, x2, t1)
     fieldReduce(mut w, x2)
+    fieldStore(w, x2, mut out, 0)
 
     acc = 0
-    for i in 0..16 {
-        lo = w[x2 + i] & 255
-        hi = (w[x2 + i] >> 8) & 255
-        out[2 * i] = lo
-        out[2 * i + 1] = hi
-        acc = acc | lo | hi
-    }
-
+    for i in 0..10 { acc = acc | w[x2 + i] }
     for i in 0..32 { k[i] = 0 }
-    for i in 0..workspaceSize() { w[i] = 0 }
+    for i in 0..w.len { w[i] = 0 }
     return acc != 0
 }
 
-// One carry pass. Limb 15 overflows at 2^256, which is 38 mod p.
+// One carry pass. Limb 9 overflows at 2^260, which is 608 mod p. What limb 0
+// gains from that moves on to limb 1.
 fn fieldCarry(mut w: u64[], o: u64) {
-    for i in 0..15 {
-        c = w[o + i] >> 16
-        w[o + i] = w[o + i] & 65535
-        w[o + i + 1] = w[o + i + 1] + c
+    carry = 0
+    for i in 0..10 {
+        v = w[o + i] + carry
+        w[o + i] = v & 0x3ffffff
+        carry = v >> 26
     }
-    top = w[o + 15] >> 16
-    w[o + 15] = w[o + 15] & 65535
-    w[o] = w[o] + 38 * top
+    v = w[o] + 608 * carry
+    w[o] = v & 0x3ffffff
+    w[o + 1] = w[o + 1] + (v >> 26)
 }
 
 fn fieldAdd(mut w: u64[], o: u64, a: u64, b: u64) {
-    for i in 0..16 {
-        w[o + i] = w[a + i] + w[b + i]
-    }
+    for i in 0..10 { w[o + i] = w[a + i] + w[b + i] }
 }
 
-// a + 4p - b. The bias limbs exceed every subtrahend limb, so no limb of
-// the result is negative.
-fn fieldSub(mut w: u64[], o: u64, a: u64, b: u64, bias: u64) {
-    for i in 0..16 {
-        w[o + i] = (w[a + i] + w[bias + i]) - w[b + i]
-    }
+// a + 64 p - b, where 64 p = 2^261 - 1216 has limbs 2^27 - 1216 and then nine
+// of 2^27 - 2. They exceed every subtrahend limb, so no limb of the result is
+// negative.
+fn fieldSub(mut w: u64[], o: u64, a: u64, b: u64) {
+    w[o] = w[a] + 0x7fffb40 - w[b]
+    for i in 1..10 { w[o + i] = w[a + i] + 0x7fffffe - w[b + i] }
 }
 
-// Fold the 31-limb product in the scratch area into slot o: limb i + 16
-// weighs 2^256 * 2^(16i), which is 38 * 2^(16i) mod p.
-fn fieldFold(mut w: u64[], o: u64) {
-    t = slotScratch()
-    for i in 0..15 {
-        w[o + i] = w[t + i] + 38 * w[t + i + 16]
-    }
-    w[o + 15] = w[t + 15]
-    fieldCarry(mut w, o)
-    fieldCarry(mut w, o)
-}
-
+// Ten by ten limbs give nineteen columns. Column i + 10 weighs 608 times
+// column i. Its upper bits belong to the next one.
 fn fieldMul(mut w: u64[], o: u64, a: u64, b: u64) {
-    t = slotScratch()
-    for i in 0..32 { w[t + i] = 0 }
-    for i in 0..16 {
-        ai = w[a + i]
-        for j in 0..16 {
-            w[t + i + j] = w[t + i + j] + ai * w[b + j]
-        }
-    }
-    fieldFold(mut w, o)
+    a0 = w[a]
+    a1 = w[a + 1]
+    a2 = w[a + 2]
+    a3 = w[a + 3]
+    a4 = w[a + 4]
+    a5 = w[a + 5]
+    a6 = w[a + 6]
+    a7 = w[a + 7]
+    a8 = w[a + 8]
+    a9 = w[a + 9]
+    b0 = w[b]
+    b1 = w[b + 1]
+    b2 = w[b + 2]
+    b3 = w[b + 3]
+    b4 = w[b + 4]
+    b5 = w[b + 5]
+    b6 = w[b + 6]
+    b7 = w[b + 7]
+    b8 = w[b + 8]
+    b9 = w[b + 9]
+    c0 = a0 * b0
+    c1 = a0 * b1 + a1 * b0
+    c2 = a0 * b2 + a1 * b1 + a2 * b0
+    c3 = a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0
+    c4 = a0 * b4 + a1 * b3 + a2 * b2 + a3 * b1 + a4 * b0
+    c5 = a0 * b5 + a1 * b4 + a2 * b3 + a3 * b2 + a4 * b1 + a5 * b0
+    c6 = a0 * b6 + a1 * b5 + a2 * b4 + a3 * b3 + a4 * b2 + a5 * b1 + a6 * b0
+    c7 = a0 * b7 + a1 * b6 + a2 * b5 + a3 * b4 + a4 * b3 + a5 * b2 + a6 * b1 + a7 * b0
+    c8 = a0 * b8 + a1 * b7 + a2 * b6 + a3 * b5 + a4 * b4 + a5 * b3 + a6 * b2 + a7 * b1 + a8 * b0
+    c9 = a0 * b9 + a1 * b8 + a2 * b7 + a3 * b6 + a4 * b5 + a5 * b4 + a6 * b3 + a7 * b2 + a8 * b1 +
+        a9 * b0
+    c10 = a1 * b9 + a2 * b8 + a3 * b7 + a4 * b6 + a5 * b5 + a6 * b4 + a7 * b3 + a8 * b2 +
+        a9 * b1
+    c11 = a2 * b9 + a3 * b8 + a4 * b7 + a5 * b6 + a6 * b5 + a7 * b4 + a8 * b3 + a9 * b2
+    c12 = a3 * b9 + a4 * b8 + a5 * b7 + a6 * b6 + a7 * b5 + a8 * b4 + a9 * b3
+    c13 = a4 * b9 + a5 * b8 + a6 * b7 + a7 * b6 + a8 * b5 + a9 * b4
+    c14 = a5 * b9 + a6 * b8 + a7 * b7 + a8 * b6 + a9 * b5
+    c15 = a6 * b9 + a7 * b8 + a8 * b7 + a9 * b6
+    c16 = a7 * b9 + a8 * b8 + a9 * b7
+    c17 = a8 * b9 + a9 * b8
+    c18 = a9 * b9
+    w[o] = c0 + 608 * (c10 & 0x3ffffff)
+    w[o + 1] = c1 + 608 * ((c10 >> 26) + (c11 & 0x3ffffff))
+    w[o + 2] = c2 + 608 * ((c11 >> 26) + (c12 & 0x3ffffff))
+    w[o + 3] = c3 + 608 * ((c12 >> 26) + (c13 & 0x3ffffff))
+    w[o + 4] = c4 + 608 * ((c13 >> 26) + (c14 & 0x3ffffff))
+    w[o + 5] = c5 + 608 * ((c14 >> 26) + (c15 & 0x3ffffff))
+    w[o + 6] = c6 + 608 * ((c15 >> 26) + (c16 & 0x3ffffff))
+    w[o + 7] = c7 + 608 * ((c16 >> 26) + (c17 & 0x3ffffff))
+    w[o + 8] = c8 + 608 * ((c17 >> 26) + (c18 & 0x3ffffff))
+    w[o + 9] = c9 + 608 * (c18 >> 26)
+    fieldCarry(mut w, o)
 }
 
 // Squaring counts each cross product once and doubles it.
 fn fieldSquare(mut w: u64[], o: u64, a: u64) {
-    t = slotScratch()
-    for i in 0..32 { w[t + i] = 0 }
-    for i in 0..16 {
-        ai = w[a + i]
-        w[t + i + i] = w[t + i + i] + ai * ai
-        twice = ai + ai
-        next = i + 1
-        for j in next..16 {
-            w[t + i + j] = w[t + i + j] + twice * w[a + j]
-        }
-    }
-    fieldFold(mut w, o)
+    a0 = w[a]
+    a1 = w[a + 1]
+    a2 = w[a + 2]
+    a3 = w[a + 3]
+    a4 = w[a + 4]
+    a5 = w[a + 5]
+    a6 = w[a + 6]
+    a7 = w[a + 7]
+    a8 = w[a + 8]
+    a9 = w[a + 9]
+    d0 = 2 * a0
+    d1 = 2 * a1
+    d2 = 2 * a2
+    d3 = 2 * a3
+    d4 = 2 * a4
+    d5 = 2 * a5
+    d6 = 2 * a6
+    d7 = 2 * a7
+    d8 = 2 * a8
+    c0 = a0 * a0
+    c1 = d0 * a1
+    c2 = d0 * a2 + a1 * a1
+    c3 = d0 * a3 + d1 * a2
+    c4 = d0 * a4 + d1 * a3 + a2 * a2
+    c5 = d0 * a5 + d1 * a4 + d2 * a3
+    c6 = d0 * a6 + d1 * a5 + d2 * a4 + a3 * a3
+    c7 = d0 * a7 + d1 * a6 + d2 * a5 + d3 * a4
+    c8 = d0 * a8 + d1 * a7 + d2 * a6 + d3 * a5 + a4 * a4
+    c9 = d0 * a9 + d1 * a8 + d2 * a7 + d3 * a6 + d4 * a5
+    c10 = d1 * a9 + d2 * a8 + d3 * a7 + d4 * a6 + a5 * a5
+    c11 = d2 * a9 + d3 * a8 + d4 * a7 + d5 * a6
+    c12 = d3 * a9 + d4 * a8 + d5 * a7 + a6 * a6
+    c13 = d4 * a9 + d5 * a8 + d6 * a7
+    c14 = d5 * a9 + d6 * a8 + a7 * a7
+    c15 = d6 * a9 + d7 * a8
+    c16 = d7 * a9 + a8 * a8
+    c17 = d8 * a9
+    c18 = a9 * a9
+    w[o] = c0 + 608 * (c10 & 0x3ffffff)
+    w[o + 1] = c1 + 608 * ((c10 >> 26) + (c11 & 0x3ffffff))
+    w[o + 2] = c2 + 608 * ((c11 >> 26) + (c12 & 0x3ffffff))
+    w[o + 3] = c3 + 608 * ((c12 >> 26) + (c13 & 0x3ffffff))
+    w[o + 4] = c4 + 608 * ((c13 >> 26) + (c14 & 0x3ffffff))
+    w[o + 5] = c5 + 608 * ((c14 >> 26) + (c15 & 0x3ffffff))
+    w[o + 6] = c6 + 608 * ((c15 >> 26) + (c16 & 0x3ffffff))
+    w[o + 7] = c7 + 608 * ((c16 >> 26) + (c17 & 0x3ffffff))
+    w[o + 8] = c8 + 608 * ((c17 >> 26) + (c18 & 0x3ffffff))
+    w[o + 9] = c9 + 608 * (c18 >> 26)
+    fieldCarry(mut w, o)
 }
 
-// Multiply by a public constant below 2^17. Limbs stay below 2^35.
+// Multiply by a public constant below 2^17.
 fn fieldScale(mut w: u64[], o: u64, a: u64, factor: u64) {
-    for i in 0..16 {
-        w[o + i] = w[a + i] * factor
-    }
-    fieldCarry(mut w, o)
+    for i in 0..10 { w[o + i] = w[a + i] * factor }
     fieldCarry(mut w, o)
 }
 
-// Exchange slots p and q when swapBit is 1, without a branch.
-fn fieldSwap(mut w: u64[], p: u64, q: u64, swapBit: u64) {
+// Exchange count words at p and q when swapBit is 1, without a branch.
+fn fieldSwap(mut w: u64[], p: u64, q: u64, count: u64, swapBit: u64) {
     mask = 0 - swapBit
-    for i in 0..16 {
+    for i in 0..count {
         x = mask & (w[p + i] ^ w[q + i])
         w[p + i] = w[p + i] ^ x
         w[q + i] = w[q + i] ^ x
     }
 }
 
-// o = a^(p - 2) by square-and-multiply over the public exponent
-// 2^255 - 21: bits 254..0 are all set except bits 4 and 2. Slot c is a
-// temporary distinct from a. A zero input gives zero.
-fn fieldInvert(mut w: u64[], o: u64, a: u64, c: u64) {
-    for i in 0..16 { w[c + i] = w[a + i] }
-    for i in 0..254 {
-        exponentBit = 253 - i
-        fieldSquare(mut w, c, c)
-        if exponentBit != 2 && exponentBit != 4 {
-            fieldMul(mut w, c, c, a)
-        }
-    }
-    for i in 0..16 { w[o + i] = w[c + i] }
+fn fieldSquares(mut w: u64[], o: u64, a: u64, count: u64) {
+    fieldSquare(mut w, o, a)
+    for i in 1..count { fieldSquare(mut w, o, o) }
 }
 
-// Reduce slot o to the canonical representative in [0, p). After the carry
-// passes every limb is below 2^16, so the value is below 2^256 = 2p + 38
-// and two masked conditional subtractions of p suffice.
-fn fieldReduce(mut w: u64[], o: u64) {
-    fieldCarry(mut w, o)
-    fieldCarry(mut w, o)
-    fieldCarry(mut w, o)
-    m = slotScratch()
-    for round in 0..2 {
-        borrow = 0
-        for i in 0..16 {
-            limb = 65535
-            if i == 0 { limb = 65517 }   // 0xffed
-            if i == 15 { limb = 32767 }  // 0x7fff
-            v = ((w[o + i] + 65536) - limb) - borrow
-            w[m + i] = v & 65535
-            borrow = 1 - (v >> 16)
-        }
-        // No final borrow means the value was at least p: take the difference.
-        mask = borrow - 1
-        for i in 0..16 {
-            w[o + i] = w[o + i] ^ (mask & (w[o + i] ^ w[m + i]))
-        }
+// a^(2^250 - 1) in slot t and a^11 in the next slot. t is the first of four
+// free slots. The comments give the exponent just computed.
+fn fieldPower(mut w: u64[], t: u64, a: u64) {
+    eleven = t + 10
+    x = t + 20
+    y = t + 30
+    fieldSquare(mut w, eleven, a)                   // 2
+    fieldSquares(mut w, t, eleven, 2)               // 8
+    fieldMul(mut w, t, t, a)                        // 9
+    fieldMul(mut w, eleven, eleven, t)              // 11
+    fieldSquare(mut w, x, eleven)                   // 22
+    fieldMul(mut w, t, t, x)                        // 2^5 - 1
+    fieldSquares(mut w, x, t, 5)
+    fieldMul(mut w, t, t, x)                        // 2^10 - 1
+    fieldSquares(mut w, x, t, 10)
+    fieldMul(mut w, x, x, t)                        // 2^20 - 1
+    fieldSquares(mut w, y, x, 20)
+    fieldMul(mut w, x, x, y)                        // 2^40 - 1
+    fieldSquares(mut w, x, x, 10)
+    fieldMul(mut w, t, t, x)                        // 2^50 - 1
+    fieldSquares(mut w, x, t, 50)
+    fieldMul(mut w, x, x, t)                        // 2^100 - 1
+    fieldSquares(mut w, y, x, 100)
+    fieldMul(mut w, x, x, y)                        // 2^200 - 1
+    fieldSquares(mut w, x, x, 50)
+    fieldMul(mut w, t, t, x)                        // 2^250 - 1
+}
+
+// o = a^(p - 2), where p - 2 = 2^5 (2^250 - 1) + 11. Zero gives zero. t is
+// the first of four free slots.
+fn fieldInvert(mut w: u64[], o: u64, a: u64, t: u64) {
+    fieldPower(mut w, t, a)
+    fieldSquares(mut w, t, t, 5)
+    fieldMul(mut w, o, t, t + 10)
+}
+
+// Low 255 bits of the 32 little-endian bytes at data[at]. Bit 255 is dropped.
+fn fieldLoad(mut w: u64[], o: u64, data: u8[], at: u64) {
+    x0 = word(data, at)
+    x1 = word(data, at + 8)
+    x2 = word(data, at + 16)
+    x3 = word(data, at + 24)
+    w[o] = x0 & 0x3ffffff
+    w[o + 1] = (x0 >> 26) & 0x3ffffff
+    w[o + 2] = ((x0 >> 52) | (x1 << 12)) & 0x3ffffff
+    w[o + 3] = (x1 >> 14) & 0x3ffffff
+    w[o + 4] = ((x1 >> 40) | (x2 << 24)) & 0x3ffffff
+    w[o + 5] = (x2 >> 2) & 0x3ffffff
+    w[o + 6] = (x2 >> 28) & 0x3ffffff
+    w[o + 7] = ((x2 >> 54) | (x3 << 10)) & 0x3ffffff
+    w[o + 8] = (x3 >> 16) & 0x3ffffff
+    w[o + 9] = (x3 >> 42) & 0x1fffff
+}
+
+fn word(data: u8[], at: u64) -> u64 {
+    value = 0
+    for i in 0..8 { value = value | (data[at + i] << (8 * i)) }
+    return value
+}
+
+// Write a value from fieldReduce as 32 little-endian bytes at out[at].
+fn fieldStore(w: u64[], a: u64, mut out: u8[], at: u64) {
+    x0 = w[a] | (w[a + 1] << 26) | (w[a + 2] << 52)
+    x1 = (w[a + 2] >> 12) | (w[a + 3] << 14) | (w[a + 4] << 40)
+    x2 = (w[a + 4] >> 24) | (w[a + 5] << 2) | (w[a + 6] << 28) | (w[a + 7] << 54)
+    x3 = (w[a + 7] >> 10) | (w[a + 8] << 16) | (w[a + 9] << 42)
+    for i in 0..8 {
+        out[at + i] = (x0 >> (8 * i)) & 255
+        out[at + 8 + i] = (x1 >> (8 * i)) & 255
+        out[at + 16 + i] = (x2 >> (8 * i)) & 255
+        out[at + 24 + i] = (x3 >> (8 * i)) & 255
     }
+}
+
+// Reduce slot o, with limbs below 2^29, to the canonical value in [0, p).
+// Each pass folds the bits from 255 up. The first leaves less than
+// 2^255 + 2^13. The second either has nothing to fold and carries every
+// limb, or folds one unit and leaves a value below 2^14. What remains is below
+// 2^255 = p + 19. Add 19 and keep the sum without bit 255 if it has one.
+fn fieldReduce(mut w: u64[], o: u64) {
+    for pass in 0..2 {
+        carry = 0
+        for i in 0..9 {
+            v = w[o + i] + carry
+            w[o + i] = v & 0x3ffffff
+            carry = v >> 26
+        }
+        v = w[o + 9] + carry
+        w[o + 9] = v & 0x1fffff
+        w[o] = w[o] + 19 * (v >> 21)
+    }
+    carry = 19
+    for i in 0..9 { carry = (w[o + i] + carry) >> 26 }
+    carry = 19 * ((w[o + 9] + carry) >> 21)
+    for i in 0..10 {
+        v = w[o + i] + carry
+        w[o + i] = v & 0x3ffffff
+        carry = v >> 26
+    }
+    w[o + 9] = w[o + 9] & 0x1fffff
 }

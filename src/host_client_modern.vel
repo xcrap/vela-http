@@ -145,7 +145,20 @@ fn hcUDP(origin: HostURL, deadline: u64, mut io: u64[]) -> Result<u64> {
     return success(fd)
 }
 
+// The client process outlives the connection, so erase its keys on every exit.
 fn hcQuic(id: u64, origin: HostURL, method: string, fields: string, body: u8[]) -> Result {
+    io = array(4608)
+    state = heap(131072)
+    key = bytes(44)
+    result = hcQuicOpen(id, origin, method, fields, body, mut io, mut state, mut key)
+    quic.forget(mut io)
+    tls.wipe(mut state)
+    for i in 0..key.len { key[i] = 0 }
+    return result
+}
+
+fn hcQuicOpen(id: u64, origin: HostURL, method: string, fields: string, body: u8[],
+    mut io: u64[], mut state: u8[], mut key: u8[]) -> Result {
     if !origin.secure || slotText(id, 4) != "" { return failure("HTTP/3 requires direct HTTPS") }
     block = heap(8192)
     used = hcBlock(origin, method, fields, body.len, mut block)?
@@ -155,15 +168,12 @@ fn hcQuic(id: u64, origin: HostURL, method: string, fields: string, body: u8[]) 
     pin = slotBlob(id, 5)
     seed = slotBlob(id, 7)
     certificate = slotBlob(id, 6)
-    io = array(4608)
     io[29] = 1050
     ids = bytes(60)
     if pin.len < 32 || !quic.init(mut io, mut ids, false) { return failure("HTTP/3 initialization failed") }
     io[2] = slotGet(id, 4)
     io[27] = 16_777_216 + 32768
     data = heap(23000)
-    state = heap(131072)
-    key = bytes(44)
     fd = hcUDP(origin, io[2], mut io)?
     if fd == ~0 { return failure("HTTP/3 connection failed") }
     slotSet(id, 29, 0)
@@ -205,7 +215,7 @@ fn hcQuic(id: u64, origin: HostURL, method: string, fields: string, body: u8[]) 
     capacity = count - end
     if capacity > 16_777_216 { capacity = 16_777_216 }
     response = heap(capacity)
-    bytesRead = quic.payload(buf, count, end, reply.declared, mut response)
+    bytesRead = quic.payload(buf, quic.bodyEnd(buf, count, end), end, reply.declared, mut response)
     if bytesRead > response.len { return failure("invalid HTTP/3 response payload") }
     raw = hcFlatten(section, size)?
     head = HcHead(reply.status, 30, raw, 2, bytesRead, 0, 0)

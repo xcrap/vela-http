@@ -1,0 +1,228 @@
+// Stream reassembly, receive credit and version negotiation. No sockets.
+import quic
+import qtable
+import h3
+import linuxsys
+
+fn step(mut state: u64[], below: u64) -> u64 {
+    state[0] = state[0] * 6364136223846793005 + 1442695040888963407
+    return (state[0] >> 33) % below
+}
+
+fn content(i: u64) -> u64 { return (i * 7 + i / 251) & 255 }
+
+fn word(data: u8[], at: u64) -> u64 {
+    value = 0
+    for i in 0..8 { value = value * 256 + data[at + 7 - i] }
+    return value
+}
+
+// Hosted request stream one, in words 13..15 of progress.
+fn merge(mut buf: u8[], mut seen: u8[], mut progress: u64[], limit: u64, offset: u64,
+    data: u8[], count: u64, fin: bool) -> bool {
+    return quic.mergeRegion(mut buf, mut seen, mut progress, 100, limit, 13, 14, 15, offset, data, 0, count, fin)
+}
+
+// Random overlapping pieces against a plain byte map.
+fn differential() {
+    limit = 4000
+    random = array(1)
+    random[0] = 20261228
+    dropped = 0
+    for round in 0..60 {
+        buf = heap(limit + 200)
+        seen = heap(quic.mapBytes())
+        progress = array(16)
+        map = bytes(4000)
+        largest = 0
+        piece = 1 + step(mut random, 120)
+        for turn in 0..400 {
+            count = step(mut random, piece + 1)
+            offset = step(mut random, limit - count + 1)
+            data = bytes(128)
+            for i in 0..count { data[i] = content(offset + i) }
+            progress[9] = 1
+            if !merge(mut buf, mut seen, mut progress, limit, offset, data, count, false) { fail("valid piece") }
+            if progress[9] == 2 { dropped = dropped + 1 }
+            else {
+                for i in 0..count { map[offset + i] = 1 }
+                if offset + count > largest { largest = offset + count }
+            }
+            prefix = 0
+            while prefix < limit && map[prefix] != 0 { prefix = prefix + 1 }
+            if progress[14] != prefix || progress[15] != largest || progress[13] != 0 { fail("prefix or maximum") }
+            // The ranges describe exactly the bytes past the prefix.
+            at = prefix
+            entry = 5 * 512
+            last = entry + 512
+            while entry < last && word(seen, entry) != 0 {
+                start = word(seen, entry) >> 32
+                stop = word(seen, entry) & 4294967295
+                if start <= at || stop <= start || stop > limit { fail("range order") }
+                for i in at..start { if map[i] != 0 { fail("missing range") } }
+                for i in start..stop { if map[i] == 0 { fail("extra range") } }
+                at = stop
+                entry = entry + 8
+            }
+            for i in at..limit { if map[i] != 0 { fail("missing last range") } }
+            while entry < last {
+                if word(seen, entry) != 0 { fail("stale range") }
+                entry = entry + 8
+            }
+        }
+        for i in 0..limit { if map[i] != 0 && buf[100 + i] != content(i) { fail("reassembled byte") } }
+        for i in 0..100 { if buf[i] != 0 || buf[100 + limit + i] != 0 { fail("neighboring region") } }
+        for i in 0..5 * 512 { if seen[i] != 0 { fail("neighboring table") } }
+    }
+    if dropped == 0 { fail("no round reached the range limit") }
+}
+
+fn gaps() {
+    buf = heap(70000)
+    seen = heap(quic.mapBytes())
+    progress = array(16)
+    one = bytes(1)
+    one[0] = 9
+    for i in 0..64 {
+        if !merge(mut buf, mut seen, mut progress, 60000, 1 + i * 500, one, 1, false) || progress[9] == 2 { fail("64 gaps") }
+    }
+    if progress[14] != 0 || progress[15] != 31502 { fail("sparse maximum") }
+    if !merge(mut buf, mut seen, mut progress, 60000, 40000, one, 1, true) || progress[9] != 2 { fail("65th gap") }
+    if progress[13] != 0 || progress[15] != 31502 || buf[40100] != 0 { fail("dropped piece left a trace") }
+    // Pieces that join a range or the prefix always fit.
+    progress[9] = 1
+    if !merge(mut buf, mut seen, mut progress, 60000, 2, one, 1, false) || progress[9] != 1 { fail("extend a range") }
+    if !merge(mut buf, mut seen, mut progress, 60000, 0, one, 1, false) || progress[14] != 3 { fail("join the prefix") }
+    if !merge(mut buf, mut seen, mut progress, 60000, 40000, one, 1, true) || progress[9] != 1 ||
+        progress[13] != 40002 || buf[40100] != 9 { fail("room after a filled gap") }
+}
+
+fn conflicts() {
+    buf = heap(5000)
+    seen = heap(quic.mapBytes())
+    progress = array(16)
+    data = bytes(32)
+    for i in 0..32 { data[i] = i }
+    if !merge(mut buf, mut seen, mut progress, 4000, 0, data, 16, false) ||
+        !merge(mut buf, mut seen, mut progress, 4000, 32, data, 16, false) { fail("setup") }
+    if !merge(mut buf, mut seen, mut progress, 4000, 0, data, 32, false) || progress[14] != 48 { fail("covering piece") }
+    if merge(mut buf, mut seen, mut progress, 4000, 1, data, 4, false) { fail("conflict with the prefix") }
+    if !merge(mut buf, mut seen, mut progress, 4000, 100, data, 16, false) { fail("second range") }
+    if merge(mut buf, mut seen, mut progress, 4000, 101, data, 4, false) { fail("conflict with a range") }
+    if merge(mut buf, mut seen, mut progress, 4000, 3999, data, 2, false) { fail("piece past the limit") }
+    if merge(mut buf, mut seen, mut progress, 4000, 4001, data, 0, false) { fail("offset past the limit") }
+    if merge(mut buf, mut seen, mut progress, 4000, 100, data, 8, true) { fail("final size below received bytes") }
+    if !merge(mut buf, mut seen, mut progress, 4000, 116, data, 0, true) || progress[13] != 117 { fail("empty FIN") }
+    if !merge(mut buf, mut seen, mut progress, 4000, 116, data, 0, true) { fail("repeated FIN") }
+    if merge(mut buf, mut seen, mut progress, 4000, 116, data, 1, false) ||
+        merge(mut buf, mut seen, mut progress, 4000, 110, data, 1, true) { fail("changed final size") }
+}
+
+// Every packet of a full-size upload, once in order and once with each
+// pair exchanged.
+fn upload() {
+    size = 16777216 + 32768
+    for swap in 0..2 {
+        buf = heap(size + 200)
+        seen = heap(quic.mapBytes())
+        progress = array(16)
+        data = bytes(1024)
+        for i in 0..1024 { data[i] = i & 255 }
+        for i in 0..size / 1024 {
+            j = i ^ swap
+            if !merge(mut buf, mut seen, mut progress, size, j * 1024, data, 1024, (j + 1) * 1024 == size && swap == 0) { fail("upload") }
+        }
+        if progress[14] != size || progress[9] != 0 { fail("incomplete upload") }
+    }
+}
+
+fn varint(data: u8[], at: u64) -> u64 {
+    field = h3.varint_field(data, data.len, at)
+    return field.value
+}
+
+fn credit() {
+    streams = 2
+    capacity = 16777216 + 32768
+    io = array(4608)
+    ids = bytes(60)
+    out = bytes(128)
+    io[10] = 1
+    io[11] = 8
+    io[27] = capacity
+    io[31] = streams
+    if quic.parameters(io, ids, mut out) == 0 { fail("parameters") }
+    if varint(out, 10) != 2 * 262144 + quic.controlBytes() || varint(out, 16) != 262144 ||
+        varint(out, 22) != 262144 || varint(out, 28) != qtable.streamWindow() { fail("initial windows") }
+    io[27] = 40000
+    if quic.parameters(io, ids, mut out) == 0 || varint(out, 16) != 40000 { fail("small body limit") }
+    io[27] = capacity
+    buf = heap(capacity * streams + quic.controlBytes())
+    seen = heap(quic.mapBytes())
+    progress = array(16)
+    frame = bytes(16)
+    // STREAM 4 with an offset and a length: the last byte inside the window.
+    frame[0] = 14
+    frame[1] = 4
+    if h3.varint_write(262143, mut frame, 2) != 4 { fail("offset") }
+    frame[6] = 1
+    if !quic.frames(frame, 8, 2, mut io, mut buf, mut seen, mut progress) || progress[15] != 262144 ||
+        io[4304] != 0 { fail("last byte of the window") }
+    if h3.varint_write(262144, mut frame, 2) != 4 { fail("offset") }
+    if quic.frames(frame, 8, 2, mut io, mut buf, mut seen, mut progress) || io[4304] != 4 ||
+        progress[15] != 262144 { fail("byte past the window") }
+    // Raised credit applies to its own stream only.
+    io[4304] = 0
+    io[4321] = 300000
+    if !quic.frames(frame, 8, 2, mut io, mut buf, mut seen, mut progress) { fail("raised window") }
+    frame[1] = 0
+    if quic.frames(frame, 8, 2, mut io, mut buf, mut seen, mut progress) || io[4304] != 4 { fail("other stream") }
+}
+
+fn negotiation() {
+    io = array(4608)
+    ids = bytes(60)
+    for i in 0..60 { ids[i] = i + 1 }
+    io[9] = 8
+    packet = bytes(64)
+    packet[0] = 128
+    packet[5] = 8
+    packet[14] = 8
+    for i in 0..8 {
+        packet[6 + i] = 21 + i
+        packet[15 + i] = 41 + i
+    }
+    packet[23] = 255
+    packet[26] = 29
+    if !quic.unsupported(packet, 27, io, ids) { fail("only an unknown version") }
+    if quic.unsupported(packet, 26, io, ids) || quic.unsupported(packet, 23, io, ids) ||
+        quic.unsupported(packet, 1, io, ids) || quic.unsupported(packet, 0, io, ids) { fail("truncated list") }
+    packet[30] = 1
+    if quic.unsupported(packet, 31, io, ids) { fail("list contains version 1") }
+    header = [0, 4, 5, 6, 13, 14, 15, 22]
+    for i in header {
+        packet[i] = packet[i] ^ 128
+        if quic.unsupported(packet, 27, io, ids) { fail("forged header") }
+        packet[i] = packet[i] ^ 128
+    }
+    words = array(3)
+    words[0] = 10
+    words[1] = 12
+    words[2] = 3584
+    for i in words {
+        io[i] = 1
+        if quic.unsupported(packet, 27, io, ids) { fail("wrong role or late packet") }
+        io[i] = 0
+    }
+    if !quic.unsupported(packet, 27, io, ids) { fail("restored packet") }
+}
+
+fn main() {
+    differential()
+    gaps()
+    conflicts()
+    upload()
+    credit()
+    negotiation()
+    linuxsys.osExit(0)
+}

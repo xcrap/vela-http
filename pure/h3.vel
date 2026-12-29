@@ -311,32 +311,57 @@ fn request_next(state: u64, frame_type: u64) -> u64 {
 // offset separately because the decoded fields can be larger than their
 // compressed representation. Keep the stream pending when encoder bytes
 // have not yet arrived. A completed field section is acknowledged once.
+// When end is all-ones, error holds an HTTP status (400 or 431) for a
+// request that fails alone, otherwise the code that ends the connection.
+// A complete section without any fields moves end and leaves size zero.
 struct DecodedHead {
     end: u64
     size: u64
     blocked: bool
+    error: u64
 }
 
 fn readSection(mut table: u8[], stream: u64, input: u8[], start: u64, stop: u64,
     mut fields: u8[]) -> DecodedHead {
-    bad = DecodedHead(~0, 0, false)
-    incomplete = DecodedHead(start, 0, false)
-    if start > stop || stop > input.len { return bad }
+    incomplete = DecodedHead(start, 0, false, 0)
+    if start > stop || stop > input.len { return DecodedHead(~0, 0, false, 258) } // H3_INTERNAL_ERROR
     kind = varint_field(input, stop, start)
     if kind.size == 0 { return incomplete }
-    if kind.value != frame_headers() { return bad }
+    if kind.value != frame_headers() { return DecodedHead(~0, 0, false, 261) } // H3_FRAME_UNEXPECTED
     length = varint_field(input, stop, start + kind.size)
     if length.size == 0 { return incomplete }
     pos = start + kind.size + length.size
-    if length.value > 8192 || length.value < 2 { return bad }
+    if length.value > 8192 { return DecodedHead(~0, 0, false, 431) }
+    corrupt = DecodedHead(~0, 0, false, 512) // QPACK_DECOMPRESSION_FAILED
+    if length.value < 2 { return corrupt }
     if length.value > stop - pos { return incomplete }
     end = pos + length.value
     used = qpack.section(table, input, pos, end, mut fields)
-    if used == ~0 { return DecodedHead(start, 0, true) }
-    if used == 0 { return bad }
+    if used == ~0 { return DecodedHead(start, 0, true, 0) }
+    if used == 0 { return corrupt }
+    if used == qpack.tooLarge() { return DecodedHead(~0, 0, false, 431) }
+    if used == qpack.invalidName() { return DecodedHead(~0, 0, false, 400) }
+    if used == qpack.noFields() { return DecodedHead(end, 0, false, 0) }
     if input[pos] != 0 {
         need = qpack.requiredCount(table, input, pos, end)
-        if !qtable.queue(mut table, stream, need) { return bad }
+        if !qtable.queue(mut table, stream, need) { return corrupt }
     }
-    return DecodedHead(end, used, false)
+    return DecodedHead(end, used, false, 0)
+}
+
+// Give up on the sections of a stream that will not be read any further.
+fn abandonSections(mut table: u8[], stream: u64) { qtable.cancel(mut table, stream) }
+
+// Skip frames of unknown types, which carry no meaning (RFC 9114 section
+// 9). Return the offset of the next known or incomplete frame header. It
+// lies beyond stop while an ignored payload is still arriving.
+fn skipUnknown(input: u8[], start: u64, stop: u64) -> u64 {
+    pos = start
+    while pos < stop {
+        kind = varint_field(input, stop, pos)
+        length = varint_field(input, stop, pos + kind.size)
+        if kind.size == 0 || length.size == 0 || kind.value <= 9 || kind.value == 13 { return pos }
+        pos = pos + kind.size + length.size + length.value
+    }
+    return pos
 }

@@ -2,7 +2,8 @@
 
 // A handle contains a generation and a 12-bit slot number. Stale handles
 // cannot refer to a newly accepted peer after its descriptor is recycled.
-// Word cells 32 and 33 identify the occupant. Cell 63 stores the cursor.
+// Word cells 32 and 33 identify the occupant. Fields 34..47 are further
+// words of the same slot. Cell 63 stores the cursor.
 fn slotBase(id: u64) -> u64 { return (id % 4096) * 64 }
 
 fn slotKind(id: u64) -> u64 {
@@ -38,7 +39,7 @@ fn slotFree(id: u64) {
         base = slotBase(id)
         empty = linuxsys.osCellBlob(65536)
         for i in 0..16 { linuxsys.osCellStore(base / 4 + i, empty) }
-        for i in 0..34 { linuxsys.osCellSet(base + i, 0) }
+        for i in 0..48 { linuxsys.osCellSet(base + i, 0) }
     }
 }
 
@@ -50,13 +51,15 @@ fn slotID(handle: string, prefix: string, kind: u64) -> u64 {
     return parsed.value
 }
 
+fn slotWord(field: u64) -> bool { return field < 32 || (field > 33 && field < 48) }
+
 fn slotGet(id: u64, field: u64) -> u64 {
-    if field >= 32 || slotKind(id) == 0 { return 0 }
+    if !slotWord(field) || slotKind(id) == 0 { return 0 }
     return linuxsys.osCellGet(slotBase(id) + field)
 }
 
 fn slotSet(id: u64, field: u64, value: u64) {
-    if field < 32 && slotKind(id) != 0 { linuxsys.osCellSet(slotBase(id) + field, value) }
+    if slotWord(field) && slotKind(id) != 0 { linuxsys.osCellSet(slotBase(id) + field, value) }
 }
 
 fn slotBlob(id: u64, field: u64) -> Blob {

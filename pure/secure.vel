@@ -10,8 +10,18 @@ import h2
 import ws
 import wsclient
 
+// Every other response runs to the end of the connection. Its boundary is
+// proven only when the TLS peer closes with an authenticated alert.
+fn bounded(reply: client.Reply, head: u8[], method: u64) -> bool {
+    if reply.error != 0 { return false }
+    if method == 2 || reply.status == 204 || reply.status == 304 { return true }
+    size = client.header(reply, head, "content-length")
+    coding = client.header(reply, head, "transfer-encoding")
+    return size.start != 0 || coding.start != 0
+}
+
 // Own the TCP descriptor for the whole exchange. A failed relay invalidates
-// the result, including an otherwise complete close-delimited response.
+// a response that has no length of its own.
 fn request(ip: u64, port: u64, host: string, pin: u8[], method: u64, target: string,
            fields: u8[], fieldBytes: u64, body: u8[], count: u64, acceptGzip: bool,
            mut head: u8[], mut data: u8[]) -> client.Reply {
@@ -23,13 +33,18 @@ fn request(ip: u64, port: u64, host: string, pin: u8[], method: u64, target: str
     if n == 0 { return client.rejected(1) }
     fd = sock.connect(ip, port, 5000)
     if fd == ~0 { return client.rejected(2) }
-    channel = tlsio.client(fd, host, "http/1.1", pin)
+    guard = tlsio.watch()
+    channel = tlsio.clientWatched(fd, host, "http/1.1", pin, guard.far)
+    sock.close(guard.far)
     if channel.fd == ~0 {
+        sock.close(guard.near)
         sock.close(fd)
         return client.rejected(13)
     }
-    response = client.exchange(channel.fd, outgoing, n, body, count, sock.now() + 10000, method, mut head, mut data)
-    ok = tlsio.finish(channel)
+    deadline = sock.now() + 10000
+    response = client.exchange(channel.fd, outgoing, n, body, count, deadline, method, mut head, mut data)
+    if response.error != 0 { deadline = 0 }
+    ok = tlsio.closeBy(channel, guard.near, bounded(response, head, method), deadline)
     sock.close(fd)
     if !ok { return client.rejected(14) }
     return response
@@ -50,15 +65,20 @@ fn request2(ip: u64, port: u64, host: string, pin: u8[], target: string,
     if n == 0 { return bad }
     fd = sock.connect(ip, port, 5000)
     if fd == ~0 { return bad }
-    channel = tlsio.client(fd, host, "h2", pin)
+    guard = tlsio.watch()
+    channel = tlsio.clientWatched(fd, host, "h2", pin, guard.far)
+    sock.close(guard.far)
     if channel.fd == ~0 {
+        sock.close(guard.near)
         sock.close(fd)
         return bad
     }
-    result = h2client.exchange(channel.fd, sock.now() + 10000, encoded, n, body, count, mut fields, mut out)
-    ok = tlsio.finish(channel)
+    deadline = sock.now() + 10000
+    result = h2client.exchange(channel.fd, deadline, encoded, n, body, count, mut fields, mut out)
+    // END_STREAM is the boundary. A failed exchange has nothing to wait for.
+    if result.status == 0 { deadline = 0 }
+    tlsio.closeBy(channel, guard.near, true, deadline)
     sock.close(fd)
-    if !ok { return bad }
     return result
 }
 
@@ -100,7 +120,7 @@ fn openWebSocket(fd: u64, host: string, port: u64, pin: u8[], path: string,
     if channel.fd == ~0 { return bad }
     n = wsclient.upgrade(channel.fd, host, port, path, mut input)
     if n == ~0 {
-        tlsio.finish(channel)
+        tlsio.closeBy(channel, ~0, false, 0)
         return bad
     }
     pending[0] = n

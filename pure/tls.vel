@@ -91,6 +91,28 @@ fn load(state: u8[], slot: u64, mut data: u8[]) -> bool {
     return slot >= 1 && slot <= 7 && linuxsys.copy(mut data, 0, state, base() + 32 * slot, 32)
 }
 
+// Drop what only the handshake needed. An established connection keeps its
+// application secrets, which KeyUpdate advances, and nothing that could
+// decrypt the handshake or earlier traffic.
+fn settle(mut state: u8[]) {
+    if state.len != 131072 { return }
+    for i in base() + 32..base() + 160 { state[i] = 0 }
+    for i in base() + 1032..base() + 1096 { state[i] = 0 }
+}
+
+// Clear every secret of a finished or failed connection and poison the
+// state. The transcript before base() holds only handshake messages.
+fn wipe(mut state: u8[]) {
+    if state.len != 131072 { return }
+    for i in base()..state.len { state[i] = 0 }
+    state[base()] = 255
+}
+
+// KeyUpdate exists only on an established TCP connection.
+fn established(state: u8[]) -> bool {
+    return state.len == 131072 && state[base()] == 7 && state[base() + 6] == 0
+}
+
 fn secret(state: u8[], server: bool, app: bool, mut out: u8[]) -> bool {
     if state.len != 131072 { return false }
     phase = state[base()]
@@ -116,24 +138,30 @@ fn schedule(mut state: u8[], shared: u8[], digest: u8[]) -> bool {
     if state[base() + 12] == 1 {
         if state[base() + 14] != 1 || !linuxsys.copy(mut psk, 0, state, base() + 1032, 32) { return false }
     }
-    if !linuxsys.copy(mut state, base() + 1032, zero, 0, 32) ||
-        !sha256.hash(zero, 0, mut emptyHash) ||
-        !hkdf.hmac(zero, 32, psk, 32, mut early) ||
-        !hkdf.label(early, "derived", emptyHash, 32, mut salt, 32) ||
-        !hkdf.hmac(salt, 32, shared, 32, mut hs) { return false }
-    if !hkdf.label(hs, "c hs traffic", digest, 32, mut result, 32) || !save(mut state, 3, result) ||
-        !hkdf.label(hs, "s hs traffic", digest, 32, mut result, 32) || !save(mut state, 4, result) {
-        return false
-    }
-    return hkdf.label(hs, "derived", emptyHash, 32, mut salt, 32) &&
+    ok = linuxsys.copy(mut state, base() + 1032, zero, 0, 32) &&
+        sha256.hash(zero, 0, mut emptyHash) &&
+        hkdf.hmac(zero, 32, psk, 32, mut early) &&
+        hkdf.label(early, "derived", emptyHash, 32, mut salt, 32) &&
+        hkdf.hmac(salt, 32, shared, 32, mut hs) &&
+        hkdf.label(hs, "c hs traffic", digest, 32, mut result, 32) && save(mut state, 3, result) &&
+        hkdf.label(hs, "s hs traffic", digest, 32, mut result, 32) && save(mut state, 4, result) &&
+        hkdf.label(hs, "derived", emptyHash, 32, mut salt, 32) &&
         hkdf.hmac(salt, 32, zero, 32, mut result) && save(mut state, 2, result)
+    hkdf.wipe(mut early)
+    hkdf.wipe(mut salt)
+    hkdf.wipe(mut hs)
+    hkdf.wipe(mut result)
+    hkdf.wipe(mut psk)
+    return ok
 }
 
 fn keys(mut state: u8[], scalar: u8[], peer: u8[]) -> bool {
     shared = bytes(32)
     digest = bytes(32)
-    return x25519.exchange(scalar, peer, mut shared) &&
+    ok = x25519.exchange(scalar, peer, mut shared) &&
         transcript(state, mut digest) && schedule(mut state, shared, digest)
+    hkdf.wipe(mut shared)
+    return ok
 }
 
 // Both application secrets bind the transcript *through* server Finished.
@@ -143,10 +171,13 @@ fn application(mut state: u8[]) -> bool {
     digest = bytes(32)
     result = bytes(32)
     zero = bytes(32)
-    return load(state, 2, mut master) && transcript(state, mut digest) &&
+    ok = load(state, 2, mut master) && transcript(state, mut digest) &&
         hkdf.label(master, "c ap traffic", digest, 32, mut result, 32) && save(mut state, 5, result) &&
         hkdf.label(master, "s ap traffic", digest, 32, mut result, 32) && save(mut state, 6, result) &&
         (state[base() + 11] == 1 || save(mut state, 2, zero))
+    hkdf.wipe(mut master)
+    hkdf.wipe(mut result)
+    return ok
 }
 
 // Advance only the named sender's application secret after its KeyUpdate
@@ -157,8 +188,11 @@ fn update(mut state: u8[], server: bool) -> bool {
     next = bytes(32)
     slot = 5
     if server { slot = 6 }
-    return load(state, slot, mut current) &&
+    ok = load(state, slot, mut current) &&
         hkdf.label(current, "traffic upd", current, 0, mut next, 32) && save(mut state, slot, next)
+    hkdf.wipe(mut current)
+    hkdf.wipe(mut next)
+    return ok
 }
 
 fn finished(state: u8[], server: bool, mut out: u8[]) -> bool {
@@ -169,9 +203,12 @@ fn finished(state: u8[], server: bool, mut out: u8[]) -> bool {
     key = bytes(32)
     digest = bytes(32)
     tag = bytes(32)
-    if !load(state, slot, mut secret) || !transcript(state, mut digest) ||
-        !hkdf.label(secret, "finished", secret, 0, mut key, 32) ||
-        !hkdf.hmac(key, 32, digest, 32, mut tag) { return false }
+    ok = load(state, slot, mut secret) && transcript(state, mut digest) &&
+        hkdf.label(secret, "finished", secret, 0, mut key, 32) &&
+        hkdf.hmac(key, 32, digest, 32, mut tag)
+    hkdf.wipe(mut secret)
+    hkdf.wipe(mut key)
+    if !ok { return false }
     out[0] = 20
     put24(mut out, 1, 32)
     return linuxsys.copy(mut out, 4, tag, 0, 32)
@@ -462,9 +499,11 @@ fn resuming(state: u8[]) -> bool {
 
 fn preparePsk(mut state: u8[], psk: u8[], ch: u8[], n: u64) -> bool {
     secret = bytes(32)
-    if !tickets.traffic(psk, ch, n, mut secret) ||
-        !linuxsys.copy(mut state, base() + 1032, psk, 0, 32) ||
-        !linuxsys.copy(mut state, base() + 1064, secret, 0, 32) { return false }
+    ok = tickets.traffic(psk, ch, n, mut secret) &&
+        linuxsys.copy(mut state, base() + 1032, psk, 0, 32) &&
+        linuxsys.copy(mut state, base() + 1064, secret, 0, 32)
+    hkdf.wipe(mut secret)
+    if !ok { return false }
     state[base() + 14] = 1
     return true
 }
@@ -482,7 +521,9 @@ fn clientTicket(mut state: u8[], host: string, params: u8[], pn: u64, cache: u8[
     if resume && tickets.valid(cache, now) {
         psk = bytes(32)
         size = tickets.offerAt(cache, mut out, n, mut psk, now)
-        if size == 0 || !preparePsk(mut state, psk, out, size) { return 0 }
+        ready = size != 0 && preparePsk(mut state, psk, out, size)
+        hkdf.wipe(mut psk)
+        if !ready { return 0 }
     } else {
         empty = bytes(1)
         size = hello.pskOffer(mut out, n, empty, 0, 0)
@@ -507,8 +548,10 @@ fn serverTicket(mut state: u8[], ch: u8[], n: u64, cache: u8[], permitEarly: boo
     if result == 0 { return true }
     state[base()] = 255
     digest = bytes(32)
-    if result != 1 || !preparePsk(mut state, psk, ch, n) ||
-        !sha256.hash(ch, n, mut digest) || !linuxsys.copy(mut state, base() + 1096, digest, 0, 32) { return false }
+    ready = result == 1 && preparePsk(mut state, psk, ch, n)
+    hkdf.wipe(mut psk)
+    if !ready || !sha256.hash(ch, n, mut digest) ||
+        !linuxsys.copy(mut state, base() + 1096, digest, 0, 32) { return false }
     state[base() + 12] = 1
     if permitEarly { state[base() + 13] = 1 }
     state[base()] = 0
@@ -522,10 +565,13 @@ fn completeTicket(mut state: u8[]) -> bool {
     master = bytes(32)
     digest = bytes(32)
     resumption = bytes(32)
-    return state[base() + 6] == 1 && load(state, 2, mut master) &&
+    ok = state[base() + 6] == 1 && load(state, 2, mut master) &&
         transcript(state, mut digest) &&
         hkdf.label(master, "res master", digest, 32, mut resumption, 32) &&
         save(mut state, 2, resumption)
+    hkdf.wipe(mut master)
+    hkdf.wipe(mut resumption)
+    return ok
 }
 
 fn resumptionSecret(state: u8[], mut out: u8[]) -> bool {
@@ -541,7 +587,9 @@ fn clientHello(mut state: u8[], host: string, alpn: string, params: u8[], pn: u6
     random = bytes(32)
     scalar = bytes(32)
     public = bytes(32)
-    if !fresh(mut random, mut scalar, mut public) || !save(mut state, 1, scalar) { return 0 }
+    ready = fresh(mut random, mut scalar, mut public) && save(mut state, 1, scalar)
+    hkdf.wipe(mut scalar)
+    if !ready { return 0 }
     state[base() + 7] = 0
     reference = bytes(253)
     kind = certnames.reference(host, mut reference)
@@ -569,8 +617,9 @@ fn clientServerHello(mut state: u8[], message: u8[], n: u64) -> bool {
         !helloread.serverChoice(message, n, mut peer, state[base() + 14] == 1, mut choice) ||
         !append(mut state, message, n) { return false }
     state[base() + 12] = choice[0]
-    if !load(state, 1, mut scalar) || !save(mut state, 1, zero) ||
-        !keys(mut state, scalar, peer) { return false }
+    ready = load(state, 1, mut scalar) && save(mut state, 1, zero) && keys(mut state, scalar, peer)
+    hkdf.wipe(mut scalar)
+    if !ready { return false }
     state[base()] = 2
     return true
 }
@@ -635,12 +684,15 @@ fn serverFlight(mut state: u8[], message: u8[], n: u64, alpn: string, params: u8
     random = bytes(32)
     scalar = bytes(32)
     public = bytes(32)
-    if !fresh(mut random, mut scalar, mut public) { return 0 }
+    ready = fresh(mut random, mut scalar, mut public)
     part = heap(16384 + 58)
-    size = hello.server(random, public, session, parsed[0], mut part)
+    size = 0
+    if ready { size = hello.server(random, public, session, parsed[0], mut part) }
     if resumed { size = hello.pskSelect(mut part, size, parsed[0]) }
     pos = emit(mut state, mut out, 0, part, size)
-    if pos == 0 || !keys(mut state, scalar, peer) { return 0 }
+    ready = ready && pos != 0 && keys(mut state, scalar, peer)
+    hkdf.wipe(mut scalar)
+    if !ready { return 0 }
     split = pos
     size = hello.extensions(alpn, params, pn, mut part)
     if state[base() + 13] == 1 { size = hello.earlyAccept(mut part, size) }

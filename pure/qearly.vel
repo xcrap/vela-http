@@ -5,6 +5,7 @@
 import linuxsys
 import qpath
 import qpacket
+import hkdf
 import tickets
 import helloread
 import tls
@@ -178,6 +179,8 @@ fn send(fd: u64, mut io: u64[], ids: u8[], state: u8[], request: u8[], n: u64) -
     header[23] = 64 + (size + 18) / 256
     header[24] = (size + 18) % 256
     amount = qpacket.seal(key, 0, header, 27, frame, size, mut packet)
+    hkdf.wipe(mut secret)
+    hkdf.wipe(mut key)
     if amount == 0 || !qpath.send(fd, io, packet, amount, 3217) { return false }
     io[8] = 1
     io[18] = io[18] + amount
@@ -321,9 +324,12 @@ fn open(mut io: u64[], state: u8[], mut payload: u8[]) -> u64 {
     secret = bytes(32)
     info = array(3)
     qpath.unpack(io, 3856, mut packet, 0, io[3843])
-    if !tls.earlyAccepted(state) || !tls.earlyTraffic(state, mut secret) ||
-        !qpacket.keys(secret, mut key) { return ~0 }
-    size = qpacket.open(key, io[5], packet, io[3843], io[3844], mut payload, mut info)
+    ok = tls.earlyAccepted(state) && tls.earlyTraffic(state, mut secret) && qpacket.keys(secret, mut key)
+    size = 0
+    if ok { size = qpacket.open(key, io[5], packet, io[3843], io[3844], mut payload, mut info) }
+    hkdf.wipe(mut secret)
+    hkdf.wipe(mut key)
+    if !ok { return ~0 }
     if size == 0 { return 0 }
     if (info[2] & 252) != 208 { return ~0 }
     result = classify(payload, size)

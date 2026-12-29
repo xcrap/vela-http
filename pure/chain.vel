@@ -43,13 +43,18 @@ fn clientChain(leaf: u8[], issuer: u8[], utc: u64) -> bool {
 }
 
 fn checkChain(leaf: u8[], issuer: u8[], host: string, utc: u64, client: bool) -> bool {
+    lp = array(19)
+    lf = array(21)
+    budget = searchBudget()
     empty = bytes(1)
     offsets = array(1)
-    return signedBy(leaf, issuer, host, utc, client, 0, leaf, empty, offsets, 0)
+    return hChainLayout(leaf, mut lp) && hChainExtensions(leaf, lp[14], lp[1], mut lf) &&
+        endEntity(leaf, lp, lf, host, utc, client) && related(leaf, lp, lf, issuer, utc, client, 0) &&
+        signatureOK(leaf, lp, issuer) && admits(issuer, leaf, empty, offsets, 0, mut budget)
 }
 
 // Match the issuer name before allocating and verifying a candidate. The
-// selected certificate is fully decoded and checked again by signedBy.
+// selected certificate is fully decoded and checked again by related.
 fn named(der: u8[], start: u64, end: u64, subject: u8[], a: u64, b: u64) -> bool {
     outer = cert.field(der, start, end, 48)
     if outer.end != end { return false }
@@ -66,8 +71,9 @@ fn named(der: u8[], start: u64, end: u64, subject: u8[], a: u64, b: u64) -> bool
 fn path(leaf: u8[], peers: u8[], n: u64, store: u8[], host: string, now: u64, client: bool) -> bool {
     if store.len > 32 && store[0] == 254 {
         offset = sock.unpack(store, 24)
-        if store[1] != 1 || store[2] > 2 || store[3] > 2 || offset < 40 ||
-            offset > 1_048_616 || offset >= store.len || store.len - offset > 1_048_576 { return false }
+        lists = certfetch.lists(store)
+        if store[1] != 1 || store[2] > 2 || store[3] > 3 || offset < lists ||
+            offset - lists > 1_048_576 || offset >= store.len || store.len - offset > 1_048_576 { return false }
         anchors = heap(store.len - offset)
         policy = heap(offset)
         return linuxsys.copy(mut anchors, 0, store, offset, anchors.len) &&
@@ -101,47 +107,207 @@ fn configured(leaf: u8[], peers: u8[], n: u64, store: u8[], host: string, now: u
         roots = roots + 1
         pos = anchor.end
     }
-    if exact {
-        lp = array(19)
-        if !hChainLayout(leaf, mut lp) { return false }
-        points = certfetch.extension(leaf, lp, false)
-        aia = certfetch.extension(leaf, lp, true)
-        if policy[2] == 0 || (policy[2] == 2 && points.end == 0 && !certfetch.advertisesOCSP(leaf, aia)) { return certnames.valid(leaf, leaf.len, host, now) }
-    }
+    // The leaf's own rules hold for every path, so check them once.
+    lp = array(19)
+    lf = array(21)
+    if !hChainLayout(leaf, mut lp) || !hChainExtensions(leaf, lp[14], lp[1], mut lf) ||
+        !endEntity(leaf, lp, lf, host, now, client) { return false }
+    // An exact copy in the local store is trusted without an issuer, unless
+    // the revocation policy needs evidence that only an issuer can sign.
+    if exact && !demanded(leaf, lp, policy) { return lp[7] - lp[6] > 2 && signingKey(leaf) }
     // Try all local paths first. Only a second pass may extend the peer
     // list with fetched certificates. Keep one budget across both passes.
-    budget = array(5)
-    budget[0] = 32
-    budget[2] = 12
+    budget = searchBudget()
     if policy[3] != 0 {
         budget[3] = sock.now() + 5000
         deadline = sock.unpack(policy, 32)
         if deadline != 0 && deadline < budget[3] { budget[3] = deadline }
     }
-    if visit(leaf, leaf, peers, offsets, count, store, host, now, client, 0, 0, policy, mut budget) { return true }
-    if policy[3] == 0 || budget[4] != 0 || count == 9 { return false }
+    if visit(leaf, leaf, peers, offsets, count, store, now, client, 0, 0, policy, mut budget) { return true }
+    if policy[3] == 0 || policy[3] == 3 || budget[4] != 0 || count == 9 { return false }
     budget[1] = 4
-    return visit(leaf, leaf, peers, offsets, count, store, host, now, client, 0, 0, policy, mut budget)
+    return visit(leaf, leaf, peers, offsets, count, store, now, client, 0, 0, policy, mut budget)
+}
+
+// One validation shares these words across every branch and both passes:
+//  0       candidate issuers left
+//  1, 2    issuer and status downloads left
+//  3       download deadline
+//  4       set when a verified path lacks good revocation evidence
+//  5       failed signatures left
+//  6       name constraint comparisons left
+//  7       number of links recorded from word 16
+//  8..15   index in the peer list of the issuer chosen at each depth
+//  16..    two words per link, the pair and its verdict
+fn searchBudget() -> u64[] {
+    budget = array(112)
+    budget[0] = 32
+    budget[2] = 12
+    budget[5] = 12
+    budget[6] = 1_048_576
+    return move budget
+}
+
+// A link joins a certificate to one issuer. The leaf is certificate 0 and
+// peer entry i is i + 1. A local anchor is 16 plus its offset in the store.
+// Verdicts are 0 unknown, 1 signed, 2 signed with good revocation evidence,
+// 3 wrong signature and 4 signed without that evidence.
+fn recall(budget: u64[], pair: u64) -> u64 {
+    for i in 0..budget[7] {
+        if budget[16 + i * 2] == pair { return budget[17 + i * 2] }
+    }
+    return 0
+}
+
+fn refused(budget: u64[], pair: u64) -> bool { return recall(budget, pair) > 2 }
+
+fn remember(mut budget: u64[], pair: u64, verdict: u64) {
+    n = budget[7]
+    at = 0
+    while at < n && budget[16 + at * 2] != pair { at = at + 1 }
+    // A forgotten link is only verified again.
+    if at >= 48 { return }
+    budget[16 + at * 2] = pair
+    budget[17 + at * 2] = verdict
+    if at == n { budget[7] = n + 1 }
+}
+
+// Downloaded entries replace each other from index count upwards.
+fn forget(mut budget: u64[], count: u64) {
+    for i in 0..budget[7] {
+        pair = budget[16 + i * 2]
+        issuer = pair & 0xffffffff
+        if pair >> 32 > count || (issuer > count && issuer < 16) { budget[16 + i * 2] = ~0 }
+    }
+}
+
+// Copy the certificate at one depth of the chosen path, the leaf at zero.
+fn member(endpoint: u8[], peers: u8[], offsets: u64[], budget: u64[], depth: u64) -> u8[] {
+    if depth == 0 {
+        leaf = heap(endpoint.len)
+        linuxsys.copy(mut leaf, 0, endpoint, 0, leaf.len)
+        return move leaf
+    }
+    i = budget[7 + depth]
+    entry = heap(offsets[i + 1] - offsets[i])
+    linuxsys.copy(mut entry, 0, peers, offsets[i], entry.len)
+    return move entry
+}
+
+fn certificateAt(budget: u64[], depth: u64) -> u64 {
+    if depth == 0 { return 0 }
+    return budget[7 + depth] + 1
+}
+
+// Verify one signature. Only a few may fail before the search ends. A list
+// holds nine issuers, so eight with the right name can come before the one
+// that signed. Local anchors of the same name can add to that.
+fn signs(child: u8[], issuer: u8[], pair: u64, mut budget: u64[]) -> bool {
+    known = recall(budget, pair)
+    if known != 0 { return known < 3 }
+    lp = array(19)
+    if budget[5] != 0 && hChainLayout(child, mut lp) && signatureOK(child, lp, issuer) {
+        remember(mut budget, pair, 1)
+        return true
+    }
+    if budget[5] != 0 { budget[5] = budget[5] - 1 }
+    remember(mut budget, pair, 3)
+    return false
+}
+
+fn current(child: u8[], issuer: u8[], pair: u64, policy: u8[], now: u64, mut budget: u64[]) -> bool {
+    if recall(budget, pair) == 2 { return true }
+    lp = array(19)
+    if hChainLayout(child, mut lp) && statusOK(child, lp, issuer, policy, now, mut budget) {
+        remember(mut budget, pair, 2)
+        return true
+    }
+    budget[4] = 1
+    remember(mut budget, pair, 4)
+    return false
+}
+
+// Every nameConstraints extension covers the leaf and all certificates
+// between it and that issuer.
+fn admits(issuer: u8[], endpoint: u8[], peers: u8[], offsets: u64[], depth: u64, mut budget: u64[]) -> bool {
+    ip = array(19)
+    ef = array(21)
+    if !hChainLayout(issuer, mut ip) || !hChainExtensions(issuer, ip[14], ip[1], mut ef) { return false }
+    if ef[20] == 0 { return true }
+    for i in 0..depth + 1 {
+        below = member(endpoint, peers, offsets, budget, i)
+        if !allowedNames(issuer, ef, below, mut budget) { return false }
+    }
+    return true
+}
+
+// A chain of names reached a local anchor. Verify every signature from that
+// anchor down, so that an untrusted key is never used, then the constraints
+// of issuers now known to be genuine. Look for revocation evidence last.
+fn confirm(endpoint: u8[], peers: u8[], offsets: u64[], anchor: u8[], place: u64, depth: u64,
+    policy: u8[], now: u64, mut budget: u64[]) -> bool {
+    for pass in 0..3 {
+        for step in 0..depth + 1 {
+            at = depth - step
+            child = member(endpoint, peers, offsets, budget, at)
+            pair = certificateAt(budget, at) << 32
+            if at == depth {
+                pair = pair + 16 + place
+                if pass == 0 && !signs(child, anchor, pair, mut budget) { return false }
+                if pass == 1 && !admits(anchor, endpoint, peers, offsets, at, mut budget) { return false }
+                if pass == 2 && !current(child, anchor, pair, policy, now, mut budget) { return false }
+            } else {
+                issuer = member(endpoint, peers, offsets, budget, at + 1)
+                pair = pair + certificateAt(budget, at + 1)
+                if pass == 0 && !signs(child, issuer, pair, mut budget) { return false }
+                if pass == 1 && !admits(issuer, endpoint, peers, offsets, at, mut budget) { return false }
+                if pass == 2 && !current(child, issuer, pair, policy, now, mut budget) { return false }
+            }
+        }
+    }
+    return true
+}
+
+// Follow a download location only from a certificate whose signatures hold
+// all the way down to the leaf.
+fn connected(endpoint: u8[], peers: u8[], offsets: u64[], depth: u64, mut budget: u64[]) -> bool {
+    for at in 0..depth {
+        child = member(endpoint, peers, offsets, budget, at)
+        issuer = member(endpoint, peers, offsets, budget, at + 1)
+        pair = (certificateAt(budget, at) << 32) + certificateAt(budget, at + 1)
+        if !signs(child, issuer, pair, mut budget) { return false }
+    }
+    return true
 }
 
 // Backtrack over alternate issuers. A bit per peer entry prevents cycles,
 // and the shared candidate budget also bounds work for duplicate names.
-fn visit(child: u8[], endpoint: u8[], peers: u8[], offsets: u64[], count: u64, store: u8[], host: string,
+// Search by names and extensions alone. No signature, name constraint or
+// revocation list is examined until the chosen names reach a local anchor.
+fn visit(child: u8[], endpoint: u8[], peers: u8[], offsets: u64[], count: u64, store: u8[],
     now: u64, client: bool, depth: u64, used: u64, policy: u8[], mut budget: u64[]) -> bool {
     layout = array(19)
-    if depth > 8 || budget[0] == 0 || !hChainLayout(child, mut layout) { return false }
+    facts = array(21)
+    if depth > 8 || budget[0] == 0 || budget[5] == 0 || !hChainLayout(child, mut layout) ||
+        !hChainExtensions(child, layout[14], layout[1], mut facts) { return false }
+    below = certificateAt(budget, depth) << 32
+    charged = false
     pos = 0
     while pos < store.len {
         entry = cert.field(store, pos, store.len, 48)
         if entry.end <= pos { return false }
-        if named(store, pos, entry.end, child, layout[6], layout[7]) {
-            if budget[0] == 0 { return false }
+        if named(store, pos, entry.end, child, layout[6], layout[7]) && !refused(budget, below + 16 + pos) {
+            if budget[0] == 0 || budget[5] == 0 { return false }
             budget[0] = budget[0] - 1
             anchor = heap(entry.end - pos)
             if !linuxsys.copy(mut anchor, 0, store, pos, anchor.len) { return false }
-            if signedBy(child, anchor, host, now, client, depth, endpoint, peers, offsets, used) {
-                if statusOK(child, layout, anchor, policy, now, mut budget) { return true }
-                budget[4] = 1
+            if related(child, layout, facts, anchor, now, client, depth) &&
+                confirm(endpoint, peers, offsets, anchor, pos, depth, policy, now, mut budget) { return true }
+            if recall(budget, below + 16 + pos) == 3 {
+                // Several local anchors can share a name. A certificate that
+                // none of them signed counts as one failed signature.
+                if charged { budget[5] = budget[5] + 1 }
+                charged = true
             }
         }
         pos = entry.end
@@ -150,16 +316,16 @@ fn visit(child: u8[], endpoint: u8[], peers: u8[], offsets: u64[], count: u64, s
     for i in 0..count {
         first = offsets[i]
         end = offsets[i + 1]
-        if (used & (1 << i)) == 0 && named(peers, first, end, child, layout[6], layout[7]) {
-            if budget[0] == 0 { return false }
+        if (used & (1 << i)) == 0 && named(peers, first, end, child, layout[6], layout[7]) &&
+            !refused(budget, below + i + 1) {
+            if budget[0] == 0 || budget[5] == 0 { return false }
             budget[0] = budget[0] - 1
             parent = heap(end - first)
             if !linuxsys.copy(mut parent, 0, peers, first, parent.len) { return false }
-            if signedBy(child, parent, host, now, client, depth, endpoint, peers, offsets, used) &&
-                visit(parent, endpoint, peers, offsets, count, store, host, now, client, depth + 1,
-                    used | (1 << i), policy, mut budget) {
-                if statusOK(child, layout, parent, policy, now, mut budget) { return true }
-                budget[4] = 1
+            if related(child, layout, facts, parent, now, client, depth) {
+                budget[8 + depth] = i
+                if visit(parent, endpoint, peers, offsets, count, store, now, client, depth + 1,
+                    used | (1 << i), policy, mut budget) { return true }
             }
         }
     }
@@ -168,9 +334,13 @@ fn visit(child: u8[], endpoint: u8[], peers: u8[], offsets: u64[], count: u64, s
     for i in 0..4 {
         uri = certfetch.location(child, aia, 2, i)
         if uri.end == 0 || budget[1] == 0 || budget[0] == 0 { return false }
-        budget[1] = budget[1] - 1
+        size = 0
         data = heap(16384)
-        size = certfetch.get(child, uri, policy, budget[3], mut data)
+        if certfetch.approved(child, uri, policy) {
+            if !connected(endpoint, peers, offsets, depth, mut budget) { return false }
+            budget[1] = budget[1] - 1
+            size = certfetch.get(child, uri, policy, budget[3], mut data)
+        }
         ranges = array(10)
         added = certfetch.issuers(data, size, mut ranges)
         at = offsets[count]
@@ -184,18 +354,18 @@ fn visit(child: u8[], endpoint: u8[], peers: u8[], offsets: u64[], count: u64, s
             for j in 1..added + 1 { ends[count + j] = at + ranges[j] - ranges[0] }
             if !linuxsys.copy(mut more, 0, peers, 0, at) ||
                 !linuxsys.copy(mut more, at, data, ranges[0], more.len - at) { return false }
+            forget(mut budget, count)
             for j in count..count + added {
                 if named(more, ends[j], ends[j + 1], child, layout[6], layout[7]) {
-                    if budget[0] == 0 { return false }
+                    if budget[0] == 0 || budget[5] == 0 { return false }
                     budget[0] = budget[0] - 1
                     parent = heap(ends[j + 1] - ends[j])
                     if !linuxsys.copy(mut parent, 0, more, ends[j], parent.len) { return false }
-                    if signedBy(child, parent, host, now, client, depth, endpoint, more, ends, used) &&
-                        visit(parent, endpoint, more, ends, count + added, store, host, now, client, depth + 1,
-                            used | (1 << j), policy, mut budget) {
-                        if statusOK(child, layout, parent, policy, now, mut budget) { return true }
-                        budget[4] = 1
-                        return false
+                    if related(child, layout, facts, parent, now, client, depth) {
+                        budget[8 + depth] = j
+                        if visit(parent, endpoint, more, ends, count + added, store, now, client, depth + 1,
+                            used | (1 << j), policy, mut budget) { return true }
+                        if recall(budget, below + j + 1) == 4 { return false }
                     }
                 }
             }
@@ -218,12 +388,39 @@ fn crlStatus(data: u8[], child: u8[], lp: u64[], issuer: u8[], now: u64) -> u64 
     return status
 }
 
-// Require current signed evidence for every non-anchor on a verified
-// path. Mode 2 requires evidence for certificates advertising a CRL or OCSP.
+// Classify a configured list, see crl.kind.
+fn listKind(data: u8[]) -> u64 {
+    p = array(4)
+    if !crl.heading(data, mut p) || !hChainName(data, p[0], p[1]) { return 0 }
+    return crl.kind(data)
+}
+
+// Mode 2 needs evidence for a certificate that advertises a CRL or OCSP. A
+// local list for the same issuer also asks for it. The issuer's certificates
+// must not pass because that list is stale, scoped or signed in a way that
+// cannot be verified here.
+fn demanded(child: u8[], lp: u64[], policy: u8[]) -> bool {
+    if policy[2] != 2 { return policy[2] != 0 }
+    points = certfetch.extension(child, lp, false)
+    aia = certfetch.extension(child, lp, true)
+    if points.end != 0 || certfetch.advertisesOCSP(child, aia) { return true }
+    pos = certfetch.lists(policy)
+    while pos < policy.len {
+        entry = cert.field(policy, pos, policy.len, 48)
+        if entry.end <= pos { return true }
+        data = heap(entry.end - pos)
+        if !linuxsys.copy(mut data, 0, policy, pos, data.len) || crl.claims(data, child, lp) { return true }
+        pos = entry.end
+    }
+    return false
+}
+
+// Require current signed evidence for every non-anchor on a verified path,
+// unless the policy does not demand it.
 fn statusOK(child: u8[], lp: u64[], issuer: u8[], policy: u8[], now: u64, mut budget: u64[]) -> bool {
     if policy[2] == 0 { return true }
     points = certfetch.extension(child, lp, false)
-    pos = 40
+    pos = certfetch.lists(policy)
     clear = false
     while pos < policy.len {
         entry = cert.field(policy, pos, policy.len, 48)
@@ -235,9 +432,8 @@ fn statusOK(child: u8[], lp: u64[], issuer: u8[], policy: u8[], now: u64, mut bu
         if status == 1 { clear = true }
         pos = entry.end
     }
-    if clear { return true }
+    if clear || !demanded(child, lp, policy) { return true }
     aia = certfetch.extension(child, lp, true)
-    if policy[2] == 2 && points.end == 0 && !certfetch.advertisesOCSP(child, aia) { return true }
     if policy[3] == 0 { return false }
     for i in 0..4 {
         uri = certfetch.location(child, points, 0, i)
@@ -278,7 +474,7 @@ fn checkResponder(child: u8[], lp: u64[], issuer: u8[], policy: u8[], aia: cert.
             if !linuxsys.copy(mut data, 0, buf, 0, n) { return false }
             now = cert.utcNow()
             status = ocsp.inspect(data, child, lp, issuer, ip, now, mut p)
-            if status != 0 && responderOK(data, p, issuer, ip, ef, now) { return status == 1 }
+            if status != 0 && responderOK(data, p, issuer, ip, ef, now, mut budget) { return status == 1 }
         }
     }
     return false
@@ -286,7 +482,7 @@ fn checkResponder(child: u8[], lp: u64[], issuer: u8[], policy: u8[], aia: cert.
 
 // No delegated paths beyond one certificate issued by this exact CA.
 // The CertID always uses the issuer, even when the response key differs.
-fn responderOK(data: u8[], p: u64[], issuer: u8[], ip: u64[], ef: u64[], now: u64) -> bool {
+fn responderOK(data: u8[], p: u64[], issuer: u8[], ip: u64[], ef: u64[], now: u64, mut budget: u64[]) -> bool {
     if p[8] == 0 {
         bits = cert.field(issuer, ef[12], ef[13], 3)
         return bits.end - bits.data >= 2 && (issuer[bits.data + 1] & 128) != 0 && signatureOK(data, p, issuer)
@@ -305,62 +501,48 @@ fn responderOK(data: u8[], p: u64[], issuer: u8[], ip: u64[], ef: u64[], now: u6
     aki = cert.field(signer, sf[6], sf[7], 48)
     if signer[aki.data] != 128 || !hChainSubjectKey(signer, sf) || sf[2] == 2 || sf[20] != 0 ||
         sf[11] == 0 || !hChainBasic(signer, sf, false) || sf[14] == 0 || !hChainUsage(signer, sf, false) ||
-        !ocsp.signingPurpose(signer, sf[15], sf[16]) || !ocsp.noCheck(signer, sp[14], sp[1]) ||
-        (ef[20] != 0 && !allowedNames(issuer, ef, signer)) { return false }
-    return signatureOK(signer, sp, issuer) && signatureOK(data, p, signer)
+        !ocsp.signingPurpose(signer, sf[15], sf[16]) || !ocsp.noCheck(signer, sp[14], sp[1]) { return false }
+    return signatureOK(signer, sp, issuer) && signatureOK(data, p, signer) &&
+        (ef[20] == 0 || allowedNames(issuer, ef, signer, mut budget))
 }
 
-fn signedBy(leaf: u8[], issuer: u8[], host: string, utc: u64, client: bool, depth: u64,
-    endpoint: u8[], peers: u8[], offsets: u64[], used: u64) -> bool {
-    lp = array(19)
-    ip = array(19)
-    lf = array(21)
-    ef = array(21)
-    if !hChainLayout(leaf, mut lp) || !hChainLayout(issuer, mut ip) { return false }
-    if !hChainExtensions(leaf, lp[14], lp[1], mut lf) ||
-        !hChainExtensions(issuer, ip[14], ip[1], mut ef) { return false }
-
-    // The leaf names the anchor exactly. An empty issuer Name never matches.
-    if lp[7] - lp[6] <= 2 || !hChainSame(leaf, lp[6], lp[7], issuer, ip[10], ip[11]) { return false }
-    if !certnames.period(leaf, lp[8], lp[9], utc) || !certnames.period(issuer, ip[8], ip[9], utc) {
+// The leaf's own profile. Every path to an anchor needs the same answer.
+fn endEntity(leaf: u8[], lp: u64[], lf: u64[], host: string, utc: u64, client: bool) -> bool {
+    if !certnames.period(leaf, lp[8], lp[9], utc) || lf[20] != 0 || !hChainBasic(leaf, lf, false) ||
+        !hChainUsage(leaf, lf, false) || !hChainPurpose(leaf, lf, client) || !hChainSubjectKey(leaf, lf) {
         return false
     }
+    unnamed = lp[11] - lp[10] == 2
+    if client { return !unnamed && lf[2] != 2 }
+    return lf[2] != 0 && (!unnamed || lf[2] == 2) && hChainNames(leaf, lf[0], lf[1], host)
+}
+
+fn signingKey(leaf: u8[]) -> bool {
+    key = bytes(520)
+    return cert.publicKey(leaf, leaf.len, mut key) || cert.p256Key(leaf, leaf.len, mut key) ||
+        p384.publicKey(leaf, leaf.len, mut key) || rsa.publicKey(leaf, leaf.len, mut key)
+}
+
+// Everything about one issuer except its name constraints and the child's
+// signature. The child already passed the same checks, or endEntity.
+fn related(child: u8[], lp: u64[], lf: u64[], issuer: u8[], utc: u64, client: bool, depth: u64) -> bool {
+    ip = array(19)
+    ef = array(21)
+    if !hChainLayout(issuer, mut ip) || !hChainExtensions(issuer, ip[14], ip[1], mut ef) { return false }
+
+    // The child names its issuer exactly. An empty issuer Name never matches.
+    if lp[7] - lp[6] <= 2 || !hChainSame(child, lp[6], lp[7], issuer, ip[10], ip[11]) ||
+        !certnames.period(issuer, ip[8], ip[9], utc) { return false }
 
     if !hChainBasic(issuer, ef, true) || !allowsDepth(issuer, ef, depth) ||
         !hChainUsage(issuer, ef, true) || !hChainPurpose(issuer, ef, client) ||
         !hChainSubjectKey(issuer, ef) || ef[2] == 2 ||
         !hChainAuthority(issuer, ef, issuer, ef, ip, false) { return false }
-
-    if ef[20] != 0 {
-        if !allowedNames(issuer, ef, endpoint) { return false }
-        for i in 0..offsets.len - 1 {
-            if (used & (1 << i)) != 0 {
-                below = heap(offsets[i + 1] - offsets[i])
-                if !linuxsys.copy(mut below, 0, peers, offsets[i], below.len) ||
-                    !allowedNames(issuer, ef, below) { return false }
-            }
-        }
-    }
-
-    // Only the leaf authenticates the endpoint. Every subsequent child was
-    // validated as a CA by the previous edge, including its path length.
-    if !hChainAuthority(leaf, lf, issuer, ef, ip, true) { return false }
-    if depth == 0 {
-        if lf[20] != 0 || !hChainBasic(leaf, lf, false) || !hChainUsage(leaf, lf, false) ||
-            !hChainPurpose(leaf, lf, client) || !hChainSubjectKey(leaf, lf) { return false }
-        if client {
-            if lp[11] - lp[10] == 2 || lf[2] == 2 { return false }
-        } else {
-            if lf[2] == 0 || (lp[11] - lp[10] == 2 && lf[2] != 2) ||
-                !hChainNames(leaf, lf[0], lf[1], host) { return false }
-        }
-    }
-
-    // The configured trust anchor is an input to validation. A root's own
-    // signature is outside the path. Verify every child, including each CA.
-    return signatureOK(leaf, lp, issuer)
+    return hChainAuthority(child, lf, issuer, ef, ip, true)
 }
 
+// The configured trust anchor is an input to validation. A root's own
+// signature is outside the path. Verify every child, including each CA.
 fn signatureOK(leaf: u8[], lp: u64[], issuer: u8[]) -> bool {
     ec = bytes(65)
     if cert.p256Key(issuer, issuer.len, mut ec) { return ecSigned(leaf, lp, ec) }
@@ -394,12 +576,16 @@ fn signatureOK(leaf: u8[], lp: u64[], issuer: u8[]) -> bool {
         rsa.verify(modulus, message, size, signature, sn, scheme)
 }
 
-fn allowedNames(issuer: u8[], facts: u64[], subject: u8[]) -> bool {
+fn allowedNames(issuer: u8[], facts: u64[], subject: u8[], mut budget: u64[]) -> bool {
     layout = array(19)
     extensions = array(21)
-    return hChainLayout(subject, mut layout) &&
-        hChainExtensions(subject, layout[14], layout[1], mut extensions) &&
-        constraints.permitted(issuer, facts[18], facts[19], subject, extensions[0], extensions[1])
+    if !hChainLayout(subject, mut layout) ||
+        !hChainExtensions(subject, layout[14], layout[1], mut extensions) { return false }
+    left = array(1)
+    left[0] = budget[6]
+    ok = constraints.permitted(issuer, facts[18], facts[19], subject, extensions[0], extensions[1], mut left)
+    budget[6] = left[0]
+    return ok
 }
 
 // hChainBasic already validated the encoding. Count every intermediate,
@@ -722,7 +908,7 @@ fn hChainNames(der: u8[], first: u64, stop: u64, host: string) -> bool {
     size = certnames.referenceSize(host, kind)
     list = cert.field(der, first, stop, 48)
     if list.end != stop || list.data == stop { return false }
-    seen = array(128)
+    seen = array(512)
     count = 0
     at = list.data
     matched = false

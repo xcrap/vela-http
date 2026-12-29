@@ -17,6 +17,8 @@ fn same_payload(wire: u8[], offset: u64, payload: u8[], plen: u64) -> bool {
 }
 
 fn main() {
+    extension_frames()
+    section_errors()
     header_exchange()
     info = array(4)
 
@@ -166,6 +168,51 @@ fn main() {
     if h3.request_next(1, h3.frame_headers()) != 3 { fail("trailers without DATA") }
     if h3.request_next(2, h3.frame_settings()) != 99 { fail("SETTINGS on a request stream") }
     if h3.request_next(1, h3.frame_goaway()) != 99 { fail("GOAWAY on a request stream") }
+}
+
+// Unknown frames can precede or follow any known one, in any fragments.
+fn extension_frames() {
+    wire = [33,3,'a','b','c', 64,33,0, 1,3,0,0,209]
+    for stop in 0..wire.len + 1 {
+        pos = h3.skipUnknown(wire, 0, stop)
+        expected = 8
+        if stop < 2 { expected = 0 }
+        else if stop < 8 { expected = 5 }
+        if pos != expected { fail("skipping unknown frames") }
+    }
+    rest = [0,0, 5,0]
+    if h3.skipUnknown(rest, 0, 4) != 0 || h3.skipUnknown(rest, 2, 4) != 2 { fail("known frames stay") }
+}
+
+// Tell a request that fails alone from an error of the whole connection.
+fn section_errors() {
+    table = bytes(1)
+    fields = bytes(64)
+    good = [1,3,0,0,209, 0,0]
+    head = h3.readSection(mut table, 0, good, 0, 7, mut fields)
+    if head.end != 5 || head.size != 13 || head.error != 0 { fail("HEADERS result") }
+    for stop in 0..5 {
+        head = h3.readSection(mut table, 0, good, 0, stop, mut fields)
+        if head.end != 0 || head.size != 0 || head.blocked { fail("partial HEADERS") }
+    }
+    data = [0,1,'x']
+    head = h3.readSection(mut table, 0, data, 0, 3, mut fields)
+    if head.end != ~0 || head.error != 261 { fail("H3_FRAME_UNEXPECTED") }
+    broken = [1,3,0,0,255]
+    head = h3.readSection(mut table, 0, broken, 0, 5, mut fields)
+    if head.end != ~0 || head.error != 512 { fail("QPACK_DECOMPRESSION_FAILED") }
+    upper = [1,5,0,0,33,'A',0]
+    head = h3.readSection(mut table, 0, upper, 0, 7, mut fields)
+    if head.end != ~0 || head.error != 400 { fail("malformed field name") }
+    huge = [1,96,1]
+    head = h3.readSection(mut table, 0, huge, 0, 3, mut fields)
+    if head.end != ~0 || head.error != 431 { fail("8193-byte section") }
+    small = bytes(12)
+    head = h3.readSection(mut table, 0, good, 0, 7, mut small)
+    if head.end != ~0 || head.error != 431 { fail("decoded section limit") }
+    none = [1,2,0,0]
+    head = h3.readSection(mut table, 0, none, 0, 4, mut fields)
+    if head.end != 4 || head.size != 0 || head.error != 0 { fail("section without fields") }
 }
 
 // One complete field section and the beginning of a DATA frame can

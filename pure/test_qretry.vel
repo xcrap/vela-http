@@ -1,5 +1,80 @@
+import linuxsys
 import qretry
 import qpacket
+import gcm
+import sock
+
+fn expect(ok: bool, message: string) { if !ok { fail(message) } }
+
+// An Initial with an 8-byte destination ID, a 5-byte source ID and an
+// optional token. Its payload is never decrypted before admission.
+fn initial(mut data: u8[], destination: u64, token: u8[], tn: u64) {
+    for i in 0..data.len { data[i] = 0 }
+    data[0] = 195
+    data[4] = 1
+    data[5] = 8
+    for i in 0..8 { data[6 + i] = destination + i }
+    data[14] = 5
+    for i in 0..5 { data[15 + i] = 90 + i }
+    data[20] = tn
+    expect(linuxsys.copy(mut data, 21, token, 0, tn), "token fits")
+    data[21 + tn] = 68
+    data[22 + tn] = 100
+}
+
+fn admission() {
+    secret = bytes(32)
+    for i in 0..32 { secret[i] = 7 * i + 3 }
+    peer = bytes(16)
+    peer[0] = 2
+    peer[4] = 127
+    data = bytes(1200)
+    none = bytes(45)
+    reply = bytes(96)
+    initial(mut data, 16, none, 0)
+    expect(qretry.admit(secret, false, peer, data, 1200, mut reply) == 1, "a new peer connects at once")
+    expect(qretry.admit(secret, false, peer, data, 1199, mut reply) == 0, "short Initial")
+    n = qretry.admit(secret, true, peer, data, 1200, mut reply)
+    expect(n == 81 && reply[0] == 240 && reply[5] == 5 && reply[11] == 8, "Retry layout")
+    original = bytes(8)
+    integrity = bytes(16)
+    for i in 0..8 { original[i] = 16 + i }
+    expect(qretry.tag(original, 8, reply, n - 16, mut integrity) &&
+        qretry.same(integrity, 0, reply, n - 16, 16), "Retry integrity")
+
+    // The client copies the Retry source ID and the token.
+    token = bytes(45)
+    expect(linuxsys.copy(mut token, 0, reply, 20, 45), "token")
+    initial(mut data, 0, token, 45)
+    expect(linuxsys.copy(mut data, 6, reply, 12, 8), "Retry ID")
+    for required in 0..2 {
+        expect(qretry.admit(secret, required == 1, peer, data, 1200, mut reply) == 2, "valid token")
+        // Every bound input matters even when no token is required.
+        for at in 0..4 {
+            place = 4
+            if at == 1 { place = 6 }
+            if at == 2 { place = 15 }
+            if at == 3 { place = 21 + 44 }
+            if at == 0 { peer[place] = peer[place] ^ 1 } else { data[place] = data[place] ^ 1 }
+            expect(qretry.admit(secret, required == 1, peer, data, 1200, mut reply) == 0, "altered token input")
+            if at == 0 { peer[place] = peer[place] ^ 1 } else { data[place] = data[place] ^ 1 }
+        }
+    }
+    empty = heap(0)
+    expect(qretry.admit(empty, false, peer, data, 1200, mut reply) == 0, "token without a key")
+
+    // Rebuild the token with an old timestamp under the same key.
+    retry = bytes(8)
+    source = bytes(20)
+    digest = bytes(32)
+    expect(linuxsys.copy(mut retry, 0, data, 6, 8) && linuxsys.copy(mut source, 0, data, 15, 5), "IDs")
+    for late in 0..2 {
+        sock.pack(mut token, 0, sock.now() - 5000 - late * 6000, 8)
+        expect(qretry.authenticate(secret, peer, retry, source, 5, token, mut digest) &&
+            linuxsys.copy(mut token, 29, digest, 0, 16) && linuxsys.copy(mut data, 21, token, 0, 45), "sign")
+        expect(qretry.admit(secret, false, peer, data, 1200, mut reply) == 2 * (1 - late), "token lifetime")
+    }
+}
 
 // RFC 9001 Appendix A.4. The original destination ID does not appear
 // literally in the Retry packet, but the tag covers both.
@@ -16,4 +91,28 @@ fn main() {
     if !qretry.tag(original, 8, packet, 20, mut tag) || qretry.same(packet, 20, tag, 0, 16) {
         fail("original destination ID missing from Retry tag")
     }
+    // The precomputed constants must match the general AEAD at every size.
+    key = bytes(16)
+    nonce = bytes(12)
+    expect(qpacket.fromHex("be0c690b9f66575a1d766b54e368c84e", mut key) &&
+        qpacket.fromHex("461599d35d632bf2239825bb", mut nonce), "Retry key")
+    cid = bytes(20)
+    for i in 0..20 { cid[i] = 11 * i + 5 }
+    long = bytes(1350)
+    for i in 0..1350 { long[i] = (37 * i + 9) & 255 }
+    pseudo = bytes(1371)
+    expected = bytes(16)
+    for step in 0..60 {
+        dn = step % 21
+        n = step
+        if step > 40 { n = 1350 - (step - 41) * 7 }
+        pseudo[0] = dn
+        expect(linuxsys.copy(mut pseudo, 1, cid, 0, dn) && linuxsys.copy(mut pseudo, 1 + dn, long, 0, n) &&
+            gcm.seal(key, nonce, pseudo, 1 + dn + n, tag, 0, mut expected) &&
+            qretry.tag(cid, dn, long, n, mut tag) && qretry.same(expected, 0, tag, 0, 16), "Retry tag")
+    }
+    short = bytes(15)
+    expect(!qretry.tag(cid, 21, long, 20, mut tag) && !qretry.tag(cid, 8, long, 1351, mut tag) &&
+        !qretry.tag(cid, 8, long, 20, mut short), "Retry bounds")
+    admission()
 }

@@ -403,7 +403,7 @@ class Fetch(unittest.TestCase):
     def test_bad_fetch_configuration(self):
         (self.folder / "empty.der").write_bytes(b"")
         for origin, mode, local in (("https://127.0.0.1", "off", ""),
-                                    (self.origin + "/path", "off", ""),
+                                    (self.origin + "/pki/../path", "off", ""),
                                     ("", "off", "lists.pem"),
                                     ("", "optional", ""),
                                     ("", "required", "empty.der")):
@@ -428,14 +428,17 @@ class Fetch(unittest.TestCase):
 
     def test_client_ca_policy(self):
         # A listener must never let a client certificate initiate ambient
-        # lookups. The explicitly approved private endpoint can supply the
-        # missing client issuer and current CRLs for both path edges.
-        for policy in ("", "public", self.origin):
+        # lookups. An approved private origin supplies current CRLs for both
+        # path edges, and the missing client issuer only when the setting
+        # names that exact document.
+        document = self.origin + "/issuer.der"
+        for policy in ("", "public", self.origin, document):
             with self.subTest(fetch=policy):
                 self.http.requests = []
                 ready = self.folder / "port"
                 ready.unlink(missing_ok=True)
-                mode = "required" if policy == self.origin else "off"
+                private = policy.startswith(self.origin)
+                mode = "required" if private else "off"
                 with subprocess.Popen([self.app, policy, mode, "", "serve"], cwd=self.folder) as proc:
                     try:
                         for _ in range(500):
@@ -445,13 +448,13 @@ class Fetch(unittest.TestCase):
                             time.sleep(.01)
                         port = int(ready.read_text())
                         reply = self.incoming(port, "client.pem")
-                        if policy == self.origin:
+                        if policy == document:
                             self.requested("/issuer.der", "/root.crl", "/issuer.crl")
                         else:
                             self.assertEqual(reply, b"")
                             self.requested()
                             reply = self.incoming(port, "client.chain")
-                            self.requested()
+                            self.requested(*(["/root.crl", "/issuer.crl"] if private else []))
                         self.assertIn(b"accepted", reply)
                         self.assertEqual(proc.wait(timeout=10), 0)
                     finally:

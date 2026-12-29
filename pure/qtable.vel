@@ -189,6 +189,15 @@ fn queue(mut t: u8[], stream: u64, required: u64) -> bool {
     confirm(mut t, required)
     return true
 }
+// A Stream Cancellation releases the references of a section that will
+// never be decoded (RFC 9204 section 4.4.2). One unread stream needs one.
+fn cancel(mut t: u8[], stream: u64) {
+    n = pending(t)
+    if t.len >= size() && n < 64 && stream < 16 {
+        t[64 + n] = 64 + stream * 4
+        store(mut t, 20, n + 1)
+    }
+}
 // A short stream credit can split feedback across packets. Remove just
 // the acknowledged prefix so a later MAX_STREAM_DATA resumes exactly once.
 fn drain(mut t: u8[], sentBytes: u64) {

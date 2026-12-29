@@ -1,23 +1,41 @@
 // The flattened representation used by HPACK and QPACK carries a one-byte
 // name length followed by a two-byte value length and the respective bytes.
-fn hhField(id: u64, index: u64, name: u8[], value: u8[]) -> bool {
-    prior = slotBlob(id, index)
-    marks = bytes(4)
-    wireLiteral(mut marks, 0, "\r\n: ")
-    return (prior.len == 0 || slotAppend(id, index, marks, 0, 2)) &&
-        slotAppend(id, index, name, 0, name.len) && slotAppend(id, index, marks, 2, 2) &&
-        slotAppend(id, index, value, 0, value.len)
+fn hhField(mut lines: u8[], at: u64, name: u8[], value: u8[]) -> u64 {
+    used = at
+    if used != 0 {
+        lines[used] = 13
+        lines[used + 1] = 10
+        used = used + 2
+    }
+    copyBytes(mut lines, used, name, 0, name.len)
+    used = used + name.len
+    lines[used] = ':'
+    lines[used + 1] = ' '
+    copyBytes(mut lines, used + 2, value, 0, value.len)
+    return used + 2 + value.len
+}
+
+fn hhKeep(id: u64, index: u64, lines: u8[], n: u64) -> bool {
+    kept = snapshot(lines, 0, n)
+    if !kept.ok { return false }
+    slotSave(id, index, kept.value)
+    return true
 }
 
 // Build a standalone request for an already decoded HTTP/3 message. The
 // caller owns this slot until the handler has finished consuming the reply.
-fn hhRequest(s: u64, req: h2.Request, fields: u8[], data: u8[], size: u64, remote: string) -> u64 {
-    if req.fields > fields.len || size > data.len || size > slotGet(s, 4) { return 0 }
+// The body follows later. Without a slot, status tells how to refuse.
+fn hhRequest(s: u64, req: h2.Request, fields: u8[], used: u64, remote: string, mut status: u64[]) -> u64 {
+    status[0] = 400
+    if used > fields.len { return 0 }
     verb = hsString(fields, req.method, req.method + req.methodLen)
     path = hsString(fields, req.target, req.target + req.targetLen)
     if !verb.ok || !path.ok { return 0 }
     id = slotNew(2)
-    if id == 0 { return 0 }
+    if id == 0 {
+        status[0] = 503
+        return 0
+    }
     slotSet(id, 1, s)
     slotSet(id, 2, 1)
     slotSet(id, 6, 1)
@@ -28,10 +46,13 @@ fn hhRequest(s: u64, req: h2.Request, fields: u8[], data: u8[], size: u64, remot
     slotPut(id, 6, path.value)
     slotPut(id, 7, remote)
     slotPut(id, 9, "HTTP/3")
-    if !slotAppend(id, 2, data, 0, size) || hhFields(s, id, fields, req.fields, false, "https") != 0 {
+    code = hhFields(s, id, fields, used, false, "https")
+    if code != 0 || req.methodLen == 0 {
+        if code != 0 { status[0] = code }
         slotFree(id)
         return 0
     }
+    status[0] = 0
     slotSet(id, 30, 0)
     return id
 }
@@ -53,6 +74,12 @@ fn hhHeaders(s: u64, id: u64, data: u8[], n: u64, trailer: bool, scheme: string)
     authority = ""
     host = ""
     regular = false
+    // Build the lines in one buffer and store them once. Each field takes one
+    // byte more than its flattened form, and an authority can repeat as Host.
+    lines = heap(n * 2 + 8)
+    used = 0
+    crumbs = 0
+    cookie = heap(n)
     i = 0
     while i < n {
         key = i + 1
@@ -83,10 +110,31 @@ fn hhHeaders(s: u64, id: u64, data: u8[], n: u64, trailer: bool, scheme: string)
             status = streamField(name, value, mut state, trailer)
             if status != 0 { return success(status) }
             if h2.matches(data, key, length, "host") { host = bytesText(value)? }
-            if !hhField(id, index, name, value) { return success(503) }
+            if !trailer && h2.matches(data, key, length, "cookie") {
+                // A client can split one Cookie header into several fields.
+                // Join them before they reach an application that reads one
+                // (RFC 9113 section 8.2.3 and RFC 9114 section 4.2.1).
+                if crumbs != 0 {
+                    if state[2] < 2 { return success(431) }
+                    state[2] = state[2] - 2
+                    cookie[crumbs - 1] = ';'
+                    cookie[crumbs] = ' '
+                    crumbs = crumbs + 1
+                }
+                if !copyBytes(mut cookie, crumbs, value, 0, value.len) { return success(400) }
+                crumbs = crumbs + value.len + 1
+            } else { used = hhField(mut lines, used, name, value) }
         }
     }
-    if trailer { return success(0) }
+    if trailer {
+        if !hhKeep(id, index, lines, used) { return success(503) }
+        return success(0)
+    }
+    if crumbs != 0 {
+        name = textBytes("cookie")?
+        value = snapshot(cookie, 0, crumbs - 1)?
+        used = hhField(mut lines, used, name, value)
+    }
     if methodName == "" || transport != scheme || (host == "" && authority == "") { return success(400) }
     verb = textBytes(methodName)?
     target = textBytes(targetName)?
@@ -99,8 +147,9 @@ fn hhHeaders(s: u64, id: u64, data: u8[], n: u64, trailer: bool, scheme: string)
         key = textBytes("host")?
         status = streamField(key, origin, mut state, false)
         if status != 0 { return success(status) }
-        if !hhField(id, 3, key, origin) { return success(503) }
+        used = hhField(mut lines, used, key, origin)
     }
+    if !hhKeep(id, index, lines, used) { return success(503) }
     endpoint = authority
     if endpoint == "" { endpoint = host }
     raw = textBytes(endpoint)?

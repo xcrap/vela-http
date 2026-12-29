@@ -39,51 +39,144 @@ fn hostH3Chunk(id: u64, data: u8[], done: bool) -> Result {
     return hqWrite(id, frame, n, false)
 }
 
-fn hqLaunch(s: u64, id: u64, workers: u64[], handle: fn(string) -> Result) -> bool {
+// Each request stream of a connection moves through one lane of words:
+// 0 phase (0 needs its header, 1 needs its body or a permit, 2 has a
+//   running handler and 3 has ended), 1 request slot until it is released,
+// 2 response bytes sent, 3 queued status, 4 and 5 queued RESET_STREAM and
+// STOP_SENDING codes plus one, 6 one while input waits for the handler,
+// 7 one while an abandoned permit is still due, 8 one while a permit is
+// held, 9 the next frame relative to the stream until HEADERS arrives and
+// then the offset after it, and from 10 on the words of hqFeed.
+// Every frame for the peer waits in its lane until there is credit and a
+// free retransmission slot, so no stream can hold up another.
+fn hqLane() -> u64 { return 10 + hqFeedWords() }
+
+// Only the connection's event loop needs its keys. A handler gets a copy of
+// this process and runs application code, and this process waits for its
+// handlers after the connection has ended. Neither may still hold them.
+fn hqErase(mut io: u64[], mut state: u8[], mut key: u8[], mut rx: u8[]) {
+    quic.forget(mut io)
+    tls.wipe(mut state)
+    for i in 0..key.len { key[i] = 0 }
+    for i in 0..rx.len { rx[i] = 0 }
+}
+
+// Word 4 of a request slot is the exit channel. The handler closes its
+// response socket long before it ends, or loses it when the peer cancels.
+// The connection waits for a process only once this channel is readable.
+fn hqLaunch(s: u64, id: u64, lanes: u64[], mut io: u64[], mut state: u8[], mut key: u8[], mut rx: u8[],
+    handle: fn(string) -> Result) -> bool {
     pair = bytes(8)
     if linuxsys.osSocketPair(mut pair) != 0 { return false }
     local = sock.unpack(pair, 0) & 4294967295
     remote = sock.unpack(pair, 0) >> 32
+    if linuxsys.osSocketPair(mut pair) != 0 {
+        sock.close(local)
+        sock.close(remote)
+        return false
+    }
+    watch = sock.unpack(pair, 0) & 4294967295
+    leave = sock.unpack(pair, 0) >> 32
     parent = linuxsys.osPid()
     pid = linuxsys.osFork()
     if pid == 0 {
+        hqErase(mut io, mut state, mut key, mut rx)
         sock.close(local)
+        sock.close(watch)
         sock.close(hqReplyFD(s))
         if !hsChildSetup(s, id, parent) { sock.quit(1) }
-        for j in 0..workers.len {
-            if workers[j] != 0 && workers[j] != ~0 { sock.close(slotGet(workers[j], 0)) }
+        for j in 0..lanes.len / hqLane() {
+            other = lanes[j * hqLane() + 1]
+            if other != 0 && other != id && slotGet(other, 3) != 0 {
+                sock.close(slotGet(other, 0))
+                sock.close(slotGet(other, 4))
+            }
         }
         slotSet(id, 0, remote)
         slotSet(id, 3, sock.now() + slotGet(s, 7))
+        slotSet(id, 4, 0)
+        slotSet(id, 19, 0)
+        slotSet(id, 27, 0)
         slotPut(s, 15, text(remote))
         request = "hr:" + text(id)
         result = handle(request)
         if slotGet(id, 9) == 0 { fallback = respond(request, 500, "", "") }
+        flags = bytes(1)
+        flags[0] = slotGet(s, 28)
+        sock.kWrite(leave, flags, 0, 1)
         sock.close(remote)
         sock.quit(0)
         return false
     }
     sock.close(remote)
+    sock.close(leave)
     if pid > 2147483647 {
         sock.close(local)
+        sock.close(watch)
         return false
     }
     slotSet(id, 0, local)
     slotSet(id, 3, pid)
+    slotSet(id, 4, watch)
     hsCount(s, 13)
     return true
 }
 
-fn hqCollect(s: u64, id: u64, cancel: bool) {
-    sock.close(slotGet(id, 0))
+// Take back what an ended lane still holds. The permit returns with the
+// slot, after the process is gone, so slow handlers stay within the limit.
+fn hqRelease(s: u64, j: u64, mut lanes: u64[]) {
+    at = j * hqLane()
+    if lanes[at + 7] != 0 {
+        grant = hqPermit(s, j)
+        if grant != 0 { lanes[at + 7] = 0 }
+        if grant == 1 { hqNotify(s, 2) }
+    }
+    id = lanes[at + 1]
+    if id == 0 || lanes[at] != 3 { return }
     pid = slotGet(id, 3)
-    if cancel { linuxsys.osKill(pid, 9) }
-    status = bytes(4)
-    n = linuxsys.osWait(pid, mut status)
-    while n == 0 - 4 { n = linuxsys.osWait(pid, mut status) }
-    slotSet(s, 13, slotGet(s, 13) - 1)
-    hqNotify(s, 2)
+    if pid != 0 {
+        watch = slotGet(id, 4)
+        if sock.kWait(watch, 0, 0) != 1 { return }
+        flags = bytes(1)
+        if sock.kRead(watch, mut flags, 0, 1) == 1 { slotSet(s, 28, slotGet(s, 28) | flags[0]) }
+        sock.close(watch)
+        status = bytes(4)
+        n = linuxsys.osWait(pid, mut status)
+        while n == 0 - 4 { n = linuxsys.osWait(pid, mut status) }
+        slotSet(s, 13, slotGet(s, 13) - 1)
+    }
+    if lanes[at + 8] != 0 { hqNotify(s, 2) }
+    lanes[at + 8] = 0
+    lanes[at + 1] = 0
     slotFree(id)
+}
+
+// End one lane. A running handler loses its socket but may finish, since
+// it can be completing work shared with another request. Unless the size
+// of the upload is known by now, ask the peer to stop sending it.
+fn hqSettle(s: u64, j: u64, mut lanes: u64[], known: bool) {
+    at = j * hqLane()
+    lanes[at] = 3
+    lanes[at + 6] = 0
+    if !known { lanes[at + 5] = 257 } // H3_NO_ERROR
+    if slotGet(s, 31) == j + 1 { lanes[at + 7] = 1 }
+    id = lanes[at + 1]
+    if id != 0 {
+        sock.close(slotGet(id, 0))
+        slotSet(id, 0, sock.error())
+        slotPut(id, 2, "")
+        slotPut(id, 10, "")
+    }
+}
+
+// Refuse one request. A response that has already begun cannot carry a
+// status, so its stream ends with H3_MESSAGE_ERROR instead.
+fn hqRefuse(s: u64, j: u64, mut lanes: u64[], status: u64, known: bool) {
+    at = j * hqLane()
+    id = lanes[at + 1]
+    if id != 0 && slotGet(id, 9) != 0 { lanes[at + 4] = 271 }
+    else { lanes[at + 3] = status }
+    hqSettle(s, j, mut lanes, known)
 }
 
 // A preflight reply uses the same stream offsets as the final response.
@@ -95,7 +188,7 @@ fn hqStatus(fd: u64, mut io: u64[], ids: u8[], key: u8[], stream: u64, code: u64
     used = h2.decimalField(mut flat, 0, ":status", code)
     if code != 100 { used = h2.decimalField(mut flat, used, "content-length", 0) }
     size = h3.headers_write(flat, used, mut encoded)
-    if size == 0 || size > io[14] || size > io[3200 + stream] { return 0 }
+    if size == 0 || size > io[14] || size + offset > io[3200 + stream] { return 0 }
     packet[0] = 14
     if code != 100 { packet[0] = 15 }
     packet[1] = stream * 4
@@ -108,8 +201,11 @@ fn hqStatus(fd: u64, mut io: u64[], ids: u8[], key: u8[], stream: u64, code: u64
     return size
 }
 
-fn hqPreflight(s: u64, fields: u8[], used: u64, finished: bool) -> u64 {
+// Decide on a decoded header once. Return 1 for a request that can run,
+// 100 if it also expects an interim response, or the status to refuse it.
+fn hqPrepare(s: u64, fields: u8[], used: u64, end: u64, finished: bool, mut lanes: u64[], at: u64) -> u64 {
     i = 0
+    cost = 0
     while i < used {
         name = fields[i]
         value = i + name + 3
@@ -119,62 +215,166 @@ fn hqPreflight(s: u64, fields: u8[], used: u64, finished: bool) -> u64 {
         if h2.matches(fields, i + 1, name, "expect") && !h2.folded(fields, value, length, "100-continue") {
             return 417
         }
+        cost = cost + name + length + 32
         i = value + length
     }
+    if cost > 8192 { return 431 }
     req = h2.requestWithin(fields, used, "https", slotGet(s, 4))
-    if req.methodLen == 0 { return 400 }
+    status = array(1)
+    id = hhRequest(s, req, fields, used, slotText(s, 3), mut status)
+    if id == 0 { return status[0] }
+    slotSet(id, 0, sock.error())
+    leaf = slotBlob(s, 4)
+    slotSave(id, 8, leaf)
+    if slotGet(s, 3) != 0 { slotSet(id, 12, 0) }
+    lanes[at] = 1
+    lanes[at + 1] = id
+    lanes[at + 9] = end
+    lanes[at + 10] = req.declared
+    lanes[at + 11] = slotGet(s, 4)
+    lanes[at + 12] = end
     if req.expect && !finished && req.declared != 0 { return 100 }
     return 1
 }
 
-// Zero means the stream needs more bytes. All-ones means invalid input.
-fn hqStart(s: u64, data: u8[], base: u64, n: u64, finished: bool, workers: u64[],
-    fields: u8[], used: u64, headerEnd: u64, handle: fn(string) -> Result) -> u64 {
-    if !finished && slotGet(s, 3) == 0 { return 0 }
-    req = h2.requestWithin(fields, used, "https", slotGet(s, 4))
-    if req.methodLen == 0 { return ~0 }
-    size = 0
-    body = heap(n)
-    if slotGet(s, 3) == 0 {
-        section = heap(n)
-        if !linuxsys.copy(mut section, 0, data, base, n) { return ~0 }
-        size = quic.payload(section, n, headerEnd - base, req.declared, mut body)
-        if size == ~0 { return ~0 }
+// Check a trailer section, which is not part of the request that handlers
+// see. Return 0 to wait, 1 to continue, or a status or connection error.
+fn hqTrailers(s: u64, data: u8[], stop: u64, finished: bool, j: u64, mut lanes: u64[],
+    mut decoder: u8[], mut fields: u8[]) -> u64 {
+    at = j * hqLane()
+    id = lanes[at + 1]
+    start = lanes[at + 12]
+    head = h3.readSection(mut decoder, j, data, start, stop, mut fields)
+    if head.end == ~0 { return head.error }
+    if head.end == start {
+        if finished && !head.blocked { return 262 }
+        return 0
     }
-    grant = hqPermit(s, base)
-    if grant == 0 { return 0 }
-    if grant != 1 { return ~0 - 1 }
-    id = hhRequest(s, req, fields, body, size, slotText(s, 3))
-    if id == 0 {
-        hqNotify(s, 2)
-        return ~0 - 1
+    if head.size != 0 {
+        status = hhFields(s, id, fields, head.size, true, "https")
+        slotPut(id, 4, "")
+        if status != 0 { return status }
     }
-    leaf = slotBlob(s, 4)
-    slotSave(id, 8, leaf)
-    slotSet(id, 14, headerEnd)
-    slotSet(id, 15, req.declared)
-    slotSet(id, 16, slotGet(s, 4))
-    slotSet(id, 19, 0)
-    slotSet(id, 27, 0)
-    if slotGet(s, 3) != 0 { slotSet(id, 12, 0) }
-    if !hqLaunch(s, id, workers, handle) {
-        slotFree(id)
-        hqNotify(s, 2)
-        return ~0 - 1
-    }
-    return id
+    lanes[at + 12] = head.end
+    lanes[at + 18] = 1
+    return 1
 }
 
-fn hqDeliver(id: u64, data: u8[], end: u64, finished: bool) -> bool {
-    if slotGet(id, 21) == 0 || slotGet(id, 27) == 1 { return true }
-    state = array(8)
-    for k in 0..8 { state[k] = slotGet(id, 15 + k) }
-    state[6] = 0
-    if !hqFeed(slotGet(id, 0), data, slotGet(id, 14), end, finished, mut state) { return false }
-    for k in 2..6 { slotSet(id, 15 + k, state[k]) }
-    slotSet(id, 22, state[7])
-    slotSet(id, 27, state[6])
-    return true
+// Read what one stream has received. Return an HTTP/3 error only for a
+// fault of the connection. Everything else concerns this lane alone.
+fn hqInput(s: u64, data: u8[], width: u64, progress: u64[], j: u64, mut lanes: u64[],
+    mut decoder: u8[], mut fields: u8[]) -> u64 {
+    at = j * hqLane()
+    if lanes[at] == 3 { return 0 }
+    streams = lanes.len / hqLane()
+    word = 10 + 3 * j
+    start = j * width
+    stop = start + progress[word + 1]
+    known = progress[word] != 0
+    reset = progress[quic.resetWord(streams, j)]
+    finished = reset == 0 && progress[word] == progress[word + 1] + 1
+    halt = progress[quic.stopWord(streams, j)]
+    if halt != 0 || (reset != 0 && lanes[at] < 2) {
+        // Neither side can use this response. Repeat the peer's code, or
+        // report a request that it left incomplete (H3_REQUEST_INCOMPLETE).
+        lanes[at + 3] = 0
+        lanes[at + 4] = 270
+        if halt != 0 { lanes[at + 4] = halt }
+        if !finished { h3.abandonSections(mut decoder, j) }
+        hqSettle(s, j, mut lanes, known)
+        return 0
+    }
+    if lanes[at] == 0 {
+        pos = h3.skipUnknown(data, start + lanes[at + 9], stop)
+        lanes[at + 9] = pos - start
+        if pos >= stop {
+            if !finished { return 0 }
+            if pos > stop { return 262 } // H3_FRAME_ERROR
+            lanes[at + 4] = 270
+            hqSettle(s, j, mut lanes, known)
+            return 0
+        }
+        head = h3.readSection(mut decoder, j, data, pos, stop, mut fields)
+        if head.blocked { return 0 }
+        if head.end == pos {
+            if finished { return 262 }
+            return 0
+        }
+        code = 400
+        if head.end == ~0 {
+            code = head.error
+            if code != 400 && code != 431 { return code }
+            h3.abandonSections(mut decoder, j)
+        } else if head.size != 0 { code = hqPrepare(s, fields, head.size, head.end, finished, mut lanes, at) }
+        if code >= 400 {
+            hqRefuse(s, j, mut lanes, code, known)
+            return 0
+        }
+        if code == 100 { lanes[at + 3] = 100 }
+    }
+    id = lanes[at + 1]
+    fd = sock.error()
+    if slotGet(id, 21) != 0 {
+        if lanes[at] != 2 { return 0 }
+        fd = slotGet(id, 0)
+    }
+    if lanes[at + 20] != 0 { return 0 }
+    if reset != 0 {
+        // The handler sees a truncated upload and can still answer.
+        linuxsys.osShutdown(fd, 1)
+        h3.abandonSections(mut decoder, j)
+        lanes[at + 6] = 0
+        lanes[at + 20] = 1
+        return 0
+    }
+    code = 4
+    while code == 4 {
+        code = hqFeed(fd, data, stop, finished, mut lanes, at + 10)
+        if code == 4 {
+            code = hqTrailers(s, data, stop, finished, j, mut lanes, mut decoder, mut fields)
+            if code == 1 { code = 4 }
+        }
+    }
+    lanes[at + 6] = 0
+    if code == 1 { lanes[at + 6] = 1 }
+    if code == 2 { lanes[at + 20] = 1 }
+    if code == 261 || code == 262 || code == 512 || code == 258 { return code }
+    if code >= 400 {
+        if !finished { h3.abandonSections(mut decoder, j) }
+        hqRefuse(s, j, mut lanes, code, known)
+    }
+    return 0
+}
+
+// Ask for one permit when a request is ready to run. Nothing is copied or
+// started before it arrives, and a request that cannot run never asks.
+fn hqStart(s: u64, data: u8[], width: u64, known: bool, j: u64, mut lanes: u64[],
+    mut io: u64[], mut state: u8[], mut key: u8[], mut rx: u8[], handle: fn(string) -> Result) -> bool {
+    at = j * hqLane()
+    id = lanes[at + 1]
+    streaming = slotGet(id, 21) != 0
+    if lanes[at] != 1 || (!streaming && lanes[at + 19] == 0) { return false }
+    grant = hqPermit(s, j)
+    if grant == 0 { return false }
+    if grant == 1 {
+        lanes[at + 8] = 1
+        ready = true
+        if !streaming {
+            body = heap(lanes[at + 13])
+            ready = hqGather(data, lanes[at + 9], lanes[at + 12], mut body)
+            slotSave(id, 2, body)
+        }
+        if ready && hqLaunch(s, id, lanes, mut io, mut state, mut key, mut rx, handle) {
+            // The upload can be complete already. Feed it without waiting
+            // for another datagram.
+            lanes[at] = 2
+            if streaming { lanes[at + 6] = 1 }
+            slotPut(id, 2, "")
+            return true
+        }
+    }
+    hqRefuse(s, j, mut lanes, 503, known)
+    return false
 }
 
 // A record is not discarded until its last byte has entered the bounded
@@ -211,15 +411,16 @@ fn hqCanSend(io: u64[]) -> bool {
 }
 
 // Return 0 when blocked, 1 for progress, 2 for FIN and 3 for error.
-fn hqTransmit(s: u64, id: u64, stream: u64, fd: u64, mut io: u64[], ids: u8[], key: u8[],
-    mut encoder: u8[]) -> u64 {
+fn hqTransmit(s: u64, stream: u64, fd: u64, mut io: u64[], ids: u8[], key: u8[],
+    mut lanes: u64[], mut encoder: u8[]) -> u64 {
     if !hqCanSend(io) { return 0 }
+    id = lanes[stream * hqLane() + 1]
     if slotGet(id, 23) == 0 && !hqRecord(s, id, stream, fd, mut io, ids, key, mut encoder) { return 3 }
     if slotGet(id, 23) == 0 || !hqCanSend(io) { return 0 }
     packet = bytes(1100)
     data = slotBlob(id, 10)
     at = slotGet(id, 24)
-    sent = slotGet(id, 26)
+    sent = lanes[stream * hqLane() + 2]
     take = data.len - at
     if take > 1050 { take = 1050 }
     if take != 0 {
@@ -236,14 +437,48 @@ fn hqTransmit(s: u64, id: u64, stream: u64, fd: u64, mut io: u64[], ids: u8[], k
         !quic.transmit(fd, mut io, ids, 2, key, packet, i + take) { return 3 }
     io[14] = io[14] - take
     io[30] = io[30] + take
-    slotSet(id, 26, sent + take)
+    lanes[stream * hqLane() + 2] = sent + take
     slotSet(id, 24, at + take)
     if packet[0] == 15 { return 2 }
     if at + take == data.len { slotSet(id, 23, 0) }
     return 1
 }
 
-fn hqWait(s: u64, fd: u64, workers: u64[]) {
+// Send one frame for a lane, in order: a status, the end of the stream, a
+// request to stop the upload, or a part of the response. Return whether
+// that made progress.
+fn hqSend(s: u64, j: u64, known: bool, fd: u64, mut io: u64[], ids: u8[], key: u8[],
+    mut lanes: u64[], mut encoder: u8[]) -> bool {
+    at = j * hqLane()
+    if lanes[at + 3] + lanes[at + 4] + lanes[at + 5] != 0 {
+        if !hqCanSend(io) { return false }
+        if lanes[at + 3] != 0 {
+            size = hqStatus(fd, mut io, ids, key, j, lanes[at + 3], lanes[at + 2])
+            if size == 0 { return false }
+            lanes[at + 2] = lanes[at + 2] + size
+            lanes[at + 3] = 0
+        } else if lanes[at + 4] != 0 {
+            quic.resetStream(fd, mut io, ids, key, j * 4, lanes[at + 4] - 1, lanes[at + 2])
+            lanes[at + 4] = 0
+        } else {
+            quic.stopSending(fd, mut io, ids, key, j * 4, lanes[at + 5] - 1)
+            lanes[at + 5] = 0
+        }
+        return true
+    }
+    if lanes[at] != 2 { return false }
+    code = hqTransmit(s, j, fd, mut io, ids, key, mut lanes, mut encoder)
+    if code == 0 { return false }
+    // Never send FIN for a body that the handler did not complete. Name
+    // the interruption instead (H3_INTERNAL_ERROR).
+    if code == 3 { lanes[at + 4] = 259 }
+    if code != 1 { hqSettle(s, j, mut lanes, known) }
+    return true
+}
+
+// A socket is polled only while this process can act on it. Otherwise a
+// ready descriptor would turn the wait for an ACK into a busy loop.
+fn hqWait(s: u64, fd: u64, io: u64[], lanes: u64[]) {
     poll = bytes(144)
     hsPollEntry(mut poll, 0, fd)
     count = 1
@@ -251,10 +486,22 @@ fn hqWait(s: u64, fd: u64, workers: u64[]) {
         hsPollEntry(mut poll, 1, hqReplyFD(s))
         count = 2
     }
-    for i in 0..workers.len {
-        id = workers[i]
-        if id != 0 && id != ~0 && slotGet(id, 23) == 0 {
-            hsPollEntry(mut poll, count, slotGet(id, 0))
+    sendable = hqCanSend(io)
+    for j in 0..lanes.len / hqLane() {
+        at = j * hqLane()
+        id = lanes[at + 1]
+        events = 0
+        target = 0
+        if id != 0 && lanes[at] == 2 {
+            target = slotGet(id, 0)
+            if sendable && slotGet(id, 23) == 0 && lanes[at + 3] == 0 { events = 1 }
+            if lanes[at + 6] != 0 { events = events + 4 }
+        } else if id != 0 && lanes[at] == 3 && slotGet(id, 3) != 0 {
+            target = slotGet(id, 4)
+            events = 1
+        }
+        if events != 0 {
+            sock.pack(mut poll, count * 8, target + events * 4294967296, 8)
             count = count + 1
         }
     }
@@ -263,158 +510,134 @@ fn hqWait(s: u64, fd: u64, workers: u64[]) {
     linuxsys.osPollMany(mut poll, count, mut timeout)
 }
 
-fn hqDrive(s: u64, fd: u64, mut io: u64[], mut ids: u8[], mut datagram: u8[], state: u8[],
-    key: u8[], handle: fn(string) -> Result) -> u64 {
+fn hqDrive(s: u64, fd: u64, mut io: u64[], mut ids: u8[], mut datagram: u8[], mut state: u8[],
+    mut key: u8[], handle: fn(string) -> Result) -> u64 {
     rx = bytes(44)
-    if !quic.keys(state, io, ids, 2, false, mut rx) { return 0 }
     streams = io[31]
-    if streams == 0 || streams > 16 { return 0 }
-    workers = array(streams)
-    positions = array(streams)
+    if streams == 0 || streams > 16 || !quic.keys(state, io, ids, 2, false, mut rx) { return 0 }
+    lanes = array(streams * hqLane())
+    calls = hqLoop(s, fd, mut io, mut ids, mut datagram, mut state, mut key, mut rx, mut lanes, handle)
+    hqErase(mut io, mut state, mut key, mut rx)
+    return hqEnd(s, mut lanes, calls)
+}
+
+fn hqLoop(s: u64, fd: u64, mut io: u64[], mut ids: u8[], mut datagram: u8[], mut state: u8[],
+    mut key: u8[], mut rx: u8[], mut lanes: u64[], handle: fn(string) -> Result) -> u64 {
+    streams = io[31]
+    width = io[27]
     decoder = heap(quic.tableSize())
     encoder = heap(quic.tableSize())
-    heads = heap(8192 * streams)
-    sizes = array(streams)
-    ends = array(streams)
     fields = heap(8192)
-    progress = array(10 + 3 * streams)
-    data = heap(io[27] * streams + quic.controlBytes())
-    seen = heap(data.len)
+    progress = array(quic.progressWords(streams))
+    data = heap(width * streams + quic.controlBytes())
+    seen = heap(quic.mapBytes())
     payload = bytes(1350)
     ack = bytes(12)
     ack[0] = 2
     calls = 0
-    active = 0
+    next = 0
     stopped = false
     idle = 0
-    while !stopped && sock.now() < io[2] {
+    // Leave time to announce the end before the connection deadline.
+    while !stopped && sock.now() + 50 < io[2] {
         n = quic.ingest(fd, state, mut io, mut ids, 2, rx, key, mut datagram, mut payload,
             mut data, mut seen, mut progress)
         changed = n != ~0
         if changed {
-            if n == 0 { return hqEnd(s, workers, calls) }
+            if n == 0 || io[21] != 0 { return calls }
             if io[3437] != 0 {
                 peer = heap(io[3216])
                 if quic.peerChanged(mut io, mut peer) { slotPut(s, 3, hsPeerName(peer)) }
             }
-            if io[21] != 0 { return hqEnd(s, workers, calls) }
             if progress[9] != 0 {
-                width = h3.varint_write(io[19], mut ack, 1)
-                for k in 0..3 { ack[width + 1 + k] = 0 }
-                if !quic.transmit(fd, mut io, ids, 2, key, ack, width + 4) { return hqEnd(s, workers, calls) }
+                size = h3.varint_write(io[19], mut ack, 1)
+                for k in 0..3 { ack[size + 1 + k] = 0 }
+                if !quic.transmit(fd, mut io, ids, 2, key, ack, size + 4) { return calls }
+            }
+            control = quic.controls(data, progress, true, mut decoder, mut encoder, mut io)
+            if control > 1 {
+                quic.h3Error(fd, mut io, ids, key, control)
+                return calls
             }
         }
-        control = quic.controls(data, progress, true, mut decoder, mut encoder, mut io)
-        if control > 1 {
-            if control >= 256 { quic.h3Error(fd, mut io, ids, key, control) }
-            return hqEnd(s, workers, calls)
-        }
-        // Process each completed section once. A blocked request keeps its
-        // compressed bytes in the original bounded reassembly window. All
-        // other streams continue independently. Preserve the decoded head
-        // before ACKing so that later table eviction cannot change it.
+        // Read each section and body once. A blocked request keeps its
+        // compressed bytes in the original bounded reassembly window, and
+        // all other streams continue independently.
         for j in 0..streams {
-            at = 10 + j * 3
-            length = progress[at + 1]
-            if workers[j] == 0 && length != 0 && sizes[j] == 0 {
-                base = j * io[27]
-                head = h3.readSection(mut decoder, j, data, base, base + length, mut fields)
-                if head.end == ~0 {
-                    quic.h3Error(fd, mut io, ids, key, 512)
-                    return hqEnd(s, workers, calls)
-                }
-                if head.size != 0 {
-                    if !linuxsys.copy(mut heads, j * 8192, fields, 0, head.size) { return hqEnd(s, workers, calls) }
-                    sizes[j] = head.size
-                    ends[j] = head.end
-                } else if !head.blocked && progress[at] == length + 1 {
-                    if hqStatus(fd, mut io, ids, key, j, 400, 0) == 0 { return hqEnd(s, workers, calls) }
-                    workers[j] = ~0
-                    idle = sock.now() + 200
+            if changed || lanes[j * hqLane() + 6] != 0 {
+                code = hqInput(s, data, width, progress, j, mut lanes, mut decoder, mut fields)
+                if code != 0 {
+                    quic.h3Error(fd, mut io, ids, key, code)
+                    return calls
                 }
             }
         }
-        if !quic.flushDecoder(fd, mut io, ids, key, mut decoder) { return hqEnd(s, workers, calls) }
+        if !quic.flushDecoder(fd, mut io, ids, key, mut decoder) { return calls }
+        open = false
+        ended = 0
         for j in 0..streams {
-            base = j * io[27]
-            at = 10 + j * 3
-            length = progress[at + 1]
-            finished = progress[at] == length + 1
-            id = workers[j]
-            // The peer can send a request before its SETTINGS. Until then
-            // the response encoder uses the default zero capacity.
-            if id == 0 && sizes[j] != 0 {
-                if !linuxsys.copy(mut fields, 0, heads, j * 8192, sizes[j]) { return hqEnd(s, workers, calls) }
-                if positions[j] == 0 {
-                    code = hqPreflight(s, fields, sizes[j], finished)
-                    if code >= 100 {
-                        offset = hqStatus(fd, mut io, ids, key, j, code, 0)
-                        if offset == 0 { return hqEnd(s, workers, calls) }
-                        positions[j] = offset
-                        if code >= 400 {
-                            workers[j] = ~0
-                            id = ~0
-                        }
-                    }
-                }
-                if id == 0 { id = hqStart(s, data, base, length, finished, workers, fields, sizes[j], ends[j], handle) }
-                if id == ~0 - 1 {
-                    hqStatus(fd, mut io, ids, key, j, 503, positions[j])
-                    workers[j] = ~0
-                    id = ~0
-                }
-                if id == ~0 { idle = sock.now() + 200 }
-                else if id != 0 {
-                    workers[j] = id
-                    slotSet(id, 26, positions[j])
-                    calls = calls + 1
-                    active = active + 1
-                    // The grant may arrive after all upload bytes. Feed
-                    // the buffered prefix even if no new datagram arrived.
-                    changed = true
-                }
+            at = j * hqLane()
+            word = 10 + 3 * j
+            known = progress[word] != 0
+            if hqStart(s, data, width, known, j, mut lanes, mut io, mut state, mut key, mut rx, handle) {
+                calls = calls + 1
+                changed = true
             }
-            if id != 0 && id != ~0 {
-                if changed && !hqDeliver(id, data, base + length, finished) { stopped = true }
-                code = hqTransmit(s, id, j, fd, mut io, ids, key, mut encoder)
-                if code == 3 {
-                    // Terminate an interrupted response explicitly. Never
-                    // send FIN for a body the handler did not complete.
-                    reset = bytes(12)
-                    reset[0] = 4
-                    reset[1] = j * 4
-                    reset[2] = 65
-                    reset[3] = 2
-                    count = h3.varint_write(slotGet(id, 26), mut reset, 4)
-                    quic.transmit(fd, mut io, ids, 2, key, reset, 4 + count)
-                    workers[j] = ~0
-                    hqCollect(s, id, true)
-                    active = active - 1
-                    idle = sock.now() + 100
-                }
-                if code == 2 {
-                    workers[j] = ~0
-                    hqCollect(s, id, false)
-                    active = active - 1
-                    idle = sock.now() + 100
-                }
-                if code != 0 { changed = true }
-            }
+            if hqSend(s, j, known, fd, mut io, ids, key, mut lanes, mut encoder) { changed = true }
+            hqRelease(s, j, mut lanes)
+            if lanes[at] == 3 {
+                ended = ended + 1
+                if lanes[at + 3] + lanes[at + 4] + lanes[at + 5] != 0 { open = true }
+            } else if known || progress[word + 2] != 0 { open = true }
+            if known || lanes[at] != 0 || progress[word + 2] != 0 { next = j * 4 + 4 }
         }
-        if active == 0 && slotGet(s, 31) == 0 && idle != 0 && idle <= sock.now() {
+        // An unfinished upload keeps the connection, however slow it is.
+        // Once every advertised stream has ended, no request can follow.
+        // Otherwise wait for another one, as on an idle TCP connection.
+        leaving = hqLeaving(s)
+        if open || (ended == 0 && leaving != 3) { idle = 0 }
+        else if idle == 0 { idle = sock.now() }
+        patience = slotGet(s, 9)
+        if ended >= streams || leaving != 0 { patience = 0 }
+        if idle != 0 && sock.now() - idle >= patience {
             pending = false
             for j in 0..16 { if io[32 + j * 150] != 0 { pending = true } }
             if !pending { stopped = true }
         }
-        if !changed && !stopped { hqWait(s, fd, workers) }
+        if !changed && !stopped { hqWait(s, fd, io, lanes) }
     }
-    return hqEnd(s, workers, calls)
+    quic.h3Close(fd, mut io, ids, key, next)
+    return calls
 }
 
-fn hqEnd(s: u64, workers: u64[], calls: u64) -> u64 {
-    streams = workers.len
-    for i in 0..streams {
-        if workers[i] != 0 && workers[i] != ~0 { hqCollect(s, workers[i], true) }
+// The connection is gone, but its handlers may finish. The listener still
+// ends this process, and them, when a shutdown reaches its own deadline.
+fn hqEnd(s: u64, mut lanes: u64[], calls: u64) -> u64 {
+    streams = lanes.len / hqLane()
+    for j in 0..streams { if lanes[j * hqLane()] != 3 { hqSettle(s, j, mut lanes, true) } }
+    timeout = bytes(16)
+    waiting = 1
+    while waiting != 0 {
+        poll = bytes(144)
+        waiting = 0
+        for j in 0..streams {
+            hqRelease(s, j, mut lanes)
+            id = lanes[j * hqLane() + 1]
+            if id != 0 {
+                hsPollEntry(mut poll, waiting, slotGet(id, 4))
+                waiting = waiting + 1
+            }
+        }
+        if waiting != 0 {
+            count = waiting
+            if slotGet(s, 31) != 0 {
+                hsPollEntry(mut poll, count, hqReplyFD(s))
+                count = count + 1
+            }
+            sock.pack(mut timeout, 0, 1, 8)
+            sock.pack(mut timeout, 8, 0, 8)
+            linuxsys.osPollMany(mut poll, count, mut timeout)
+        }
     }
     return calls
 }

@@ -7,7 +7,7 @@ import huff
 // A flattened field is a name length byte, the name, a two-byte big-endian
 // value length and the value. Both functions return the bytes written, or 0
 // for invalid input or a full output buffer. An empty block also writes 0.
-// Huffman strings decode through an 8192-byte stack scratch buffer.
+// decodeTable at the end of this file adds a dynamic table.
 
 struct Prefixed {
     value: u64
@@ -21,7 +21,6 @@ struct Span {
 
 fn decode(input: u8[], n: u64, mut output: u8[]) -> u64 {
     if n > input.len { return 0 }
-    scratch = bytes(8192)
     pos = 0
     out = 0
     seen = false
@@ -52,14 +51,14 @@ fn decode(input: u8[], n: u64, mut output: u8[]) -> u64 {
         } else {
             // Prefixes 01, 0000 and 0001 share the literal layout.
             if index.value == 0 {
-                name = readString(input, n, pos, mut output, out, 1, mut scratch)
+                name = readString(input, n, pos, mut output, out, 1)
                 pos = name.end
                 out = name.out
             } else {
                 out = emitText(mut output, out, 1, staticName(index.value))
             }
             if out == 0 { return 0 }
-            value = readString(input, n, pos, mut output, out, 2, mut scratch)
+            value = readString(input, n, pos, mut output, out, 2)
             if value.end == 0 { return 0 }
             pos = value.end
             out = value.out
@@ -90,19 +89,24 @@ fn readInt(input: u8[], n: u64, pos: u64, bits: u64) -> Prefixed {
     return bad
 }
 
-// A string literal has an H bit and a 7-bit length prefix. Copy its decoded
+// A string literal has an H bit and a 7-bit length prefix. Write its decoded
 // bytes behind a length of width bytes. Zero fields report failure.
-fn readString(input: u8[], n: u64, pos: u64, mut output: u8[], at: u64, width: u64,
-              mut scratch: u8[]) -> Span {
+fn readString(input: u8[], n: u64, pos: u64, mut output: u8[], at: u64, width: u64) -> Span {
     bad = Span(0, 0)
     size = readInt(input, n, pos, 7)
     if size.end == 0 || size.value > n - size.end { return bad }
     stop = size.end + size.value
     out = 0
     if input[pos] >= 128 {
-        count = huff.decode(input, size.end, stop, mut scratch)
-        if count > scratch.len { return bad }
-        out = emit(mut output, at, width, scratch, 0, count)
+        first = lengthPrefix(mut output, at, width, 0)
+        if first == 0 { return bad }
+        limit = output.len
+        most = (1 << (8 * width)) - 1
+        if limit - first > most { limit = first + most }
+        count = huff.decodeAt(input, size.end, stop, mut output, first, limit)
+        if count > most { return bad }
+        lengthPrefix(mut output, at, width, count)
+        out = first + count
     } else {
         out = emit(mut output, at, width, input, size.end, size.value)
     }
@@ -282,4 +286,141 @@ fn staticValue(i: u64) -> string {
     if i == 14 { return "500" }
     if i == 16 { return "gzip, deflate" }
     return ""
+}
+
+// Decode a block that may use a dynamic table of up to 4096 bytes. Table holds
+// the entries left by earlier blocks as flattened fields, newest first. Words
+// 0 and 1 are the table's current size limit and the largest header list to
+// accept. As in RFC 7541 4.1, each field and entry counts its name, value and
+// 32 more bytes. Output needs that list size plus table.len bytes.
+//
+// Return the bytes written. Word 0 then has the new size limit and word 2 the
+// length of the table written to next, or ~0 if the table is unchanged. Return
+// ~0 for an invalid block and ~0 - 1 for a list over the limit. The table is
+// lost in both cases, so the connection cannot continue.
+//
+// Inserting and evicting costs no copying. Every entry is a range in output,
+// where the block's own fields and the earlier entries already are.
+fn decodeTable(input: u8[], n: u64, table: u8[], mut words: u64[], mut next: u8[], mut output: u8[]) -> u64 {
+    if n > input.len || words.len < 3 || next.len < 4096 || table.len > output.len ||
+        words[1] > output.len - table.len { return ~0 }
+    stop = output.len - table.len
+    for i in 0..table.len { output[stop + i] = table[i] }
+    // A ring of entry offsets and flattened sizes. Head is the newest entry.
+    // Entries cost at least 32 bytes, so at most 128 of them are live.
+    ring = array(256)
+    head = 127
+    count = 0
+    held = 0
+    at = 0
+    while at < table.len {
+        end = entryEnd(table, at)
+        if end == 0 || count == 128 { return ~0 }
+        ring[127 - count] = stop + at
+        ring[255 - count] = end - at
+        held = held + end - at + 29
+        count = count + 1
+        at = end
+    }
+    pos = 0
+    out = 0
+    list = 0
+    updates = 0
+    changed = false
+    while pos < n {
+        bits = 4
+        if input[pos] >= 128 { bits = 7 }
+        else if input[pos] >= 64 { bits = 6 }
+        else if input[pos] >= 32 { bits = 5 }
+        index = readInt(input, n, pos, bits)
+        if index.end == 0 { return ~0 }
+        pos = index.end
+        first = out
+        if bits == 5 {
+            // Up to two updates may precede the fields. The second raises
+            // the limit again after the first one evicted entries.
+            if out != 0 || index.value > 4096 || updates == 2 { return ~0 }
+            if updates == 1 && index.value < words[0] { return ~0 }
+            words[0] = index.value
+            updates = updates + 1
+        } else if index.value > 61 {
+            older = index.value - 62
+            if older >= count { return ~0 }
+            place = (head - older) & 127
+            from = ring[place]
+            size = ring[128 + place]
+            if bits != 7 { size = output[from] + 1 }
+            if size > stop - out { return ~0 - 1 }
+            for i in 0..size { output[out + i] = output[from + i] }
+            out = out + size
+        } else if index.value != 0 {
+            out = emitText(mut output, out, 1, staticName(index.value))
+            if out != 0 && bits == 7 { out = emitText(mut output, out, 2, staticValue(index.value)) }
+            if out == 0 { return ~0 - 1 }
+        } else if bits == 7 { return ~0 }
+        else {
+            name = readString(input, n, pos, mut output, out, 1)
+            if name.end == 0 { return refusal(input, n, pos, stop - out) }
+            pos = name.end
+            out = name.out
+        }
+        if bits == 4 || bits == 6 {
+            value = readString(input, n, pos, mut output, out, 2)
+            if value.end == 0 { return refusal(input, n, pos, output.len - out) }
+            pos = value.end
+            out = value.out
+        }
+        cost = 0
+        if bits != 5 {
+            list = list + out - first + 29
+            if list > words[1] { return ~0 - 1 }
+            if bits == 6 { cost = out - first + 29 }
+        }
+        // Evict the oldest entries to fit the new one or the lower limit. An
+        // entry larger than the table leaves it empty.
+        while count != 0 && held + cost > words[0] {
+            count = count - 1
+            held = held - ring[128 + ((head - count) & 127)] - 29
+            changed = true
+        }
+        if cost != 0 && cost <= words[0] {
+            head = head + 1
+            ring[head & 127] = first
+            ring[128 + (head & 127)] = out - first
+            count = count + 1
+            held = held + cost
+            changed = true
+        }
+    }
+    words[2] = ~0
+    if changed {
+        used = 0
+        for i in 0..count {
+            place = (head - i) & 127
+            from = ring[place]
+            size = ring[128 + place]
+            for k in 0..size { next[used + k] = output[from + k] }
+            used = used + size
+        }
+        words[2] = used
+    }
+    return out
+}
+
+// The end of a flattened field, or 0 if it is incomplete.
+fn entryEnd(table: u8[], at: u64) -> u64 {
+    if at >= table.len { return 0 }
+    start = at + table[at] + 3
+    if start > table.len { return 0 }
+    end = start + table[start - 2] * 256 + table[start - 1]
+    if end > table.len { return 0 }
+    return end
+}
+
+// Tell a string that is only too long for the header list from an invalid
+// one. The shortest Huffman codes turn five bits into a byte.
+fn refusal(input: u8[], n: u64, pos: u64, room: u64) -> u64 {
+    size = readInt(input, n, pos, 7)
+    if size.end != 0 && size.value <= n - size.end && size.value * 8 / 5 + 2 > room { return ~0 - 1 }
+    return ~0
 }

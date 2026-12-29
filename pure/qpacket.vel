@@ -50,6 +50,8 @@ fn keys(secret: u8[], mut out: u8[]) -> bool {
     if !hkdf.label(secret, "quic hp", empty, 0, mut part, 16) { return false }
     for i in 0..16 { staged[28 + i] = part[i] }
     for i in 0..44 { out[i] = staged[i] }
+    hkdf.wipe(mut part)
+    hkdf.wipe(mut staged)
     return true
 }
 
@@ -80,7 +82,9 @@ fn seal(material: u8[], pn: u64, header: u8[], hn: u64, payload: u8[], n: u64, m
     nonceFor(material, pn, mut nonce)
     count = n + 16
     sealed = heap(count)
-    if !gcm.seal(key, nonce, header, hn, payload, n, mut sealed) { return 0 }
+    ok = gcm.seal(key, nonce, header, hn, payload, n, mut sealed)
+    hkdf.wipe(mut key)
+    if !ok { return 0 }
 
     // The sample starts four bytes after the packet number field, which
     // is sealed[4 - pnLen] once the header is placed in front.
@@ -171,7 +175,10 @@ fn unprotect(material: u8[], expected: u64, input: u8[], n: u64, pnOffset: u64, 
     body = heap(sealedLen)
     for i in 0..sealedLen { body[i] = input[hn + i] }
     plaintext = heap(size)
-    if !gcm.open(key, nonce, head, hn, body, sealedLen, mut plaintext) { return 0 }
+    ok = gcm.open(key, nonce, head, hn, body, sealedLen, mut plaintext)
+    hkdf.wipe(mut key)
+    hkdf.wipe(mut selected)
+    if !ok { return 0 }
     for i in 0..size { out[i] = plaintext[i] }
     info[0] = full
     info[1] = hn
@@ -224,7 +231,10 @@ fn protectionMask(material: u8[], packet: u8[], at: u64, mut mask: u8[]) -> bool
     if !aes.expand(hp, mut schedule) { return false }
     sample = bytes(16)
     for i in 0..16 { sample[i] = packet[at + i] }
-    return aes.block(schedule, sample, mut mask)
+    ok = aes.block(schedule, sample, mut mask)
+    hkdf.wipe(mut hp)
+    hkdf.wipe(mut schedule)
+    return ok
 }
 
 // Decode lowercase hex text into out[0..text.len / 2].

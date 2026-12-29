@@ -90,12 +90,26 @@ fn recover(mut io: u64[], key: u8[]) -> bool {
     return true
 }
 
+// Anyone can forge an ICMP error as easily as a datagram, and the kernel
+// reports it on the connected socket. Before the server's first packet it
+// is the only sign that nothing listens there, so it ends the attempt. Later
+// it counts as a lost packet, which retransmission repairs or gives up on.
+// 101, 111, 112 and 113 are network, port, host down and host unreachable.
+fn unreachable(io: u64[], result: u64) -> bool {
+    cause = 0 - result
+    return io[10] == 0 && io[12] != 0 && (cause == 101 || cause == 111 || cause == 112 || cause == 113)
+}
+
 // Only the local datagram pair carries an address suffix. Standalone
 // servers receive directly from the kernel. Clients retain a connected
 // socket and discard datagrams from unknown server addresses.
 fn read(fd: u64, mut io: u64[], mut datagram: u8[]) -> u64 {
     length = io[3216]
-    if length == 0 { return sock.kRead(descriptor(fd, io), mut datagram, 0, 1351) }
+    if length == 0 {
+        result = linuxsys.osRead(descriptor(fd, io), mut datagram, 0, 1351)
+        if unreachable(io, result) { return sock.error() - 1 }
+        return sock.normalize(result)
+    }
     if io[31] != 0 {
         packet = bytes(1379)
         count = sock.kRead(fd, mut packet, 0, packet.len)
@@ -120,7 +134,14 @@ fn send(fd: u64, io: u64[], packet: u8[], n: u64, path: u64) -> bool {
     now = sock.now()
     if now >= io[2] || n > 1350 || n > packet.len { return false }
     length = io[3216]
-    if length == 0 { return sock.send(descriptor(fd, io), packet, 0, n, io[2] - now) == n }
+    if length == 0 {
+        result = linuxsys.osWrite(descriptor(fd, io), packet, 0, n)
+        // Reporting an earlier error uses up this call without sending.
+        if unreachable(io, result) { result = linuxsys.osWrite(descriptor(fd, io), packet, 0, n) }
+        if result == n || unreachable(io, result) { return true }
+        return sock.normalize(result) == sock.error() - 1 &&
+            sock.send(descriptor(fd, io), packet, 0, n, io[2] - now) == n
+    }
     if io[31] != 0 {
         envelope = bytes(1378)
         if !linuxsys.copy(mut envelope, 0, packet, 0, n) { return false }

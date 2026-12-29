@@ -1,0 +1,114 @@
+// Record limits of an established TLS 1.2 connection, through the real relay
+// process. Zero-key fixtures only, no negotiated connection uses them.
+import tls12
+import gcm
+import sock
+import linuxsys
+
+// One application byte from a peer whose own limit is higher than ours. The
+// salt is zero and the explicit nonce equals the sequence number.
+fn beyond(sequence: u64, value: u64, mut wire: u8[]) -> u64 {
+    key = bytes(16)
+    nonce = bytes(12)
+    aad = bytes(13)
+    plain = [value]
+    sealed = bytes(17)
+    for i in 0..8 {
+        aad[7 - i] = (sequence >> (8 * i)) & 255
+        nonce[11 - i] = aad[7 - i]
+    }
+    aad[8] = 23
+    aad[9] = 3
+    aad[10] = 3
+    aad[12] = 1
+    if !gcm.seal(key, nonce, aad, 13, plain, 1, mut sealed) { fail("late record") }
+    head = [23, 3, 3, 0, 25]
+    for i in 0..5 { wire[i] = head[i] }
+    for i in 0..8 { wire[5 + i] = nonce[4 + i] }
+    for i in 0..17 { wire[13 + i] = sealed[i] }
+    return 30
+}
+
+fn receiveLimit() {
+    rx = bytes(28)
+    wire = bytes(30)
+    body = bytes(25)
+    plain = bytes(16)
+    counts = array(4)
+    counts[1] = 16777215
+    counts[2] = 16777216
+    counts[3] = 1099511627776
+    for i in 0..4 {
+        beyond(counts[i], 60 + i, mut wire)
+        if !linuxsys.copy(mut body, 0, wire, 5, 25) { fail("late body") }
+        sock.pack(mut rx, 20, counts[i], 8)
+        if !tls12.open(mut rx, 23, mut body, 25, mut plain) || plain[0] != 60 + i {
+            fail("authentic record " + text(i))
+        }
+        if !linuxsys.copy(mut body, 0, wire, 5, 25) { fail("late body") }
+        if tls12.open(mut rx, 23, mut body, 25, mut plain) { fail("replayed record") }
+    }
+    tx = bytes(28)
+    sock.pack(mut tx, 20, 16777216, 8)
+    if tls12.seal(mut tx, 23, plain, 1, mut wire) != 0 { fail("sending limit") }
+}
+
+fn readAlert(peer: u64, mut key: u8[], mut plain: u8[]) -> bool {
+    head = bytes(5)
+    body = bytes(64)
+    until = sock.now() + 3000
+    if !tls12.exact(peer, until, mut head, 0, 5) || head[0] != 21 || head[3] != 0 || head[4] != 26 ||
+        !tls12.exact(peer, until, mut body, 0, 26) { return false }
+    return tls12.open(mut key, 21, mut body, 26, mut plain)
+}
+
+// 0 receives across 2^24. 1 runs out of sequence numbers with data left to
+// send, 2 runs out exactly when the application closes.
+fn channel(mode: u64) {
+    pair = bytes(8)
+    if linuxsys.osSocketPair(mut pair) != 0 { fail("test socketpair") }
+    endpoints = sock.unpack(pair, 0)
+    peer = endpoints & 4294967295
+    fd = endpoints >> 32
+    rx = bytes(28)
+    tx = bytes(28)
+    tx[0] = 1
+    sock.pack(mut rx, 20, 16777215, 8)
+    if mode != 0 { sock.pack(mut tx, 20, 16777215, 8) }
+    link = tls12.startRelay(fd, mut rx, mut tx)
+    if link.fd == ~0 { fail("start relay") }
+    wire = bytes(64)
+    plain = bytes(16)
+    if mode == 0 {
+        for i in 0..3 {
+            n = beyond(16777215 + i, 65 + i, mut wire)
+            if sock.send(peer, wire, 0, n, 3000) != n ||
+                sock.read(link.fd, mut plain, 0, 1, 3000) != 1 || plain[0] != 65 + i {
+                fail("relay lost record " + text(i) + " at 2^24")
+            }
+        }
+    }
+    if mode == 1 {
+        plain[0] = 9
+        if sock.send(link.fd, plain, 0, 1, 3000) != 1 { fail("queue data") }
+        // A close_notify here would authenticate a truncated stream.
+        if !readAlert(peer, mut tx, mut plain) || plain[0] != 2 || plain[1] != 80 { fail("fatal alert at the limit") }
+        if sock.read(link.fd, mut plain, 0, 1, 3000) != 0 { fail("application EOF at the limit") }
+    } else {
+        linuxsys.osShutdown(link.fd, 1)
+        if !readAlert(peer, mut tx, mut plain) || plain[0] != 1 || plain[1] != 0 { fail("close_notify") }
+    }
+    sock.close(link.fd)
+    status = bytes(4)
+    if linuxsys.osWait(link.pid, mut status) != link.pid { fail("reap relay") }
+    if (status[1] == 0) != (mode != 1) { fail("relay status") }
+    sock.close(peer)
+    sock.close(fd)
+}
+
+fn main() {
+    receiveLimit()
+    channel(0)
+    channel(1)
+    channel(2)
+}

@@ -128,22 +128,22 @@ fn prf(key: u8[], label: string, context: u8[], mut out: u8[]) -> bool {
     a = bytes(32)
     block = bytes(128)
     digest = bytes(32)
-    if !hkdf.hmac(key, key.len, initial, n, mut a) ||
-        !linuxsys.copy(mut block, 32, initial, 0, n) { return false }
+    ok = hkdf.hmac(key, key.len, initial, n, mut a) &&
+        linuxsys.copy(mut block, 32, initial, 0, n)
     pos = 0
-    while pos < out.len {
-        if !linuxsys.copy(mut block, 0, a, 0, 32) ||
-            !hkdf.hmac(key, key.len, block, 32 + n, mut digest) { return false }
+    while ok && pos < out.len {
         take = out.len - pos
         if take > 32 { take = 32 }
-        if !linuxsys.copy(mut out, pos, digest, 0, take) { return false }
+        ok = linuxsys.copy(mut block, 0, a, 0, 32) &&
+            hkdf.hmac(key, key.len, block, 32 + n, mut digest) &&
+            linuxsys.copy(mut out, pos, digest, 0, take)
         pos = pos + take
-        if pos < out.len && !hkdf.hmac(key, key.len, block, 32, mut a) { return false }
+        if ok && pos < out.len { ok = hkdf.hmac(key, key.len, block, 32, mut a) }
     }
     p256.wipe(mut a)
     p256.wipe(mut digest)
     p256.wipe(mut block)
-    return true
+    return ok
 }
 
 fn derive(secret: u8[], transcript: u8[], used: u64, random: u8[],
@@ -185,10 +185,14 @@ fn header(mut data: u8[], kind: u64, n: u64) {
 // One direction holds an AES key, a four-byte salt and a sequence number.
 // TLS 1.2 carries the explicit eight-byte nonce on the wire. Authenticate
 // the independent implicit record sequence, type, version and clear length.
-fn material(mut traffic: u8[], kind: u64, n: u64, mut key: u8[], mut nonce: u8[], mut aad: u8[]) -> bool {
+// The limit differs per direction. We seal at most 2^24 records under a key,
+// the bound of RFC 8446 section 5.5, because TLS 1.2 cannot change it. That
+// bound binds the sender alone, so a peer's records open until ~0.
+fn material(mut traffic: u8[], limit: u64, kind: u64, n: u64, mut key: u8[], mut nonce: u8[],
+    mut aad: u8[]) -> bool {
     if traffic.len != 28 || n > 16384 { return false }
     sequence = sock.unpack(traffic, 20)
-    if sequence >= 16777216 { return false }
+    if sequence >= limit { return false }
     for i in 0..16 { key[i] = traffic[i] }
     for i in 0..4 { nonce[i] = traffic[16 + i] }
     for i in 0..8 { aad[i] = traffic[27 - i] }
@@ -204,7 +208,7 @@ fn seal(mut traffic: u8[], kind: u64, data: u8[], n: u64, mut wire: u8[]) -> u64
     key = bytes(16)
     nonce = bytes(12)
     aad = bytes(13)
-    if !material(mut traffic, kind, n, mut key, mut nonce, mut aad) { return 0 }
+    if !material(mut traffic, 16777216, kind, n, mut key, mut nonce, mut aad) { return 0 }
     for i in 0..8 { nonce[4 + i] = aad[i] }
     ok = gcm.seal(key, nonce, aad, 13, data, n, mut wire)
     p256.wipe(mut key)
@@ -220,7 +224,7 @@ fn open(mut traffic: u8[], kind: u64, mut body: u8[], n: u64, mut plain: u8[]) -
     key = bytes(16)
     nonce = bytes(12)
     aad = bytes(13)
-    if !material(mut traffic, kind, n - 24, mut key, mut nonce, mut aad) { return false }
+    if !material(mut traffic, ~0, kind, n - 24, mut key, mut nonce, mut aad) { return false }
     for i in 0..8 { nonce[4 + i] = body[i] }
     for i in 0..n - 8 { body[i] = body[i + 8] }
     ok = gcm.open(key, nonce, aad, 13, body, n - 8, mut plain)
@@ -427,7 +431,10 @@ fn clientProof(data: u8[], marks: u64[], issuer: u8[], mut peerDer: u8[]) -> boo
     key = bytes(520)
     ok = false
     if scheme == 1027 {
-        ok = cert.p256Key(leaf, n, mut key) && p256.verify(key, data, proof, signature, sn)
+        // In TLS 1.2 this pair names ECDSA and SHA-256, not a curve (RFC 5246
+        // section 7.4.1.4.1). OpenSSL signs with it using a P-384 key too.
+        if cert.p256Key(leaf, n, mut key) { ok = p256.verify(key, data, proof, signature, sn) }
+        else { ok = p384.publicKey(leaf, n, mut key) && p384.verify(key, data, proof, signature, sn, 1027) }
     } else if scheme == 1283 {
         ok = p384.publicKey(leaf, n, mut key) && p384.verify(key, data, proof, signature, sn, 1283)
     } else if scheme == 2055 {
@@ -511,6 +518,29 @@ fn fatal(fd: u64, code: u64, encrypted: bool, mut tx: u8[]) {
     if n > 0 { sock.send(fd, wire, 0, n, 500) }
 }
 
+// Silence is the application's business. Its own deadlines close the local
+// socket, which ends the relay, and both relays share these bounds for what
+// no deadline above them can see. A peer that leaves a record or a handshake
+// message unfinished for five minutes is gone. The last bound is the longest
+// timeout that any HTTP setting accepts, so it can never cut one short.
+fn abandoned(quiet: u64, partial: bool) -> bool {
+    return quiet > 2147483647 || (partial && quiet > 300000)
+}
+
+// osPoll watches one descriptor. Wait on one side and look at the other after
+// each slice. A connection in use waits for the application, because the
+// kernel buffers far more on the network side. After thirty quiet seconds
+// wake less often and wait for whichever side did not move last.
+fn interval(quiet: u64) -> u64 {
+    if quiet < 30000 { return 4 }
+    return 50
+}
+
+fn pause(fd: u64, local: u64, quiet: u64, peer: bool) {
+    if quiet >= 30000 && peer { sock.kWait(fd, 0, interval(quiet)) }
+    else { sock.kWait(local, 0, interval(quiet)) }
+}
+
 // Each direction retains at most one record under backpressure. Only the
 // relay process owns the running record counters after the handshake.
 fn relayCode(fd: u64, local: u64, mut rx: u8[], mut tx: u8[]) -> u64 {
@@ -528,6 +558,7 @@ fn relayCode(fd: u64, local: u64, mut rx: u8[], mut tx: u8[]) -> u64 {
     closing = false
     idle = sock.now()
     written = idle
+    peer = true
     while true {
         progress = false
         if sent == total {
@@ -535,6 +566,13 @@ fn relayCode(fd: u64, local: u64, mut rx: u8[], mut tx: u8[]) -> u64 {
             if n != ~0 - 1 {
                 if n > 16384 { return 1 }
                 sent = 0
+                if n != 0 && sock.unpack(tx, 20) >= 16777215 {
+                    // TLS 1.2 has no key update. Spend the last record on a
+                    // fatal alert. close_notify would authenticate the end of
+                    // a response that is cut short here.
+                    fatal(fd, 80, true, mut tx)
+                    return 1
+                }
                 if n == 0 {
                     payload[0] = 1
                     payload[1] = 0
@@ -553,6 +591,7 @@ fn relayCode(fd: u64, local: u64, mut rx: u8[], mut tx: u8[]) -> u64 {
                 if n == 0 || n > total - sent { return 1 }
                 sent = sent + n
                 progress = true
+                peer = true
                 written = sock.now()
             }
             if closing && sent == total {
@@ -567,6 +606,7 @@ fn relayCode(fd: u64, local: u64, mut rx: u8[], mut tx: u8[]) -> u64 {
                     if n == 0 || n > end - first { return 1 }
                     first = first + n
                     progress = true
+                    peer = false
                 }
             } else if used < 5 {
                 n = sock.kRead(fd, mut head, used, 5 - used)
@@ -620,13 +660,73 @@ fn relayCode(fd: u64, local: u64, mut rx: u8[], mut tx: u8[]) -> u64 {
         if sent < total && now - written > 10000 { return 1 }
         if progress { idle = now }
         else {
-            if now - idle > 30000 { return 1 }
+            if abandoned(now - idle, used != 0) {
+                if sent == total { fatal(fd, 80, true, mut tx) }
+                return 1
+            }
             if sent < total { sock.kWait(fd, 1, 4) }
-            else if first < end { sock.kWait(local, 1, 4) }
-            else { sock.kWait(local, 0, 4) }
+            else if first < end { sock.kWait(local, 1, interval(now - idle)) }
+            else { pause(fd, local, now - idle, peer || used != 0) }
         }
     }
     return 1
+}
+
+// A relay needs only its TCP socket, one end of the local pair and, if its
+// owner watches it, the descriptor that reports its exit. A copy of any
+// other one would keep unrelated peers and channels open.
+fn isolate(fd: u64, local: u64, alive: u64) {
+    for i in 3..4096 { if i != fd && i != local && i != alive { linuxsys.osClose(i) } }
+}
+
+// The first bytes from a process that handshakes and then relays. Byte 0
+// is 1, byte 1 the protocol (0 none, 1 http/1.1, 2 h2) and bytes 4..7 the
+// little-endian length of the client certificate that follows. Plaintext
+// comes next. A socket that closes without this header is a failure.
+fn announce(local: u64, protocol: u64, peerDer: u8[]) -> bool {
+    size = 0
+    if peerDer.len >= 3 { size = tls.length(peerDer, 0) }
+    if protocol > 2 || size > 16384 || (size != 0 && size > peerDer.len - 3) { return false }
+    report = heap(8 + size)
+    report[0] = 1
+    report[1] = protocol
+    sock.pack(mut report, 4, size, 4)
+    if size != 0 && !linuxsys.copy(mut report, 8, peerDer, 3, size) { return false }
+    return sock.send(local, report, 0, report.len, 15000) == report.len
+}
+
+// Closing a socket with unread input resets the connection, and the reset can
+// overtake a reply to an upload that was still arriving. Once our side has
+// ended, discard input until the peer closes, for a second without any and
+// for five seconds or 64 MiB in all. HTTP/2 has no need for this. It can
+// answer an upload early without closing the connection.
+fn linger(fd: u64) {
+    data = heap(65536)
+    end = sock.now() + 5000
+    left = 67108864
+    while left > data.len && sock.now() < end {
+        until = sock.now() + 1000
+        if until > end { until = end }
+        if !sock.waitUntil(fd, 0, until) { return }
+        n = sock.kRead(fd, mut data, 0, data.len)
+        if n == 0 || n == ~0 { return }
+        if n <= data.len { left = left - n }
+    }
+}
+
+// A second word in selected is the local descriptor of a process that was
+// forked before the handshake. That process now becomes the relay itself.
+fn attach(fd: u64, selected: u64[], alpn: u64, peerDer: u8[], mut rx: u8[], mut tx: u8[]) -> Channel {
+    if selected.len < 2 { return startRelay(fd, mut rx, mut tx) }
+    code = 1
+    if announce(selected[1], alpn % 3, peerDer) { code = relayCode(fd, selected[1], mut rx, mut tx) }
+    p256.wipe(mut rx)
+    p256.wipe(mut tx)
+    if code == 0 && alpn % 3 != 2 { linger(fd) }
+    sock.close(selected[1])
+    sock.close(fd)
+    sock.quit(code)
+    return unavailable()
 }
 
 fn startRelay(fd: u64, mut rx: u8[], mut tx: u8[]) -> Channel {
@@ -646,8 +746,11 @@ fn startRelay(fd: u64, mut rx: u8[], mut tx: u8[]) -> Channel {
         sock.close(local)
         code = 1
         if linuxsys.osParentSignal(1, 9, 0, 0, 0) == 0 && linuxsys.osParent() == parent {
+            isolate(fd, remote, ~0)
             code = relayCode(fd, remote, mut rx, mut tx)
         }
+        p256.wipe(mut rx)
+        p256.wipe(mut tx)
         sock.close(remote)
         sock.close(fd)
         sock.quit(code)
@@ -689,7 +792,7 @@ fn accept(fd: u64, deadline: u64, msg: u8[], n: u64, seed: u8[], der: u8[],
     p256.wipe(mut master)
     result = unavailable()
     if code == 0 {
-        result = startRelay(fd, mut rx, mut tx)
+        result = attach(fd, selected, alpn, peerDer, mut rx, mut tx)
         if result.pid != 0 && alpn != 3 { selected[0] = alpn }
     } else if code < 256 {
         fatal(fd, code, false, mut tx)

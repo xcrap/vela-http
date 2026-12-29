@@ -11,6 +11,11 @@
 // 11 descriptor, 12 TLS relay, 13 body offset, 14 expected resume total.
 // 27 and 28 hold the outer TLS descriptor and PID for nested HTTPS.
 // 29 records early acceptance, 30 a mandatory non-early 425 retry.
+// 24 and 25 describe an HTTP/2 or HTTP/3 worker. For HTTP/1, 25 is nonzero
+// while a carrier process still owes its report. 26 holds the owner PID of
+// a worker or connection. Before that it holds a direct connection + 1 that
+// the dispatcher opened or started to open.
+// 31 holds the exit watch + 1 of the relay in 12, shifted 32 bits for 28.
 // Text/blob: 0 method, 1 URL, 2 fields, 3 upload, 4 proxy, 5 CA,
 // 6 certificate, 7 key, 8 validator, 9 destination, 10 error,
 // 11 response head, 12 response entity, 13 original file prefix, 15 file identity.
@@ -50,13 +55,17 @@ fn clearCookies(handle: string) -> Result {
 fn closeSession(handle: string) -> Result {
     id = slotID(handle, "", 4)
     if id == 0 || slotGet(id, 0) != 0 { return failure("invalid or busy HTTP session") }
-    sock.close(slotGet(id, 1) - 1)
+    if slotGet(id, 1) != 0 { hcClose(tlsio.Channel(slotGet(id, 1) - 1, 0), ~0, true, 0) }
     slotFree(id)
     return success("")
 }
 
-fn hcChannel(id: u64) -> tlsio.Channel {
-    return tlsio.Channel(slotGet(id, 11), slotGet(id, 12))
+fn hcAttach(id: u64, ch: tlsio.Channel, near: u64[]) {
+    slotSet(id, 10, 1)
+    slotSet(id, 11, ch.fd)
+    slotSet(id, 12, ch.pid)
+    slotSet(id, 26, linuxsys.osPid())
+    slotSet(id, 31, (near[0] + 1) | ((near[1] + 1) << 32))
 }
 
 fn hcDetach(id: u64) -> bool {
@@ -68,26 +77,37 @@ fn hcDetachResponse(id: u64, complete: bool) -> bool {
     return hcReleaseConnection(id, complete, slotGet(id, 4))
 }
 
+// A nested TLS connection has two relays. Close the origin first, then
+// the proxy, under one deadline. What the origin authenticated from end to
+// end needs no second proof from the proxy.
 fn hcReleaseConnection(id: u64, complete: bool, until: u64) -> bool {
     if slotGet(id, 24) != 0 { return hcReap(id, complete) }
     phase = slotGet(id, 10)
-    if phase == 1 || phase == 2 {
-        ch = hcChannel(id)
-        slotSet(id, 10, 0)
-        if ch.pid != 0 && slotText(id, 4) != "" {
-            deadline = until
-            ok = hcProxyFinish(ch, complete, deadline)
-            if slotGet(id, 28) == 0 { return ok }
-            outer = tlsio.Channel(slotGet(id, 27), slotGet(id, 28))
-            slotSet(id, 27, 0)
-            slotSet(id, 28, 0)
-            if !ok { deadline = 0 }
-            return hcProxyFinish(outer, complete, deadline) && ok
+    if phase != 1 && phase != 2 { return true }
+    ch = tlsio.Channel(slotGet(id, 11), slotGet(id, 12))
+    outer = tlsio.Channel(slotGet(id, 27), slotGet(id, 28))
+    near = slotGet(id, 31)
+    owned = slotGet(id, 26) == linuxsys.osPid()
+    slotSet(id, 10, 0)
+    slotSet(id, 26, 0)
+    slotSet(id, 27, 0)
+    slotSet(id, 28, 0)
+    slotSet(id, 31, 0)
+    if !owned {
+        // A forked copy of this job must not end the original connection.
+        sock.close(ch.fd)
+        sock.close((near & 4294967295) - 1)
+        if outer.pid != 0 {
+            sock.close(outer.fd)
+            sock.close((near >> 32) - 1)
         }
-        if ch.pid != 0 { return tlsio.finishMessage(ch, complete) }
-        return hcClose(ch)
+        return false
     }
-    return true
+    ok = hcClose(ch, (near & 4294967295) - 1, complete, until)
+    if outer.pid == 0 { return ok }
+    left = until
+    if !ok { left = 0 }
+    return hcClose(outer, (near >> 32) - 1, ok, left)
 }
 
 fn hcDispose(id: u64) {

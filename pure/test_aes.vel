@@ -47,49 +47,77 @@ fn encrypts(key: string, plain: string, cipher: string) -> bool {
 }
 
 fn main() {
-    fieldChecks()
     sboxChecks()
+    fourChecks()
     expansionChecks()
     cipherChecks()
     ecbChecks()
     negativeChecks()
 }
 
-// FIPS-197 section 4.2: {57} * {83} = {c1}, and section 4.2.1:
-// xtime chain {57} {ae} {47} {8e} {07} and {57} * {13} = {fe}.
-fn fieldChecks() {
-    if aes.gmul(87, 131) != 193 { fail("{57} * {83} = {c1}") }
-    if aes.gmul(131, 87) != 193 { fail("{83} * {57} = {c1}") }
-    if aes.gmul(87, 19) != 254 { fail("{57} * {13} = {fe}") }
-    if aes.xtime(87) != 174 { fail("xtime({57}) = {ae}") }
-    if aes.xtime(174) != 71 { fail("xtime({ae}) = {47}") }
-    if aes.xtime(71) != 142 { fail("xtime({47}) = {8e}") }
-    if aes.xtime(142) != 7 { fail("xtime({8e}) = {07}") }
-    if aes.gmul(87, 0) != 0 || aes.gmul(0, 87) != 0 { fail("product with zero") }
-    if aes.gmul(87, 1) != 87 { fail("product with one") }
-
-    // x^254 inverts every nonzero element and maps zero to zero.
-    if aes.inverse(0) != 0 { fail("inverse of zero") }
-    for x in 1..256 {
-        if aes.gmul(x, aes.inverse(x)) != 1 { fail("x * x^254 = 1") }
-    }
+// Read S(x) from the first schedule word. Byte 16 is k0 ^ S(k13) ^ 1.
+fn substitute(x: u64) -> u64 {
+    key = bytes(16)
+    round = bytes(176)
+    key[13] = x
+    if !aes.expand(key, mut round) { fail("S-box schedule") }
+    return round[16] ^ 1
 }
 
 // FIPS-197 Figure 7 entries and the section 5.1.1 example S({53}) = {ed}.
 fn sboxChecks() {
-    if aes.sbox(0) != 99 { fail("S({00}) = {63}") }
-    if aes.sbox(1) != 124 { fail("S({01}) = {7c}") }
-    if aes.sbox(83) != 237 { fail("S({53}) = {ed}") }
-    if aes.sbox(255) != 22 { fail("S({ff}) = {16}") }
+    if substitute(0) != 99 { fail("S({00}) = {63}") }
+    if substitute(1) != 124 { fail("S({01}) = {7c}") }
+    if substitute(83) != 237 { fail("S({53}) = {ed}") }
+    if substitute(255) != 22 { fail("S({ff}) = {16}") }
 
     // The S-box is a permutation of the 256 byte values.
     seen = bytes(256)
     for x in 0..256 {
-        y = aes.sbox(x)
-        if y > 255 { fail("S-box output above one byte") }
+        y = substitute(x)
         if seen[y] != 0 { fail("S-box repeats an output") }
         seen[y] = 1
     }
+}
+
+// Four different blocks in one pass match four single blocks in every
+// position. This is the only path that GCM uses.
+fn fourChecks() {
+    key = bytes(16)
+    round = bytes(176)
+    input = bytes(16)
+    one = bytes(16)
+    w = array(aes.workWords())
+    expected = array(8)
+    for turn in 0..64 {
+        for i in 0..16 { key[i] = (turn * 73 + i * 29 + turn * i) & 255 }
+        if !aes.expand(key, mut round) || !aes.keys(round, mut w) { fail("four-block keys") }
+        for k in 0..4 {
+            for i in 0..16 { input[i] = (turn * 151 + k * 67 + i * 11 + k * i * turn) & 255 }
+            if !aes.block(round, input, mut one) { fail("single block") }
+            w[8 + 2 * k] = aes.load(input, 0)
+            w[9 + 2 * k] = aes.load(input, 8)
+            expected[2 * k] = aes.load(one, 0)
+            expected[2 * k + 1] = aes.load(one, 8)
+        }
+        if !aes.four(mut w) { fail("four blocks") }
+        for i in 0..8 { if w[8 + i] != expected[i] { fail("four blocks differ from single blocks") } }
+    }
+    // Loads and stores work from any byte offset.
+    data = bytes(40)
+    copy = bytes(40)
+    for i in 0..40 { data[i] = (i * 37 + 200) & 255 }
+    for at in 0..33 {
+        value = 0
+        for i in 0..8 { value = value | (data[at + i] << (8 * i)) }
+        if aes.load(data, at) != value { fail("load offset") }
+        aes.store(mut copy, at, value)
+        for i in 0..8 { if copy[at + i] != data[at + i] { fail("store offset") } }
+    }
+
+    short = array(aes.workWords() - 1)
+    if aes.keys(round, mut short) || aes.four(mut short) { fail("short AES workspace") }
+    for i in 0..short.len { if short[i] != 0 { fail("rejected AES workspace was written") } }
 }
 
 // FIPS-197 Appendix A.1, key 2b7e151628aed2a6abf7158809cf4f3c.

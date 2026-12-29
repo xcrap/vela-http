@@ -1,5 +1,6 @@
 // RFC 8032 section 5.1 Ed25519: pure signatures, no context, no prehash.
 import sha512
+import x25519
 //
 // publicKey(seed, mut out) writes the 32-byte public key of a 32-byte seed.
 // sign(seed, message, n, mut out) writes the 64-byte signature R || S of the
@@ -12,37 +13,37 @@ import sha512
 // x = 0 with the sign bit set, small-order points and invalid y. It then checks
 // the cofactorless equation encode([S]B - [k]A) == R byte for byte.
 //
-// Field elements of GF(p), p = 2^255 - 19, are 16 limbs of 16 bits held in
-// u64 words: value = sum of limb[i] * 2^(16 i). Every stored element is
-// carried: limbs 1..15 are below 2^16 and limb 0 is below 2^16 + 38. No
-// value is ever negative. Subtraction adds 8p limb by limb first. Points use
-// extended coordinates X, Y, Z, T with x = X/Z, y = Y/Z and x y = T/Z.
+// Field elements of GF(p), p = 2^255 - 19, use the ten 26-bit limbs and the
+// field functions of x25519.vel. Points use extended coordinates X, Y, Z, T
+// with x = X/Z, y = Y/Z and x y = T/Z. The coordinates of a stored point are
+// always products or carried values, so each may be the second operand of
+// fieldSub.
 //
 // Every element lives in one u64 workspace, so each helper borrows a single
 // buffer and names its operands by word offset. An output offset may equal
-// an input offset. Layout in words, 16 per element and 64 per point:
-//     0  multiplication and reduction scratch (32 words)
-//    32  exponentiation temporary
-//    48  two comparison temporaries
-//    80  d, 96 2d, 112 sqrt(-1)
-//   128  nine point-addition temporaries
-//   272  six decoding temporaries
-//   368  points P, Q, B (the base point) and S
-//   624  three encoding temporaries
-//   672  end
+// an input offset. Layout in words, 10 per element and 40 per point:
+//     0  four exponentiation temporaries
+//    40  two comparison temporaries
+//    60  d, 70 2d, 80 sqrt(-1)
+//    90  nine point-addition temporaries
+//   180  six decoding temporaries
+//   240  points P, Q, B (the base point) and S
+//   400  three encoding temporaries
+//   430  zero, never written
+//   440  end
 //
 // Secret scalars only reach data-independent code: a ladder with masked
 // swaps, masked conditional subtraction and fixed loop bounds. Decoding
 // handles public encodings only and may branch on them.
 
-fn workWords() -> u64 { return 672 }
-fn curveD() -> u64 { return 80 }
-fn curveD2() -> u64 { return 96 }
-fn rootM1() -> u64 { return 112 }
-fn pointP() -> u64 { return 368 }
-fn pointQ() -> u64 { return 432 }
-fn pointB() -> u64 { return 496 }
-fn pointS() -> u64 { return 560 }
+fn workWords() -> u64 { return 440 }
+fn curveD() -> u64 { return 60 }
+fn curveD2() -> u64 { return 70 }
+fn rootM1() -> u64 { return 80 }
+fn pointP() -> u64 { return 240 }
+fn pointQ() -> u64 { return 280 }
+fn pointB() -> u64 { return 320 }
+fn pointS() -> u64 { return 360 }
 
 // ---------------------------------------------------------------------------
 // Public interface
@@ -141,7 +142,7 @@ fn smallOrder(mut w: u64[], source: u64) -> bool {
     p = pointP()
     geCopy(mut w, p, source)
     for i in 0..3 { geAdd(mut w, p, p) }
-    return feIsZero(mut w, p) && feEqual(mut w, p + 16, p + 32)
+    return feIsZero(mut w, p) && feEqual(mut w, p + 10, p + 20)
 }
 
 // h = SHA-512(seed[0..32]) and a = h[0..32] clamped: the low three bits and
@@ -168,17 +169,17 @@ fn wipeWords(mut data: u64[]) {
 // because 2 is not a square modulo p = 5 (mod 8).
 fn setup(mut w: u64[]) -> bool {
     if w.len < workWords() { return false }
-    t = 272
+    t = 180
     feSet(mut w, t, 121_666)
-    feInv(mut w, curveD(), t)
+    x25519.fieldInvert(mut w, curveD(), t, 0)
     feSet(mut w, t, 121_665)
-    feMul(mut w, curveD(), curveD(), t)
+    x25519.fieldMul(mut w, curveD(), curveD(), t)
     feNeg(mut w, curveD(), curveD())
-    feAdd(mut w, curveD2(), curveD(), curveD())
+    x25519.fieldAdd(mut w, curveD2(), curveD(), curveD())
     feSet(mut w, t, 2)
     fePow2523(mut w, rootM1(), t)
-    feMul(mut w, rootM1(), rootM1(), rootM1())
-    feAdd(mut w, rootM1(), rootM1(), rootM1())
+    x25519.fieldMul(mut w, rootM1(), rootM1(), rootM1())
+    x25519.fieldAdd(mut w, rootM1(), rootM1(), rootM1())
     base = bytes(32)
     base[0] = 88                                    // 0x58
     for i in 1..32 { base[i] = 102 }                // 0x66
@@ -188,171 +189,53 @@ fn setup(mut w: u64[]) -> bool {
 // ---------------------------------------------------------------------------
 // Field arithmetic modulo p = 2^255 - 19
 
-// Limb i of 8p, larger than any carried limb.
-fn feBias(i: u64) -> u64 {
-    if i == 0 { return 524_136 }                    // 8 * 0xffed
-    if i == 15 { return 262_136 }                   // 8 * 0x7fff
-    return 524_280                                  // 8 * 0xffff
-}
-
-// Limb i of p.
-fn feModulus(i: u64) -> u64 {
-    if i == 0 { return 65_517 }                     // 0xffed
-    if i == 15 { return 32_767 }                    // 0x7fff
-    return 65_535
-}
-
 fn feCopy(mut w: u64[], o: u64, a: u64) {
-    for i in 0..16 { w[o + i] = w[a + i] }
+    for i in 0..10 { w[o + i] = w[a + i] }
 }
 
-// A small constant below 2^32.
+// A small constant below 2^26.
 fn feSet(mut w: u64[], o: u64, value: u64) {
-    for i in 0..16 { w[o + i] = 0 }
-    w[o] = value & 65_535
-    w[o + 1] = value >> 16
+    for i in 0..10 { w[o + i] = 0 }
+    w[o] = value
 }
 
-// Limbs 0..14 keep 16 bits and pass the rest upward. The excess of limb 15
-// is a multiple of 2^256 = 38 (mod p) and folds into limb 0.
-fn feCarryPass(mut w: u64[], o: u64) {
-    for i in 0..15 {
-        v = w[o + i]
-        w[o + i] = v & 65_535
-        w[o + i + 1] = w[o + i + 1] + (v >> 16)
-    }
-    top = w[o + 15]
-    w[o + 15] = top & 65_535
-    w[o] = w[o] + 38 * (top >> 16)
-}
-
-// Two passes bring limbs below 2^42 to the carried form: the second pass
-// moves at most one unit out of limb 15, so limb 0 stays below 2^16 + 38.
-fn feCarry(mut w: u64[], o: u64) {
-    feCarryPass(mut w, o)
-    feCarryPass(mut w, o)
-}
-
-fn feAdd(mut w: u64[], o: u64, a: u64, b: u64) {
-    for i in 0..16 { w[o + i] = w[a + i] + w[b + i] }
-    feCarry(mut w, o)
-}
-
-// a + 8p - b keeps every limb nonnegative.
-fn feSub(mut w: u64[], o: u64, a: u64, b: u64) {
-    for i in 0..16 { w[o + i] = w[a + i] + feBias(i) - w[b + i] }
-    feCarry(mut w, o)
-}
-
+// -a for a product or a carried value. The result is carried.
 fn feNeg(mut w: u64[], o: u64, a: u64) {
-    for i in 0..16 { w[o + i] = feBias(i) - w[a + i] }
-    feCarry(mut w, o)
+    x25519.fieldSub(mut w, o, 430, a)
+    x25519.fieldCarry(mut w, o)
 }
 
-// Schoolbook product into 31 accumulators at w[0..31]. Carried inputs give
-// sums below 16 * (2^16 + 38)^2 < 2^37. Limbs 16..30 weigh 2^256 = 38 more
-// and fold down to below 2^42 before carrying.
-fn feMul(mut w: u64[], o: u64, a: u64, b: u64) {
-    for i in 0..31 { w[i] = 0 }
-    for i in 0..16 {
-        x = w[a + i]
-        for j in 0..16 {
-            w[i + j] = w[i + j] + x * w[b + j]
-        }
-    }
-    for i in 0..15 { w[i] = w[i] + 38 * w[i + 16] }
-    for i in 0..16 { w[o + i] = w[i] }
-    feCarry(mut w, o)
-}
-
-// a^(p - 2) = 1/a. The exponent 2^255 - 21 has bits 254 down to 0 set
-// except bits 4 and 2.
-fn feInv(mut w: u64[], o: u64, a: u64) {
-    t = 32
-    feCopy(mut w, t, a)
-    for k in 0..254 {
-        bit = 253 - k
-        feMul(mut w, t, t, t)
-        if bit != 4 && bit != 2 { feMul(mut w, t, t, a) }
-    }
-    feCopy(mut w, o, t)
-}
-
-// a^((p - 5) / 8). The exponent 2^252 - 3 has bits 251 down to 0 set
-// except bit 1.
+// a^((p - 5) / 8), where (p - 5) / 8 = 2^2 (2^250 - 1) + 1.
 fn fePow2523(mut w: u64[], o: u64, a: u64) {
-    t = 32
-    feCopy(mut w, t, a)
-    for k in 0..251 {
-        bit = 250 - k
-        feMul(mut w, t, t, t)
-        if bit != 1 { feMul(mut w, t, t, a) }
-    }
-    feCopy(mut w, o, t)
-}
-
-// Reduce w[o..o + 16] in place to its canonical value below p. Three passes
-// leave every limb below 2^16, so the value is below 2^256 = 2p + 38 and two
-// masked subtractions of p finish the job. Scratch: w[0..16].
-fn feReduce(mut w: u64[], o: u64) {
-    feCarryPass(mut w, o)
-    feCarryPass(mut w, o)
-    feCarryPass(mut w, o)
-    for r in 0..2 {
-        owe = 0
-        for i in 0..16 {
-            v = w[o + i] + 65_536 - feModulus(i) - owe
-            w[i] = v & 65_535
-            owe = 1 - (v >> 16)
-        }
-        // No final borrow means the value was at least p: take the difference.
-        mask = owe - 1
-        for i in 0..16 {
-            w[o + i] = w[o + i] ^ (mask & (w[o + i] ^ w[i]))
-        }
-    }
+    x25519.fieldPower(mut w, 0, a)
+    x25519.fieldSquares(mut w, 0, 0, 2)
+    x25519.fieldMul(mut w, o, 0, a)
 }
 
 // 32 little-endian bytes of the canonical value at out[at].
 fn feBytes(mut w: u64[], a: u64, mut out: u8[], at: u64) {
-    t = 48
-    feCopy(mut w, t, a)
-    feReduce(mut w, t)
-    for i in 0..16 {
-        out[at + 2 * i] = w[t + i] & 255
-        out[at + 2 * i + 1] = (w[t + i] >> 8) & 255
-    }
-}
-
-// Low 255 bits of the little-endian bytes at input[at]; bit 255 is dropped.
-fn feFromBytes(mut w: u64[], o: u64, input: u8[], at: u64) {
-    for i in 0..16 {
-        w[o + i] = input[at + 2 * i] | (input[at + 2 * i + 1] << 8)
-    }
-    w[o + 15] = w[o + 15] & 32_767
+    feCopy(mut w, 40, a)
+    x25519.fieldReduce(mut w, 40)
+    x25519.fieldStore(w, 40, mut out, at)
 }
 
 fn feParity(mut w: u64[], a: u64) -> u64 {
-    feCopy(mut w, 48, a)
-    feReduce(mut w, 48)
-    return w[48] & 1
+    feCopy(mut w, 40, a)
+    x25519.fieldReduce(mut w, 40)
+    return w[40] & 1
 }
 
 fn feIsZero(mut w: u64[], a: u64) -> bool {
-    feCopy(mut w, 48, a)
-    feReduce(mut w, 48)
-    diff = 0
-    for i in 0..16 { diff = diff | w[48 + i] }
-    return diff == 0
+    return feEqual(mut w, a, 430)
 }
 
 fn feEqual(mut w: u64[], a: u64, b: u64) -> bool {
-    feCopy(mut w, 48, a)
-    feReduce(mut w, 48)
-    feCopy(mut w, 64, b)
-    feReduce(mut w, 64)
+    feCopy(mut w, 40, a)
+    x25519.fieldReduce(mut w, 40)
+    feCopy(mut w, 50, b)
+    x25519.fieldReduce(mut w, 50)
     diff = 0
-    for i in 0..16 { diff = diff | (w[48 + i] ^ w[64 + i]) }
+    for i in 0..10 { diff = diff | (w[40 + i] ^ w[50 + i]) }
     return diff == 0
 }
 
@@ -360,55 +243,45 @@ fn feEqual(mut w: u64[], a: u64, b: u64) -> bool {
 // Points on -x^2 + y^2 = 1 + d x^2 y^2
 
 fn geNeutral(mut w: u64[], p: u64) {
-    for i in 0..64 { w[p + i] = 0 }
-    w[p + 16] = 1
-    w[p + 32] = 1
+    for i in 0..40 { w[p + i] = 0 }
+    w[p + 10] = 1
+    w[p + 20] = 1
 }
 
 fn geCopy(mut w: u64[], o: u64, a: u64) {
-    for i in 0..64 { w[o + i] = w[a + i] }
-}
-
-// Exchange the points at p and q when bit is 1, without branching.
-fn geSwap(mut w: u64[], p: u64, q: u64, bit: u64) {
-    mask = 0 - bit
-    for i in 0..64 {
-        x = mask & (w[p + i] ^ w[q + i])
-        w[p + i] = w[p + i] ^ x
-        w[q + i] = w[q + i] ^ x
-    }
+    for i in 0..40 { w[o + i] = w[a + i] }
 }
 
 // P = P + Q with the unified formulas of RFC 8032 section 5.1.4. Both inputs
 // are read in full before P is written, so P and Q may be the same point.
 fn geAdd(mut w: u64[], p: u64, q: u64) {
-    a = 128
-    b = 144
-    c = 160
-    d = 176
-    e = 192
-    f = 208
-    g = 224
-    h = 240
-    t = 256
-    feSub(mut w, a, p + 16, p)
-    feSub(mut w, t, q + 16, q)
-    feMul(mut w, a, a, t)                           // A = (Y1 - X1)(Y2 - X2)
-    feAdd(mut w, b, p + 16, p)
-    feAdd(mut w, t, q + 16, q)
-    feMul(mut w, b, b, t)                           // B = (Y1 + X1)(Y2 + X2)
-    feMul(mut w, c, p + 48, q + 48)
-    feMul(mut w, c, c, curveD2())                   // C = T1 2d T2
-    feMul(mut w, d, p + 32, q + 32)
-    feAdd(mut w, d, d, d)                           // D = 2 Z1 Z2
-    feSub(mut w, e, b, a)                           // E = B - A
-    feSub(mut w, f, d, c)                           // F = D - C
-    feAdd(mut w, g, d, c)                           // G = D + C
-    feAdd(mut w, h, b, a)                           // H = B + A
-    feMul(mut w, p, e, f)                           // X3 = E F
-    feMul(mut w, p + 16, g, h)                      // Y3 = G H
-    feMul(mut w, p + 32, f, g)                      // Z3 = F G
-    feMul(mut w, p + 48, e, h)                      // T3 = E H
+    a = 90
+    b = 100
+    c = 110
+    d = 120
+    e = 130
+    f = 140
+    g = 150
+    h = 160
+    t = 170
+    x25519.fieldSub(mut w, a, p + 10, p)
+    x25519.fieldSub(mut w, t, q + 10, q)
+    x25519.fieldMul(mut w, a, a, t)                     // A = (Y1 - X1)(Y2 - X2)
+    x25519.fieldAdd(mut w, b, p + 10, p)
+    x25519.fieldAdd(mut w, t, q + 10, q)
+    x25519.fieldMul(mut w, b, b, t)                     // B = (Y1 + X1)(Y2 + X2)
+    x25519.fieldMul(mut w, c, p + 30, q + 30)
+    x25519.fieldMul(mut w, c, c, curveD2())             // C = T1 2d T2
+    x25519.fieldMul(mut w, d, p + 20, q + 20)
+    x25519.fieldAdd(mut w, d, d, d)                     // D = 2 Z1 Z2
+    x25519.fieldSub(mut w, e, b, a)                     // E = B - A
+    x25519.fieldSub(mut w, f, d, c)                     // F = D - C
+    x25519.fieldAdd(mut w, g, d, c)                     // G = D + C
+    x25519.fieldAdd(mut w, h, b, a)                     // H = B + A
+    x25519.fieldMul(mut w, p, e, f)                     // X3 = E F
+    x25519.fieldMul(mut w, p + 10, g, h)                // Y3 = G H
+    x25519.fieldMul(mut w, p + 20, f, g)                // Z3 = F G
+    x25519.fieldMul(mut w, p + 30, e, h)                // T3 = E H
 }
 
 // P = [s]Q for the 32-byte little-endian scalar s[at..at + 32]. Q is
@@ -420,10 +293,10 @@ fn geMul(mut w: u64[], p: u64, q: u64, s: u8[], at: u64) {
     for k in 0..256 {
         i = 255 - k
         bit = (s[at + (i >> 3)] >> (i & 7)) & 1
-        geSwap(mut w, p, q, bit)
+        x25519.fieldSwap(mut w, p, q, 40, bit)
         geAdd(mut w, q, p)
         geAdd(mut w, p, p)
-        geSwap(mut w, p, q, bit)
+        x25519.fieldSwap(mut w, p, q, 40, bit)
     }
 }
 
@@ -435,12 +308,12 @@ fn geBaseMul(mut w: u64[], s: u8[], at: u64) {
 
 // Canonical y with the parity of x in bit 255, at out[at..at + 32].
 fn geEncode(mut w: u64[], p: u64, mut out: u8[], at: u64) {
-    zi = 624
-    x = 640
-    y = 656
-    feInv(mut w, zi, p + 32)
-    feMul(mut w, x, p, zi)
-    feMul(mut w, y, p + 16, zi)
+    zi = 400
+    x = 410
+    y = 420
+    x25519.fieldInvert(mut w, zi, p + 20, 0)
+    x25519.fieldMul(mut w, x, p, zi)
+    x25519.fieldMul(mut w, y, p + 10, zi)
     feBytes(mut w, y, mut out, at)
     out[at + 31] = out[at + 31] | (feParity(mut w, x) << 7)
 }
@@ -461,41 +334,41 @@ fn canonicalY(input: u8[], at: u64) -> bool {
 fn geDecode(mut w: u64[], p: u64, input: u8[], at: u64, negate: bool) -> bool {
     if at > input.len || input.len - at < 32 || !canonicalY(input, at) { return false }
     odd = input[at + 31] >> 7
-    u = 272
-    v = 288
-    x = 304
-    t = 320
-    chk = 336
-    v3 = 352
-    y = p + 16
-    one = p + 32
-    feFromBytes(mut w, y, input, at)
+    u = 180
+    v = 190
+    x = 200
+    t = 210
+    chk = 220
+    v3 = 230
+    y = p + 10
+    one = p + 20
+    x25519.fieldLoad(mut w, y, input, at)
     feSet(mut w, one, 1)
-    feMul(mut w, u, y, y)
-    feMul(mut w, v, u, curveD())
-    feSub(mut w, u, u, one)                         // u = y^2 - 1
-    feAdd(mut w, v, v, one)                         // v = d y^2 + 1
-    feMul(mut w, v3, v, v)
-    feMul(mut w, v3, v3, v)                         // v^3
-    feMul(mut w, t, v3, v3)
-    feMul(mut w, t, t, v)
-    feMul(mut w, t, t, u)                           // u v^7
+    x25519.fieldMul(mut w, u, y, y)
+    x25519.fieldMul(mut w, v, u, curveD())
+    x25519.fieldSub(mut w, u, u, one)                   // u = y^2 - 1
+    x25519.fieldAdd(mut w, v, v, one)                   // v = d y^2 + 1
+    x25519.fieldMul(mut w, v3, v, v)
+    x25519.fieldMul(mut w, v3, v3, v)                   // v^3
+    x25519.fieldMul(mut w, t, v3, v3)
+    x25519.fieldMul(mut w, t, t, v)
+    x25519.fieldMul(mut w, t, t, u)                     // u v^7
     fePow2523(mut w, t, t)
-    feMul(mut w, t, t, v3)
-    feMul(mut w, x, t, u)                           // x = u v^3 (u v^7)^((p - 5) / 8)
-    feMul(mut w, chk, x, x)
-    feMul(mut w, chk, chk, v)                       // v x^2
+    x25519.fieldMul(mut w, t, t, v3)
+    x25519.fieldMul(mut w, x, t, u)                     // x = u v^3 (u v^7)^((p - 5) / 8)
+    x25519.fieldMul(mut w, chk, x, x)
+    x25519.fieldMul(mut w, chk, chk, v)                 // v x^2
     if !feEqual(mut w, chk, u) {
         // v x^2 = -u means x sqrt(-1) is the root. Anything else has none.
-        feAdd(mut w, chk, chk, u)
+        x25519.fieldAdd(mut w, chk, chk, u)
         if !feIsZero(mut w, chk) { return false }
-        feMul(mut w, x, x, rootM1())
+        x25519.fieldMul(mut w, x, x, rootM1())
     }
     if feIsZero(mut w, x) && odd == 1 { return false }
     if feParity(mut w, x) != odd { feNeg(mut w, x, x) }
     if negate { feNeg(mut w, x, x) }
     feCopy(mut w, p, x)
-    feMul(mut w, p + 48, x, y)
+    x25519.fieldMul(mut w, p + 30, x, y)
     return true
 }
 
@@ -558,6 +431,7 @@ fn scReduce(x: u8[], at: u64, mut out: u8[], oat: u64) {
         out[oat + 2 * j] = ws[16 + j] & 255
         out[oat + 2 * j + 1] = (ws[16 + j] >> 8) & 255
     }
+    wipeWords(mut ws)
 }
 
 // out[oat..oat + 32] = (r + k a) mod L for 32-byte little-endian r, k and a.
@@ -583,4 +457,6 @@ fn scMulAdd(r: u8[], k: u8[], a: u8[], mut out: u8[], oat: u64) {
         wide[2 * i + 1] = (prod[i] >> 8) & 255
     }
     scReduce(wide, 0, mut out, oat)
+    wipeWords(mut prod)
+    wipe(mut wide)
 }

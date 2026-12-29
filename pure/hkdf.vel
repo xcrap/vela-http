@@ -9,6 +9,11 @@
 // passed and every hash has succeeded. On false the output is untouched.
 import sha256
 
+// Clear a buffer that held a key, a secret or a digest derived from one.
+fn wipe(mut data: u8[]) {
+    for i in 0..data.len { data[i] = 0 }
+}
+
 // out[0..32] = HMAC-SHA256(key[0..kn], data[0..n]). A key longer than the
 // 64-byte block is replaced by its SHA-256 digest. kn = 0 and n = 0 are
 // valid. Returns false for a count beyond its buffer or out shorter than
@@ -23,6 +28,7 @@ fn hmac(key: u8[], kn: u64, data: u8[], n: u64, mut out: u8[]) -> bool {
         digest = bytes(32)
         if !sha256.hash(key, kn, mut digest) { return false }
         for i in 0..32 { k[i] = digest[i] }
+        wipe(mut digest)
     } else {
         for i in 0..kn { k[i] = key[i] }
     }
@@ -32,17 +38,25 @@ fn hmac(key: u8[], kn: u64, data: u8[], n: u64, mut out: u8[]) -> bool {
     for i in 0..64 { inner[i] = k[i] ^ 54 }
     for i in 0..n { inner[64 + i] = data[i] }
     ih = bytes(32)
-    if !sha256.hash(inner, 64 + n, mut ih) { return false }
+    ok = sha256.hash(inner, 64 + n, mut ih)
 
     // Outer hash: SHA-256((K ^ opad) || inner), opad = 0x5c.
     outer = bytes(96)
     for i in 0..64 { outer[i] = k[i] ^ 92 }
     for i in 0..32 { outer[64 + i] = ih[i] }
     tag = bytes(32)
-    if !sha256.hash(outer, 96, mut tag) { return false }
+    ok = ok && sha256.hash(outer, 96, mut tag)
+    if ok {
+        for i in 0..32 { out[i] = tag[i] }
+    }
 
-    for i in 0..32 { out[i] = tag[i] }
-    return true
+    // Every one of these is a key, a padded key or a digest that is a key.
+    wipe(mut k)
+    wipe(mut inner)
+    wipe(mut ih)
+    wipe(mut outer)
+    wipe(mut tag)
+    return ok
 }
 
 // HKDF-Expand-Label(Secret, Label, Context, Length) for SHA-256 with
@@ -83,5 +97,6 @@ fn label(secret: u8[], name: string, context: u8[], n: u64, mut out: u8[], size:
     block = bytes(32)
     if !hmac(secret, 32, info, total, mut block) { return false }
     for i in 0..size { out[i] = block[i] }
+    wipe(mut block)
     return true
 }
