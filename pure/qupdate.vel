@@ -1,7 +1,7 @@
 // RFC 9001 §6. Packet numbers and the two header protection keys survive
 // every update. Each connection owns both directional secrets and a
 // precomputed next read key. The previous read key remains available for
-// reordered packets for three one-second probe intervals.
+// reordered packets for three probe intervals.
 import qpacket
 import hkdf
 import linuxsys
@@ -72,15 +72,42 @@ fn advance(mut io: u64[]) -> bool {
     return true
 }
 
+// RTT samples belong to the transport. Keep a conservative floor for
+// scheduler jitter and delay automatic updates until earlier ones settle.
+fn probeInterval(io: u64[]) -> u64 {
+    if io.len < 3470 || io[3467] == 0 { return 1000 }
+    t = io[3467] + io[3468] * 4 + 25
+    if t < 300 { return 300 }
+    if t > 60000 { return 60000 }
+    return t
+}
+
+fn sample(mut io: u64[], elapsed: u64) {
+    if elapsed > 60000 { return }
+    rtt = elapsed
+    if rtt == 0 { rtt = 1 }
+    if io[3467] == 0 {
+        io[3467] = rtt
+        io[3468] = (rtt + 1) / 2
+    } else {
+        diff = rtt - io[3467]
+        if rtt < io[3467] { diff = io[3467] - rtt }
+        io[3468] = (3 * io[3468] + diff + 2) / 4
+        io[3467] = (7 * io[3467] + rtt + 4) / 8
+    }
+}
+
+fn updateInterval() -> u64 { return 1024 }
+
 fn start(mut io: u64[]) -> bool {
     if io[3456] == 0 || io[3436] == 0 || io[3457] != io[3458] || io[3460] == 0 ||
-        (io[3457] != 0 && sock.now() < io[3464] + 3000) { return false }
+        (io[3457] != 0 && sock.now() < io[3464] + 3 * probeInterval(io)) { return false }
     return advance(mut io)
 }
 
 fn seal(mut io: u64[], pn: u64, mut head: u8[], hn: u64, data: u8[], n: u64, mut out: u8[]) -> u64 {
     if io[3456] == 0 || head.len == 0 || n == 0 || n > data.len { return 0 }
-    if pn >= io[3459] + 1024 && io[3460] != 0 { start(mut io) }
+    if pn >= io[3459] + updateInterval() && io[3460] != 0 { start(mut io) }
     head[0] = (head[0] & 251) | ((io[3457] & 1) << 2)
     key = bytes(44)
     load(io, 3480, mut key, 0, key.len)
@@ -95,7 +122,7 @@ fn promote(mut io: u64[], pn: u64) -> bool {
     if io[3458] == io[3457] && !advance(mut io) { return false }
     io[3458] = io[3458] + 1
     io[3465] = 0
-    io[3461] = sock.now() + 3000
+    io[3461] = sock.now() + 3 * probeInterval(io)
     io[3462] = pn
     io[3463] = io[5]
     for i in 0..6 { io[3498 + i] = io[3486 + i] }

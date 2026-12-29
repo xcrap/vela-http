@@ -56,7 +56,7 @@ fn offerFor(data: u8[], n: u64, identity: u64, mut chosen: u64[], allowH2: bool)
     group = false
     signature = 0
     selected = 3
-    seen = array(128)
+    seen = array(64)
     count = 0
     pos = end + 4
     while pos < n {
@@ -68,12 +68,7 @@ fn offerFor(data: u8[], n: u64, identity: u64, mut chosen: u64[], allowH2: bool)
         if stop > n || !helloread.remember(mut seen, count, kind) { return 0 }
         count = count + 1
         if kind == 0 {
-            // Validate one host_name. The listener serves one identity.
-            if size < 6 || helloread.be16(data, pos) != size - 2 || data[pos + 2] != 0 ||
-                helloread.be16(data, pos + 3) != size - 5 { return 0 }
-            for i in pos + 5..stop {
-                if data[i] == 0 { return 0 }
-            }
+            if !helloread.validSNI(data, pos, stop) { return 0 }
         } else if kind == 41 || kind == 42 || kind == 44 || kind == 51 || kind == 57 {
             // PSK negotiation, early data, cookies, key shares and QUIC
             // parameters are never negotiated in this TLS 1.2 profile.
@@ -98,7 +93,8 @@ fn offerFor(data: u8[], n: u64, identity: u64, mut chosen: u64[], allowH2: bool)
                 else if helloread.hasPair(data, pos + 2, stop, 6, 1) { signature = 1537 }
             } else if identity == 1283 {
                 if helloread.hasPair(data, pos + 2, stop, 5, 3) { signature = 1283 }
-            } else if helloread.hasPair(data, pos + 2, stop, 4, 3) { signature = 1027 }
+                else if helloread.hasPair(data, pos + 2, stop, 4, 3) { signature = 1027 }
+            } else if identity == 1027 && helloread.hasPair(data, pos + 2, stop, 4, 3) { signature = 1027 }
         } else if kind == 65281 {
             if size != 1 || data[pos] != 0 { return 0 }
             renegotiation = true
@@ -291,10 +287,9 @@ fn flight(mut data: u8[], start: u64, alpn: u64, scheme: u64, seed: u8[], der: u
     signature = bytes(512)
     sn = 0
     suite = 49195
-    if scheme == 1027 {
-        sn = p256.sign(seed, signed, 100, mut signature)
-    } else if scheme == 1283 {
-        sn = p384.sign(seed, signed, 100, mut signature)
+    if scheme == 1027 || scheme == 1283 {
+        if seed.len == 48 { sn = p384.signFor(seed, signed, 100, scheme, mut signature) }
+        else if scheme == 1027 { sn = p256.sign(seed, signed, 100, mut signature) }
     } else {
         suite = 49199
         sn = rsa.sign(seed, signed, 100, scheme, mut signature)
@@ -381,6 +376,12 @@ fn readClient(fd: u64, deadline: u64, mut data: u8[], first: u64, mutual: bool, 
             if data[start] != kinds[slot] || (slot == 0 && n > 65536) ||
                 (slot == 1 && n != 37) || (slot == 2 && n > 520) { return false }
             if used - start >= n {
+                // An empty Certificate omits CertificateVerify. A server
+                // requiring a client identity rejects it immediately.
+                if slot == 0 && n == 7 && tls.length(data, start + 4) == 0 {
+                    offsets[0] = ~0
+                    return false
+                }
                 offsets[slot] = start
                 start = start + n
                 slot = slot + 1
@@ -440,7 +441,8 @@ fn clientProof(data: u8[], marks: u64[], issuer: u8[], mut peerDer: u8[]) -> boo
         if cert.p256Key(leaf, n, mut key) { ok = p256.verify(key, data, proof, signature, sn) }
         else { ok = p384.publicKey(leaf, n, mut key) && p384.verify(key, data, proof, signature, sn, 1027) }
     } else if scheme == 1283 {
-        ok = p384.publicKey(leaf, n, mut key) && p384.verify(key, data, proof, signature, sn, 1283)
+        if cert.p256Key(leaf, n, mut key) { ok = p256.verifyHash(key, data, proof, signature, sn, 48) }
+        else { ok = p384.publicKey(leaf, n, mut key) && p384.verify(key, data, proof, signature, sn, 1283) }
     } else if scheme == 2055 {
         ok = sn == 64 && cert.publicKey(leaf, n, mut key) && ed25519.verify(key, data, proof, signature)
     } else if (scheme >= 2052 && scheme <= 2054) || scheme == 1025 || scheme == 1281 || scheme == 1537 {
@@ -470,7 +472,10 @@ fn handshake(fd: u64, deadline: u64, msg: u8[], n: u64, alpn: u64, scheme: u64, 
     }
     if !sendFlight(fd, deadline, transcript, n, pos) { return 256 }
     marks = array(4)
-    if !readClient(fd, deadline, mut transcript, pos, issuer.len != 0, mut marks) { return 50 }
+    if !readClient(fd, deadline, mut transcript, pos, issuer.len != 0, mut marks) {
+        if marks[0] == ~0 { return 40 }
+        return 50
+    }
     pos = marks[1]
     if transcript[pos + 4] != 32 { return 50 }
     if issuer.len != 0 && !clientProof(transcript, marks, issuer, mut peerDer) { return 51 }
@@ -541,13 +546,26 @@ fn interval(quiet: u64) -> u64 {
 }
 
 fn pause(fd: u64, local: u64, quiet: u64, peer: bool) {
-    if quiet >= 30000 && peer { sock.kWait(fd, 0, interval(quiet)) }
-    else { sock.kWait(local, 0, interval(quiet)) }
+    wait = interval(quiet)
+    if quiet >= 1000 && quiet < 30000 { wait = 20 }
+    if quiet >= 1000 && peer { sock.kWait(fd, 0, wait) }
+    else { sock.kWait(local, 0, wait) }
+}
+
+// Hosted servers pass their write-progress allowance as the third word.
+// A standalone server uses the same default as http.writeTimeout(5000).
+fn writePatience(selected: u64[]) -> u64 {
+    if selected.len > 2 && selected[2] > 0 { return selected[2] }
+    return 10000
 }
 
 // Each direction retains at most one record under backpressure. Only the
 // relay process owns the running record counters after the handshake.
 fn relayCode(fd: u64, local: u64, mut rx: u8[], mut tx: u8[]) -> u64 {
+    return relayFor(fd, local, mut rx, mut tx, 10000)
+}
+
+fn relayFor(fd: u64, local: u64, mut rx: u8[], mut tx: u8[], patience: u64) -> u64 {
     head = bytes(5)
     body = heap(16408)
     plain = heap(16384)
@@ -644,14 +662,18 @@ fn relayCode(fd: u64, local: u64, mut rx: u8[], mut tx: u8[]) -> u64 {
                             first = 0
                             end = size - 24
                         } else if head[0] == 21 {
-                            if size != 26 || plain[0] != 1 || plain[1] != 0 { return 1 }
-                            linuxsys.osShutdown(local, 1)
-                            // RFC 5246 requires discarding pending writes and
-                            // responding immediately to an authenticated close.
-                            if sent < total && sock.send(fd, wire, sent, total - sent, 500) != total - sent { return 1 }
-                            length = seal(mut tx, 21, plain, 2, mut wire)
-                            if length == 0 || sock.send(fd, wire, 0, length, 500) != length { return 1 }
-                            return 0
+                            if size != 26 || plain[0] != 1 { return 1 }
+                            // user_canceled is advisory. Only close_notify ends the stream.
+                            if plain[1] != 90 {
+                                if plain[1] != 0 { return 1 }
+                                linuxsys.osShutdown(local, 1)
+                                // Finish the current record before replying.
+                                if sent < total && sock.send(fd, wire, sent, total - sent, 500) != total - sent { return 1 }
+                                length = seal(mut tx, 21, plain, 2, mut wire)
+                                if length == 0 || sock.send(fd, wire, 0, length, 500) != length { return 1 }
+                                linuxsys.osShutdown(fd, 1)
+                                return 0
+                            }
                         } else {
                             if sent == total { fatal(fd, 10, true, mut tx) }
                             return 1
@@ -661,7 +683,7 @@ fn relayCode(fd: u64, local: u64, mut rx: u8[], mut tx: u8[]) -> u64 {
             }
         }
         now = sock.now()
-        if sent < total && now - written > 10000 { return 1 }
+        if sent < total && now - written > patience { return 1 }
         if progress { idle = now }
         else {
             if abandoned(now - idle, used != 0) {
@@ -680,7 +702,13 @@ fn relayCode(fd: u64, local: u64, mut rx: u8[], mut tx: u8[]) -> u64 {
 // owner watches it, the descriptor that reports its exit. A copy of any
 // other one would keep unrelated peers and channels open.
 fn isolate(fd: u64, local: u64, alive: u64) {
-    for i in 3..4096 { if i != fd && i != local && i != alive { linuxsys.osClose(i) } }
+    // A listener can have 4096 slots with several descriptors per slot.
+    // Include the complete descriptor range allocated for this connection.
+    limit = 16384
+    if fd > limit && fd <= 2147483647 { limit = fd }
+    if local > limit && local <= 2147483647 { limit = local }
+    if alive > limit && alive <= 2147483647 { limit = alive }
+    for i in 3..limit { if i != fd && i != local && i != alive { linuxsys.osClose(i) } }
 }
 
 // The first bytes from a process that handshakes and then relays. Byte 0
@@ -702,8 +730,8 @@ fn announce(local: u64, protocol: u64, peerDer: u8[]) -> bool {
 // Closing a socket with unread input resets the connection, and the reset can
 // overtake a reply to an upload that was still arriving. Once our side has
 // ended, discard input until the peer closes, for a second without any and
-// for five seconds or 64 MiB in all. HTTP/2 has no need for this. It can
-// answer an upload early without closing the connection.
+// for five seconds or 64 MiB in all. An HTTP/2 peer may still send control
+// frames after the final response.
 fn linger(fd: u64) {
     data = heap(65536)
     end = sock.now() + 5000
@@ -720,13 +748,15 @@ fn linger(fd: u64) {
 
 // A second word in selected is the local descriptor of a process that was
 // forked before the handshake. That process now becomes the relay itself.
-fn attach(fd: u64, selected: u64[], alpn: u64, peerDer: u8[], mut rx: u8[], mut tx: u8[]) -> Channel {
+fn attach(fd: u64, selected: u64[], peerDer: u8[], mut rx: u8[], mut tx: u8[]) -> Channel {
     if selected.len < 2 { return startRelay(fd, mut rx, mut tx) }
     code = 1
-    if announce(selected[1], alpn % 3, peerDer) { code = relayCode(fd, selected[1], mut rx, mut tx) }
+    if announce(selected[1], selected[0], peerDer) {
+        code = relayFor(fd, selected[1], mut rx, mut tx, writePatience(selected))
+    }
     p256.wipe(mut rx)
     p256.wipe(mut tx)
-    if code == 0 && alpn % 3 != 2 { linger(fd) }
+    if code == 0 { linger(fd) }
     sock.close(selected[1])
     sock.close(fd)
     sock.quit(code)
@@ -775,34 +805,41 @@ fn accept(fd: u64, deadline: u64, msg: u8[], n: u64, seed: u8[], der: u8[],
 
 fn acceptFor(fd: u64, deadline: u64, msg: u8[], n: u64, seed: u8[], der: u8[],
     dn: u64, mut selected: u64[], issuer: u8[], mut peerDer: u8[], allowH2: bool) -> Channel {
-    if fd > 2147483647 || selected.len == 0 || n > 65536 || n > msg.len ||
-        dn > 16384 || dn > der.len || dn == 0 || seed.len < 32 { return unavailable() }
-    selected[0] = 0
+    if dn == 0 || dn > der.len { return unavailable() }
     chosen = array(1)
     identity = tls.identityScheme(seed, der, dn)
     alpn = offerFor(msg, n, identity, mut chosen, allowH2)
+    return acceptChoice(fd, deadline, msg, n, seed, der, dn, mut selected, issuer, mut peerDer, alpn, chosen[0])
+}
+
+fn acceptChoice(fd: u64, deadline: u64, msg: u8[], n: u64, seed: u8[], der: u8[],
+    dn: u64, mut selected: u64[], issuer: u8[], mut peerDer: u8[], alpn: u64, scheme: u64) -> Channel {
+    if fd > 2147483647 || selected.len == 0 || n > 65536 || n > msg.len ||
+        dn > 16384 || dn > der.len || dn == 0 || seed.len < 32 { return unavailable() }
+    selected[0] = 0
     rx = bytes(28)
     tx = bytes(28)
     if alpn > 3 {
         fatal(fd, alpn, false, mut tx)
         return unavailable()
     }
-    if alpn == 0 || identity == 2055 || !tls.keyMatches(seed, der, dn) {
+    if alpn == 0 || scheme == 0 || !tls.keyMatches(seed, der, dn) {
         fatal(fd, 40, false, mut tx)
         return unavailable()
     }
     scalar = bytes(32)
     shared = bytes(32)
     master = bytes(48)
-    code = handshake(fd, deadline, msg, n, alpn, chosen[0], seed, der, dn, mut scalar,
+    code = handshake(fd, deadline, msg, n, alpn, scheme, seed, der, dn, mut scalar,
         mut shared, mut master, mut rx, mut tx, issuer, mut peerDer)
     p256.wipe(mut scalar)
     p256.wipe(mut shared)
     p256.wipe(mut master)
     result = unavailable()
     if code == 0 {
-        result = attach(fd, selected, alpn, peerDer, mut rx, mut tx)
-        if result.pid != 0 && alpn != 3 { selected[0] = alpn }
+        if alpn != 3 { selected[0] = alpn }
+        result = attach(fd, selected, peerDer, mut rx, mut tx)
+        if result.pid == 0 { selected[0] = 0 }
     } else if code < 256 {
         fatal(fd, code, false, mut tx)
     }

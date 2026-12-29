@@ -1,6 +1,7 @@
 // Record limits of an established TLS 1.2 connection, through the real relay
 // process. Zero-key fixtures only, no negotiated connection uses them.
 import tls12
+import p384
 import gcm
 import sock
 import linuxsys
@@ -106,7 +107,86 @@ fn channel(mode: u64) {
     sock.close(fd)
 }
 
+fn offers() {
+    // P-256 identity, empty session ID, X25519, EMS and renegotiation SCSV.
+    client = bytes(96)
+    client[0] = 1
+    client[3] = 65
+    client[4] = 3
+    client[5] = 3
+    tail = [0,4,192,43,0,255,1,0,0,20,0,23,0,0,0,10,0,4,0,2,0,29,0,13,0,4,0,2,4,3]
+    chosen = array(1)
+    if !linuxsys.copy(mut client, 39, tail, 0, tail.len) ||
+        tls12.offer(client, 69, 1027, mut chosen) != 3 || chosen[0] != 1027 ||
+        tls12.offer(client, 69, 1283, mut chosen) != 3 || chosen[0] != 1027 ||
+        tls12.offer(client, 69, 2055, mut chosen) != 0 { fail("TLS 1.2 identity and no ALPN") }
+    extra = [0,16,0,14,0,12,2,104,50,8,104,116,116,112,47,49,46,49]
+    client[3] = 83
+    client[48] = 38
+    if !linuxsys.copy(mut client, 69, extra, 0, extra.len) ||
+        tls12.offer(client, 87, 1027, mut chosen) != 2 ||
+        tls12.offerFor(client, 87, 1027, mut chosen, false) != 1 { fail("TLS 1.2 ALPN preference") }
+    client[86] = '0'
+    if tls12.offerFor(client, 87, 1027, mut chosen, false) != 120 { fail("TLS 1.2 no shared ALPN") }
+}
+
+fn expansion() {
+    // Independent SHA-256 HMAC fixture spanning both P_hash blocks.
+    key = [1,2,3]
+    context = [4,5,6]
+    expected = [211,152,56,56,129,218,100,213,52,198,182,131,57,204,132,73,
+                205,61,76,26,78,172,179,220,151,219,212,52,99,1,199,209,
+                63,90,101,66,141,77,60,148,12,158,109,63,106,224,115,71]
+    out = bytes(48)
+    if !tls12.prf(key, "master secret", context, mut out) { fail("PRF") }
+    for i in 0..48 { if out[i] != expected[i] { fail("PRF vector") } }
+}
+
+fn legacyDigest() {
+    seed = bytes(48)
+    seed[47] = 9
+    pub = bytes(97)
+    signed = [51,52,53]
+    signature = bytes(104)
+    size = p384.signFor(seed, signed, signed.len, 1027, mut signature)
+    if size == 0 || !p384.derive(seed, mut pub) ||
+        !p384.verify(pub, signed, signed.len, signature, size, 1027) { fail("P-384 with SHA-256") }
+}
+
+fn closeReply() {
+    pair = bytes(8)
+    if linuxsys.osSocketPair(mut pair) != 0 { fail("test socketpair") }
+    endpoints = sock.unpack(pair, 0)
+    peer = endpoints & 4294967295
+    fd = endpoints >> 32
+    rx = bytes(28)
+    tx = bytes(28)
+    tx[0] = 1
+    link = tls12.startRelay(fd, mut rx, mut tx)
+    if link.fd == ~0 { fail("start relay") }
+    wire = bytes(64)
+    plain = bytes(16)
+    warning = [1,90]
+    for i in 0..2 {
+        n = tls12.seal(mut rx, 21, warning, 2, mut wire)
+        if n == 0 || sock.send(peer, wire, 0, n, 3000) != n { fail("warning") }
+        warning[1] = 0
+    }
+    if sock.read(link.fd, mut plain, 0, 1, 3000) != 0 { fail("close_notify EOF") }
+    linuxsys.osShutdown(link.fd, 1)
+    if !readAlert(peer, mut tx, mut plain) || plain[0] != 1 || plain[1] != 0 { fail("close_notify reply") }
+    sock.close(link.fd)
+    status = bytes(4)
+    if linuxsys.osWait(link.pid, mut status) != link.pid || status[0] != 0 || status[1] != 0 { fail("warning status") }
+    sock.close(peer)
+    sock.close(fd)
+}
+
 fn main() {
+    offers()
+    legacyDigest()
+    expansion()
+    closeReply()
     receiveLimit()
     channel(0)
     channel(1)

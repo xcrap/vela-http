@@ -26,6 +26,9 @@ import http
 
 fn serve(req: string) -> Result {
     if http.method(req)? != "GET" || http.target(req)? != "/" { return failure("wrong request") }
+    if http.header(req, "user-agent")? == "loopback" && http.quicEarlyAccepted(req) {
+        return http.respond(req, 500, "", "ordinary fields delivered early")
+    }
     return http.respond(req, 200, "", "ok")
 }
 
@@ -101,7 +104,7 @@ class EarlyInterop(unittest.TestCase):
             conf.load_cert_chain(self.folder / "server.pem", self.folder / "server.key")
         return conf
 
-    def request(self, peer, ticket=None, *, controls_first=False):
+    def request(self, peer, ticket=None, *, controls_first=False, extra=()):
         config = self.conf(True)
         config.session_ticket = ticket
         tickets = []
@@ -115,7 +118,7 @@ class EarlyInterop(unittest.TestCase):
                 # Put the three unidirectional streams in the first
                 # early packet and the GET in another datagram.
                 flush(udp, quic)
-            http.send_headers(0, HEADERS, end_stream=True)
+            http.send_headers(0, HEADERS + list(extra), end_stream=True)
             status = handshake = None
             body = bytearray()
             end = time.monotonic() + 6
@@ -147,7 +150,7 @@ class EarlyInterop(unittest.TestCase):
                             return handshake, tickets[0]
             self.fail(f"timeout waiting for Vela server, handshake={handshake}")
 
-    def server_exchange(self, controls_first=False):
+    def server_exchange(self, controls_first=False, extra=(), early=True):
         marker = self.folder / "port"
         marker.unlink(missing_ok=True)
         with subprocess.Popen([self.exe, marker, "server"], cwd=self.folder) as proc:
@@ -156,8 +159,10 @@ class EarlyInterop(unittest.TestCase):
                 peer = (modern.LOCAL, int(port))
                 first, ticket = self.request(peer)
                 self.assertEqual(first, (False, False))
-                second, _ = self.request(peer, ticket, controls_first=controls_first)
-                self.assertEqual(second, (True, True))
+                if not early:
+                    ticket.max_early_data_size = None
+                second, _ = self.request(peer, ticket, controls_first=controls_first, extra=extra)
+                self.assertEqual(second, (True, early))
                 # The same credential offered again must fall back to a
                 # complete authenticated handshake on a different worker.
                 third, _ = self.request(peer, ticket)
@@ -167,8 +172,14 @@ class EarlyInterop(unittest.TestCase):
                 if proc.poll() is None:
                     proc.kill()
 
+    def test_resume_without_early_data(self):
+        self.server_exchange(early=False)
+
     def test_vela_server_single_use(self):
         self.server_exchange()
+
+    def test_normal_request_headers_defer_to_one_rtt(self):
+        self.server_exchange(extra=[(b"user-agent", b"loopback"), (b"accept", b"*/*")])
 
     def test_vela_server_controls_first(self):
         self.server_exchange(controls_first=True)
@@ -192,12 +203,19 @@ class EarlyInterop(unittest.TestCase):
                     offered = False
                     arrived_early = []
                     deadline = time.monotonic() + 10
-                    while proc.poll() is None and time.monotonic() < deadline:
+                    # An accepted 0-RTT request can finish before this peer
+                    # processes the queued client Finished. Drain the UDP
+                    # socket before checking both handshake events.
+                    while time.monotonic() < deadline:
+                        if proc.poll() is not None and len(results) == 2:
+                            break
                         for quic, http in peers.values():
                             flush(udp, quic)
                         try:
                             data, src = udp.recvfrom(2048)
                         except socket.timeout:
+                            if proc.poll() is not None:
+                                break
                             continue
                         if data[0] >> 4 == 13:
                             offered = True

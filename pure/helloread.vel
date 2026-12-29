@@ -11,7 +11,7 @@
 //
 // The only parameters this endpoint negotiates are TLS 1.3 (0x0304),
 // TLS_AES_128_GCM_SHA256 (0x1301), X25519 (0x001d) and Ed25519 (0x0807),
-// P-256 (0x0403) or RSA-PSS signatures. ALPN names are compared byte by byte with the caller's alpn
+// P-256 (0x0403), P-384 (0x0503) or RSA-PSS signatures. ALPN names are compared byte by byte with the caller's alpn
 // text. QUIC transport parameters (type 57) are copied opaquely and limited
 // to 4096 bytes.
 //
@@ -65,6 +65,17 @@ fn list16(input: u8[], start: u64, stop: u64) -> bool {
     return size == stop - start - 2 && (size & 1) == 0
 }
 
+// Both TLS versions accept a single, nonempty host_name without NULs.
+fn validSNI(input: u8[], start: u64, stop: u64) -> bool {
+    if start > stop || stop > input.len || stop - start < 6 ||
+        be16(input, start) != stop - start - 2 || input[start + 2] != 0 ||
+        be16(input, start + 3) != stop - start - 5 { return false }
+    for i in start + 5..stop {
+        if input[i] == 0 { return false }
+    }
+    return true
+}
+
 // True when input[at..at + size] holds exactly the bytes of name.
 fn sameName(input: u8[], at: u64, size: u64, name: string) -> bool {
     if size != name.len || at > input.len || size > input.len - at { return false }
@@ -108,6 +119,11 @@ fn clientVersions(input: u8[], start: u64, stop: u64) -> bool {
 // non-empty, no group repeats and the X25519 entry, which is required,
 // carries exactly 32 bytes. Its key is copied to pub.
 fn clientShares(input: u8[], start: u64, stop: u64, mut pub: u8[]) -> bool {
+    return sharesFor(input, start, stop, mut pub, false)
+}
+
+// A retry is possible only for a valid list with no X25519 share.
+fn sharesFor(input: u8[], start: u64, stop: u64, mut pub: u8[], retry: bool) -> bool {
     if stop - start < 2 || be16(input, start) != stop - start - 2 { return false }
     groups = array(64)
     count = 0
@@ -128,7 +144,7 @@ fn clientShares(input: u8[], start: u64, stop: u64, mut pub: u8[]) -> bool {
         }
         pos = pos + size
     }
-    return found
+    return found != retry
 }
 
 // ClientHello ALPN body: a non-empty len16 protocol_name_list of non-empty
@@ -273,6 +289,11 @@ fn client(input: u8[], n: u64, alpn: string, mut pub: u8[], mut session: u8[], m
 
 fn accepts(input: u8[], n: u64, alpn: string, scheme: u64, mut pub: u8[], mut session: u8[],
     mut params: u8[], mut info: u64[]) -> bool {
+    return checkOffer(input, n, alpn, scheme, mut pub, mut session, mut params, mut info, false)
+}
+
+fn checkOffer(input: u8[], n: u64, alpn: string, scheme: u64, mut pub: u8[], mut session: u8[],
+    mut params: u8[], mut info: u64[], retry: bool) -> bool {
     if n > input.len || pub.len < 32 || session.len < 32 || info.len < 2 ||
         alpn.len > 255 { return false }
     // Header (4), legacy_version (2) and random (32), then the session id
@@ -317,12 +338,7 @@ fn accepts(input: u8[], n: u64, alpn: string, scheme: u64, mut pub: u8[], mut se
         count = count + 1
         stop = pos + size
         if kind == 0 {
-            // One nonempty host_name with no embedded NUL octet.
-            if size < 6 || be16(input, pos) != size - 2 || input[pos + 2] != 0 ||
-                be16(input, pos + 3) != size - 5 { return false }
-            for j in pos + 5..stop {
-                if input[j] == 0 { return false }
-            }
+            if !validSNI(input, pos, stop) { return false }
         } else if kind == 41 {
             // An offer nobody selects still leads to a full handshake
             // (RFC 8446 section 4.2.11). It has to be well formed and last.
@@ -354,7 +370,7 @@ fn accepts(input: u8[], n: u64, alpn: string, scheme: u64, mut pub: u8[], mut se
             if info.len > 2 { info[2] = selected }
             have = have | 4
         } else if kind == 51 {
-            if !clientShares(input, pos, stop, mut pub) { return false }
+            if !sharesFor(input, pos, stop, mut pub, retry) { return false }
             have = have | 8
         } else if kind == 16 {
             listed = alpnList(input, pos, stop, alpn)
@@ -377,12 +393,76 @@ fn accepts(input: u8[], n: u64, alpn: string, scheme: u64, mut pub: u8[], mut se
     return true
 }
 
+// Compare the two already validated TCP offers for a group retry. Only
+// key_share and padding may change in a full, non-PSK handshake. Require
+// exactly one new KeyShareEntry for X25519 on the second flight.
+fn skipPadding(input: u8[], n: u64, pos: u64) -> u64 {
+    if pos + 4 <= n && be16(input, pos) == 21 { return pos + 4 + be16(input, pos + 2) }
+    return pos
+}
+
+fn consistentRetry(first: u8[], n: u64, second: u8[], m: u64) -> bool {
+    a = extensionsAt(first, n)
+    b = extensionsAt(second, m)
+    if a == 0 || a != b { return false }
+    for i in 4..a - 2 { if first[i] != second[i] { return false } }
+    share = false
+    while a < n && b < m {
+        a = skipPadding(first, n, a)
+        b = skipPadding(second, m, b)
+        if a == n && b == m { return share }
+        if a + 4 > n || b + 4 > m { return false }
+        kind = be16(first, a)
+        size = be16(first, a + 2)
+        length = be16(second, b + 2)
+        if kind != be16(second, b) || a + 4 + size > n || b + 4 + length > m { return false }
+        if kind == 51 {
+            if length != 38 || be16(second, b + 6) != 29 { return false }
+            share = true
+        } else {
+            if kind == 41 || kind == 42 || size != length { return false }
+            for i in 0..size { if first[a + 4 + i] != second[b + 4 + i] { return false } }
+        }
+        a = a + 4 + size
+        b = b + 4 + length
+    }
+    return share && skipPadding(first, n, a) == n && skipPadding(second, m, b) == m
+}
+
+// Our client already offered its sole group. A retry can only request
+// an opaque cookie. Return the offset of the complete cookie extension.
+fn retryCookie(input: u8[], n: u64) -> u64 {
+    if n < 44 || n > input.len || input[0] != 2 || be24(input, 1) != n - 4 ||
+        be16(input, 4) != 771 || !retryRandom(input, 6) || input[38] != 0 ||
+        be16(input, 39) != 4865 || input[41] != 0 || be16(input, 42) != n - 44 { return 0 }
+    pos = 44
+    cookie = 0
+    version = false
+    while pos < n {
+        if pos + 4 > n { return 0 }
+        kind = be16(input, pos)
+        size = be16(input, pos + 2)
+        if pos + 4 + size > n { return 0 }
+        if kind == 43 {
+            if version || size != 2 || be16(input, pos + 4) != 772 { return 0 }
+            version = true
+        } else if kind == 44 {
+            if cookie != 0 || size < 3 || be16(input, pos + 4) != size - 2 { return 0 }
+            cookie = pos
+        } else { return 0 }
+        pos = pos + 4 + size
+    }
+    if !version { return 0 }
+    return cookie
+}
+
 // ServerHello (handshake type 2) for a client with an empty session ID.
 //   legacy_version 0x0303, random[32] (not the HelloRetryRequest value),
 //   an empty legacy_session_id_echo, cipher suite 0x1301, compression 0,
-//   then extensions filling the message. Exactly supported_versions (43)
+//   then extensions filling the message. Required supported_versions (43)
 //   with body 0x0304 and key_share (51) with body 001d 0020 and a 32-byte
-//   key, copied to pub. Any other extension or a repeat is rejected.
+//   key, copied to pub. A selected PSK (41) is valid only after an offer.
+//   Any other extension or a repeat is rejected.
 fn server(input: u8[], n: u64, mut pub: u8[]) -> bool {
     choice = array(1)
     return serverChoice(input, n, mut pub, false, mut choice)

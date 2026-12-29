@@ -117,7 +117,9 @@ return `00 ff 41 0d 0a`.
   alternative names. The authenticated client and server entry points support
   mutual TLS. TCP handshakes do not offer resumption or early data.
   QUIC uses [tickets](pure/tickets.vel) and [qearly](pure/qearly.vel) for
-  opt-in resumption. TLS HelloRetryRequest remains unsupported.
+  opt-in resumption. On TCP, a TLS 1.3 server can request an advertised
+  X25519 share and a client can answer a cookie-only HelloRetryRequest.
+  QUIC uses its own Retry mechanism. Outbound TLS requires version 1.3.
 * [tlsio](pure/tlsio.vel) handles TCP records, post-handshake key updates and
   close alerts in a relay process. A successful handshake returns a plaintext
   channel over a local socket pair. Call `tlsio.finish` once and check its

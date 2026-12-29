@@ -48,8 +48,8 @@ fn certificateFetch(origin: string) -> Result {
 }
 
 // Refuse a file that can never supply evidence when it is configured. A
-// stale or scoped list loads. It cannot clear a certificate, and the
-// issuer's certificates fail until a usable list replaces it.
+// stale or out-of-scope list can be loaded but cannot clear a certificate.
+// Direct shards are matched against signed distribution points at use.
 fn crlUsable(der: u8[]) -> Result {
     kind = chain.listKind(der)
     if kind == 0 { return failure("expected a bundle of up to 32 DER or PEM X509 CRLs") }
@@ -75,6 +75,7 @@ fn crlBundle(path: string) -> Result<Blob> {
             if list.end == 0 { return failure(invalid) }
             der = snapshot(data, pos, list.end - pos)?
             crlUsable(der)?
+            count = count + 1
             for i in 0..der.len { push(mut out, der[i]) }
             pos = list.end
         } else if hPEMAt(data, pos, "-----BEGIN X509 CRL-----") {
@@ -86,13 +87,20 @@ fn crlBundle(path: string) -> Result<Blob> {
                 !hPEMAt(data, end, "-----END X509 CRL-----") { return failure(invalid) }
             der = hPEMBase64(data, inner, end)?
             crlUsable(der)?
+            count = count + 1
             for i in 0..der.len { push(mut out, der[i]) }
-            pos = end + 22
-            while pos < data.len && (data[pos] == 10 || data[pos] == 13 || data[pos] == 32 || data[pos] == 9) {
-                pos = pos + 1
+            pos = hPEMTrail(data, end + 22)
+            if pos == hPEMNone() { return failure(invalid) }
+        } else {
+            // Permit blank lines and # comments between complete PEM blocks.
+            // Unknown blocks or arbitrary trailing bytes remain errors.
+            stop = hPEMNextLine(data, pos)
+            while pos < stop && (data[pos] == 32 || data[pos] == 9) { pos = pos + 1 }
+            if pos < stop && data[pos] != '#' && data[pos] != 10 && data[pos] != 13 {
+                return failure(invalid)
             }
-        } else { return failure(invalid) }
-        count = count + 1
+            pos = stop
+        }
         if count > 32 { return failure(invalid) }
     }
     if count == 0 { return failure(invalid) }

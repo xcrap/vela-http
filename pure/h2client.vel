@@ -530,22 +530,23 @@ fn muxSchedule(mut state: u64[], mut lanes: u64[], requests: u8[], mut wire: u8[
         sent = lanes[at + laneSent]
         count = lanes[at + laneCount]
         available = state[muxInitial] + lanes[at + laneCredit]
-        if lanes[at + laneStream] == 0 || sent == count || sent >= available ||
-            (state[muxStarted] == 0 && sent != 0) { continue }
-        n = count - sent
-        if n > 16384 { n = 16384 }
-        if n > state[muxWindow] { n = state[muxWindow] }
-        if n > available - sent { n = available - sent }
-        flags = 0
-        if sent + n == count { flags = 1 }
-        h2.frameHead(mut wire, 0, h2.Frame(0, flags, lanes[at + laneStream], n))
-        start = index * muxMessage + lanes[at + lanePrefix] + sent
-        if !linuxsys.copy(mut wire, 9, requests, start, n) { return false }
-        state[muxQueued] = 9 + n
-        state[muxWindow] = state[muxWindow] - n
-        lanes[at + laneSent] = sent + n
-        state[muxCursor] = (index + 1) % muxSlots
-        return true
+        if lanes[at + laneStream] != 0 && sent < count && sent < available &&
+            (state[muxStarted] != 0 || sent == 0) {
+            n = count - sent
+            if n > 16384 { n = 16384 }
+            if n > state[muxWindow] { n = state[muxWindow] }
+            if n > available - sent { n = available - sent }
+            flags = 0
+            if sent + n == count { flags = 1 }
+            h2.frameHead(mut wire, 0, h2.Frame(0, flags, lanes[at + laneStream], n))
+            start = index * muxMessage + lanes[at + lanePrefix] + sent
+            if !linuxsys.copy(mut wire, 9, requests, start, n) { return false }
+            state[muxQueued] = 9 + n
+            state[muxWindow] = state[muxWindow] - n
+            lanes[at + laneSent] = sent + n
+            state[muxCursor] = (index + 1) % muxSlots
+            return true
+        }
     }
     return true
 }
@@ -765,8 +766,10 @@ fn muxFrame(frame: h2.Frame, payload: u8[], mut state: u64[], mut lanes: u64[], 
     }
     if streaming {
         if !muxReport(owner, event, 6, lanes, at, payload, 0, 0, fields) { return false }
-    } else if !muxReport(owner, event, 1, lanes, at, view(bodies, bodyAt, size), 0, size,
-        view(sections, sectionAt, lanes[at + laneFields])) { return false }
+    } else {
+        section = snapshot(sections, sectionAt, lanes[at + laneFields])
+        if !section.ok || !muxReport(owner, event, 1, lanes, at, bodies, bodyAt, size, section.value) { return false }
+    }
     muxClear(mut lanes, at)
     return true
 }
@@ -908,14 +911,15 @@ fn multiplex(fd: u64, owner: u64, initial: Connection, maxStreams: u64,
         until = ~0
         for i in 0..muxSlots {
             at = i * muxWords
-            if lanes[at + laneOrder] == 0 { continue }
-            id = lanes[at + laneStream]
-            deadline = lanes[at + laneDeadline]
-            if id > state[muxLastID] || (id == 0 && retiring) {
-                if !muxFail(owner, event, mut lanes, at, mut state, mut wire, 0) { return false }
-            } else if deadline <= now {
-                if !muxFail(owner, event, mut lanes, at, mut state, mut wire, 8) { return false }
-            } else if deadline < until { until = deadline }
+            if lanes[at + laneOrder] != 0 {
+                id = lanes[at + laneStream]
+                deadline = lanes[at + laneDeadline]
+                if id > state[muxLastID] || (id == 0 && retiring) {
+                    if !muxFail(owner, event, mut lanes, at, mut state, mut wire, 0) { return false }
+                } else if deadline <= now {
+                    if !muxFail(owner, event, mut lanes, at, mut state, mut wire, 8) { return false }
+                } else if deadline < until { until = deadline }
+            }
         }
         if until == ~0 {
             if draining || retiring || state[muxLimit] == 0 {

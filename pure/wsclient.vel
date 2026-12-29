@@ -45,6 +45,10 @@ fn validUpgrade(raw: u8[], n: u64, key: u8[]) -> bool {
 }
 
 fn upgrade(fd: u64, host: string, port: u64, path: string, mut input: u8[]) -> u64 {
+    return upgradeFor(fd, host, port, path, mut input, 80)
+}
+
+fn upgradeFor(fd: u64, host: string, port: u64, path: string, mut input: u8[], defaultPort: u64) -> u64 {
     if !client.validHost(host) || port == 0 || port > 65535 || path.len == 0 || path[0] != '/' ||
         input.len < 14 { return ~0 }
     for c in path { if c < 33 || c > 126 || c == '#' || c == 92 { return ~0 } }
@@ -56,8 +60,10 @@ fn upgrade(fd: u64, host: string, port: u64, path: string, mut input: u8[]) -> u
     n = client.put(mut out, n, path)
     n = client.put(mut out, n, " HTTP/1.1\r\nHost: ")
     n = client.put(mut out, n, host)
-    n = client.put(mut out, n, ":")
-    n = client.decimal(mut out, n, port)
+    if port != defaultPort {
+        n = client.put(mut out, n, ":")
+        n = client.decimal(mut out, n, port)
+    }
     n = client.put(mut out, n, "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ")
     n = serve.copy(mut out, n, key, 0, 24)
     n = client.put(mut out, n, "\r\n\r\n")

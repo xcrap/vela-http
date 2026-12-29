@@ -233,8 +233,8 @@ class HttpsProxy(unittest.TestCase):
             channel = Tunnel(proxy, self.context(True))
             with self.assertRaises((OSError, EOFError)):
                 channel.call(channel.tls.do_handshake)
-        self.request(SECURE, "badproxy", mismatch, b"proxy TLS handshake failed")
-        self.request("https://wrong.test/path", "mismatch", mismatch, b"TLS handshake failed")
+        self.request(SECURE, "badproxy", mismatch, b"proxy TLS handshake failed (local alert 42, certificate rejected)")
+        self.request("https://wrong.test/path", "mismatch", mismatch, b"TLS handshake failed (local alert 42, certificate rejected)")
         self.request(PLAIN, "untrusted", error=b"TLS requires")
         self.request(PLAIN, "identity", error=b"TLS settings require HTTPS")
 

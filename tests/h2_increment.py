@@ -18,12 +18,36 @@ import modern
 ROOT = Path(__file__).resolve().parents[3]
 PROGRAM = client_mux.PROGRAM + r'''
 
+fn checkLane(id: string, index: u64) -> Result {
+    response = http.response(http.wait(id)?)
+    lane = http.findHeader(response.headers, "x-lane")?
+    body = response.body
+    if response.status != 200 || lane != text(index) || body.len != 65567 + index {
+        return failure("wrong lane header or length for " + text(index))
+    }
+    for i in 0..body.len {
+        if body[i] != 'a' + index * 13 + i % 13 { return failure("wrong lane data at " + text(i)) }
+    }
+    return success("")
+}
+
 fn main() {
     q = http.request("GET", arg(1))
     timeout = 15000
     if arg(2) == "poll" || arg(2) == "download" || arg(2) == "upload" { timeout = 45000 }
     q.options = http.version(http.options(2000, timeout, 0, 0, 0), "HTTP/2")?
     if arg(3) != "" { q.options = http.trust(q.options, arg(3))? }
+    if arg(2) == "lanes" {
+        q.session = http.session()?
+        q.url = arg(1) + "0"
+        first = http.submit(q)?
+        q.url = arg(1) + "1"
+        second = http.submit(q)?
+        checkLane(second, 1)?
+        checkLane(first, 0)?
+        http.closeSession(q.session)?
+        return
+    }
     if arg(2) == "follow" {
         q.session = http.session()?
         q.options = http.version(http.options(2000, 5000, 1, 1, 20), "HTTP/2")?
@@ -343,6 +367,42 @@ class Client(unittest.TestCase):
 
     def test_submit_interleaved_responses(self):
         self.multiplex('mux')
+
+    def test_buffered_lane_offsets_across_report_packets(self):
+        # Keep both lanes live through the 64 KiB local packet boundary.
+        with self.connect('lanes') as (sock, listener):
+            sock.sendall(frame(4) + frame(4, 1))
+            second = receive(sock)
+            if second == (4, 1, 0, b''):
+                second = receive(sock)
+            self.assertEqual(second[:3], (1, 5, 3))
+            bodies = {}
+            for sid, headers in ((1, self.first_headers), (3, second[3])):
+                path = re.search(rb'\x04\x02/([01])', headers)
+                self.assertIsNotNone(path, headers)
+                index = int(path[1])
+                pattern = (b'abcdefghijklm', b'nopqrstuvwxyz')[index]
+                size = 65567 + index
+                bodies[sid] = (pattern * (size // len(pattern) + 1))[:size]
+                sock.sendall(frame(1, 4, sid, b'\x88\x00\x06x-lane\x01' + path[1]))
+            self.assertNotEqual(bodies[1], bodies[3])
+            credit = {0: 65535, 1: 65535, 3: 65535}
+            for offset in range(0, max(map(len, bodies.values())), 16384):
+                for sid in (3, 1):
+                    data = bodies[sid][offset:offset + 16384]
+                    while min(credit[0], credit[sid]) < len(data):
+                        kind, flags, stream, payload = receive(sock)
+                        if kind == 4:
+                            self.assertEqual((flags, stream, payload), (1, 0, b''))
+                            continue
+                        self.assertEqual(kind, 8)
+                        credit[stream] += int.from_bytes(payload, 'big')
+                    credit[0] -= len(data)
+                    credit[sid] -= len(data)
+                    end = offset + len(data) == len(bodies[sid])
+                    sock.sendall(frame(0, int(end), sid, data))
+            self.check()
+            self.assertFalse(select.select([listener], [], [], 0)[0], "extra TCP connection")
 
     def test_cancel_one_live_stream_preserves_siblings(self):
         self.multiplex('muxcancel')

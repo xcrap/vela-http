@@ -47,6 +47,13 @@ fn admission() {
     expect(linuxsys.copy(mut token, 0, reply, 20, 45), "token")
     initial(mut data, 0, token, 45)
     expect(linuxsys.copy(mut data, 6, reply, 12, 8), "Retry ID")
+    server = array(4608)
+    ids = bytes(60)
+    server[10] = 1
+    server[1] = 1200
+    server[3720] = 1
+    expect(qretry.restore(mut server, mut ids, data) && server[22] == 1 && server[11] == 8 &&
+        qretry.same(original, 0, ids, 0, 8), "original CID after Retry")
     for required in 0..2 {
         expect(qretry.admit(secret, required == 1, peer, data, 1200, mut reply) == 2, "valid token")
         // Every bound input matters even when no token is required.
@@ -72,7 +79,18 @@ fn admission() {
         sock.pack(mut token, 0, sock.now() - 5000 - late * 6000, 8)
         expect(qretry.authenticate(secret, peer, retry, source, 5, token, mut digest) &&
             linuxsys.copy(mut token, 29, digest, 0, 16) && linuxsys.copy(mut data, 21, token, 0, 45), "sign")
-        expect(qretry.admit(secret, false, peer, data, 1200, mut reply) == 2 * (1 - late), "token lifetime")
+        got = qretry.admit(secret, false, peer, data, 1200, mut reply)
+        if late == 0 { expect(got == 2, "token lifetime") }
+        else {
+            initialSecret = bytes(32)
+            material = bytes(44)
+            reason = bytes(4)
+            info = array(3)
+            expect(got == 44 && qpacket.initial(retry, 8, true, mut initialSecret) &&
+                qpacket.keys(initialSecret, mut material) &&
+                qpacket.open(material, 0, reply, got, 22, mut reason, mut info) == 4 &&
+                reason[0] == 28 && reason[1] == 11, "expired Retry carries INVALID_TOKEN")
+        }
     }
 }
 
@@ -115,4 +133,20 @@ fn main() {
     expect(!qretry.tag(cid, 21, long, 20, mut tag) && !qretry.tag(cid, 8, long, 1351, mut tag) &&
         !qretry.tag(cid, 8, long, 20, mut short), "Retry bounds")
     admission()
+    // Ordinary 8-byte client and server IDs, one Retry per connection.
+    io = array(4608)
+    io[11] = 8
+    ids = bytes(60)
+    retry = bytes(40)
+    retry[0] = 240
+    retry[4] = 1
+    retry[5] = 8
+    retry[14] = 8
+    retry[15] = 99
+    retry[23] = 7
+    expect(qretry.tag(ids, 8, retry, 24, mut tag) &&
+        linuxsys.copy(mut retry, 24, tag, 0, 16) &&
+        qretry.accept(mut io, mut ids, retry, 40) && ids[40] == 99 &&
+        qretry.matches(io, retry, 15, 8) && !qretry.accept(mut io, mut ids, retry, 40),
+        "client Retry processing")
 }

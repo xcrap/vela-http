@@ -4,11 +4,12 @@
 //
 // Transport fields shared with the send and receive halves:
 //   field 0  descriptor carrying the application bytes. Plain ws:// clients
-//            and every accepted server socket: the connected TCP descriptor.
-//            wss:// clients: tlsio.Channel.fd, the local socketpair end that
+//            and plaintext server sockets: the connected TCP descriptor.
+//            wss:// connections: tlsio.Channel.fd, the local socketpair end that
 //            the TLS relay process encrypts. Use sock.read and sock.send on
 //            field 0 in every case.
-//   field 4  tlsio.Channel.pid of that relay process, 0 without client TLS.
+//   field 4  relay process ID for a TLS client or directly accepted WSS.
+//            A worker leaves the relay in its supervisor.
 //   field 12 the exit watch + 1 of that relay, see tlsio.watch.
 //   Shutdown: call hOpenFinish, which stops the relay and closes field 0.
 //            Then OR bit 4 into field 6.
@@ -48,7 +49,7 @@ fn hOpenSlot(client: u64, timeout: u64) -> u64 {
 fn hOpenFinish(id: u64, graceful: bool) {
     fd = slotGet(id, 0)
     if fd > 2147483647 { return }
-    if slotGet(id, 1) != 1 {
+    if slotGet(id, 1) != 1 && slotGet(id, 4) == 0 {
         sock.close(fd)
         return
     }
@@ -195,13 +196,14 @@ fn hOpenClient(id: u64, host: string, port: u64, secure: bool, timeout: u64, hea
     fd = tcp
     if secure {
         guard = tlsio.watch()
-        channel = openTLSUntil(tcp, host, "http/1.1", "", deadline, guard.far)
+        detail = array(1)
+        channel = openTLSDetail(tcp, host, "http/1.1", "", deadline, guard.far, mut detail)
         sock.close(guard.far)
         if channel.fd == sock.error() || channel.pid == 0 {
             if channel.fd != sock.error() && channel.fd != tcp { sock.close(channel.fd) }
             sock.close(tcp)
             sock.close(guard.near)
-            return failure("WebSocket TLS handshake or certificate verification failed")
+            return failure(hcTLSFailure("WebSocket TLS handshake or certificate verification failed", detail[0]))
         }
         // The relay process holds its own copy of the TCP descriptor.
         if channel.fd != tcp { sock.close(tcp) }
@@ -306,7 +308,7 @@ fn hOpenServer(id: u64, request: string, reply: u8[], n: u64, timeout: u64) -> R
     owner = slotGet(hsRequest(request), 1)
     if slotGet(owner, 27) != 0 { slotSet(id, 28, owner) }
     early = hostRemainder(request)?
-    fd = hostDetach(request)?
+    fd = hostDetach(request, id)?
     slotSet(id, 0, fd)
     deadline = sock.now() + timeout
     if reply.len < 2 || n > reply.len - 2 || sock.send(fd, reply, 2, n, timeout) != n {

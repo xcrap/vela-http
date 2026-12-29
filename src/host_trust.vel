@@ -108,5 +108,6 @@ fn hostBundle(path: string, identity: bool) -> Result<Blob> {
     if anchors.len == 0 { return failure("no supported TLS trust certificate") }
     out = heap(anchors.len)
     for i in 0..anchors.len { out[i] = anchors[i] }
+    if identity { chain.localIdentity(out, cert.utcNow())? }
     return success(freeze(out))
 }

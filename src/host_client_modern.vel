@@ -236,6 +236,8 @@ fn hcQuicOpen(id: u64, origin: HostURL, method: string, fields: string, body: u8
     ids = bytes(60)
     if pin.len < 32 || !quic.init(mut io, mut ids, false) { return failure("HTTP/3 initialization failed") }
     io[2] = slotGet(id, 4)
+    now = sock.now()
+    if io[2] > now + 10000 { io[4354] = io[2] - now }
     if pooled { io[2] = hcMuxSetupUntil(id, origin) }
     io[27] = 16_777_216 + 32768
     sink = 0
@@ -293,6 +295,7 @@ fn hcQuicOpen(id: u64, origin: HostURL, method: string, fields: string, body: u8
         slotSet(id, 10, 3)
         return success("")
     }
+    if quic.oversized(io) { return failure("HTTP/3 response too large") }
     if count == 0 || count > buf.len { return failure("HTTP/3 response failed") }
     return hcH3Reply(id, origin, buf, count, section, info)
 }
@@ -483,6 +486,11 @@ fn hcMuxReport(id: u64, event: u64, buf: u8[], section: u8[], info: u64[]) -> Re
     fd = slotGet(id, 25) - 1
     token = info[4]
     error = "HTTP session report failed"
+    if event == 7 {
+        reason = textBytes("HTTP/3 response too large")?
+        if !hcMuxPacket(fd, token, 3, reason, 0, reason.len) { return failure(error) }
+        return success("")
+    }
     if event == 3 || event == 6 {
         code = 2
         if event == 3 { code = 3 }
@@ -511,7 +519,7 @@ fn hcMuxReport(id: u64, event: u64, buf: u8[], section: u8[], info: u64[]) -> Re
         if !hcMuxBytes(fd, token, response, 0, n) { return failure(error) }
     } else {
         hcMuxFields(fd, token, info[8], section, info[1])?
-        if !hcMuxBytes(fd, token, buf, 0, size) { return failure(error) }
+        if !hcMuxBytes(fd, token, buf, info[7], size) { return failure(error) }
     }
     if !hcMuxPacket(fd, token, 2, buf, 0, 0) { return failure(error) }
     return success("")

@@ -66,4 +66,19 @@ fn main() {
     emit(mut a, mut fresh)
     read(mut b, fresh, 4)
     if b[3457] != 2 || b[3458] != 2 { fail("phase wraparound") }
+    qupdate.sample(mut b, 800)
+    if qupdate.probeInterval(b) <= 1000 { fail("slow path probe interval") }
+    b[3436] = 1
+    b[3460] = 1
+    b[3464] = sock.now()
+    if qupdate.start(mut b) { fail("rotation before three slow path probe intervals") }
+    b[3464] = sock.now() - 3 * qupdate.probeInterval(b)
+    b[8] = b[3459] + qupdate.updateInterval()
+    header = bytes(11)
+    header[0] = 65
+    header[9] = b[8] / 256
+    header[10] = b[8] % 256
+    content = [1,0,0,0]
+    if qupdate.seal(mut b, b[8], mut header, 11, content, 4, mut fresh) == 0 ||
+        b[3457] != 3 { fail("automatic key rotation") }
 }

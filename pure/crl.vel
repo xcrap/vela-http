@@ -9,7 +9,86 @@ fn same(a: u8[], start: u64, end: u64, b: u8[], first: u64, last: u64) -> bool {
         end <= a.len && last <= b.len && certnames.equal(a, start, b, first, end - start, false)
 }
 
-fn extensions(data: u8[], start: u64, end: u64, entry: bool, mut layout: u64[]) -> bool {
+// Match a complete URI in a direct, all-reason certificate distribution
+// point. The URI is signed twice. Do not compare normalized fetch URLs.
+fn advertised(leaf: u8[], points: cert.Field, data: u8[], uri: cert.Field) -> bool {
+    list = cert.field(leaf, points.data, points.end, 48)
+    if list.end != points.end || list.data >= list.end { return false }
+    at = list.data
+    found = false
+    while at < list.end {
+        item = cert.field(leaf, at, list.end, 48)
+        if item.data >= item.end { return false }
+        point = cert.field(leaf, item.data, item.end, 160)
+        if point.end == item.end {
+            // Extra fields (reasons or cRLIssuer) make this DP ineligible.
+            names = cert.field(leaf, point.data, point.end, 160)
+            if names.end == point.end {
+                if names.data >= names.end { return false }
+                pos = names.data
+                while pos < names.end {
+                    name = cert.field(leaf, pos, names.end, leaf[pos])
+                    if name.data >= name.end { return false }
+                    if leaf[pos] == 134 && same(leaf, name.data, name.end, data, uri.data, uri.end) {
+                        found = true
+                    }
+                    pos = name.end
+                }
+            }
+        }
+        at = item.end
+    }
+    return found
+}
+
+// RFC 5280 6.3.3. A direct shard can narrow its scope by fullName URI
+// and/or certificate class. Partial reasons, indirect, attribute-only and
+// relative names cannot establish complete status here.
+fn covers(data: u8[], value: cert.Field, leaf: u8[], lp: u64[]) -> bool {
+    scope = cert.field(data, value.data, value.end, 48)
+    if scope.end != value.end || scope.data >= scope.end { return false }
+    pos = scope.data
+    if data[pos] == 160 {
+        wrapper = cert.field(data, pos, scope.end, 160)
+        names = cert.field(data, wrapper.data, wrapper.end, 160)
+        if names.end != wrapper.end || names.data >= names.end { return false }
+        points = certnames.extensionValue(leaf, lp, 31)
+        at = names.data
+        matched = false
+        count = 0
+        while at < names.end {
+            uri = cert.field(data, at, names.end, 134)
+            if uri.data >= uri.end || uri.end - uri.data > 2048 || count >= 32 { return false }
+            colon = false
+            for i in uri.data..uri.end {
+                if data[i] <= 32 || data[i] >= 127 { return false }
+                if data[i] == ':' && i > uri.data && i + 1 < uri.end { colon = true }
+            }
+            if !colon { return false }
+            if !matched && advertised(leaf, points, data, uri) { matched = true }
+            count = count + 1
+            at = uri.end
+        }
+        if !matched { return false }
+        pos = wrapper.end
+    }
+    if pos == scope.end { return true }
+    tag = data[pos]
+    if tag != 129 && tag != 130 { return false }
+    flag = cert.field(data, pos, scope.end, tag)
+    if flag.end != scope.end || flag.end - flag.data != 1 || data[flag.data] != 255 { return false }
+    // The path verifier has already checked basicConstraints including
+    // pathLenConstraint. Missing or empty constraints describe an end entity.
+    basic = certnames.extensionValue(leaf, lp, 19)
+    if basic.end == 0 { return tag == 129 }
+    seq = cert.field(leaf, basic.data, basic.end, 48)
+    if seq.end != basic.end { return false }
+    if seq.data == seq.end { return tag == 129 }
+    ca = cert.field(leaf, seq.data, seq.end, 1)
+    return tag == 130 && ca.end - ca.data == 1 && leaf[ca.data] == 255
+}
+
+fn extensions(data: u8[], start: u64, end: u64, entry: bool, leaf: u8[], lp: u64[], mut layout: u64[]) -> bool {
     list = cert.field(data, start, end, 48)
     if list.end != end || list.data == end { return false }
     seen = array(32)
@@ -21,13 +100,23 @@ fn extensions(data: u8[], start: u64, end: u64, entry: bool, mut layout: u64[]) 
         oid = cert.field(data, ext.data, ext.end, 6)
         if !certnames.oid(data, oid) || !certnames.unique(data, ext.data, oid, mut seen, count) { return false }
         count = count + 1
-        // All supported extensions are noncritical. Reject scoped, delta
-        // or indirect lists even when the producer omits criticality.
-        value = cert.field(data, oid.end, ext.end, 4)
-        if value.end != ext.end || value.data == value.end { return false }
+        kind = 0
         if oid.end - oid.data == 3 && data[oid.data] == 85 && data[oid.data + 1] == 29 {
             kind = data[oid.data + 2]
-            if kind == 27 || kind == 28 || kind == 29 { return false }
+        }
+        if kind == 27 || kind == 29 { return false }
+        pos = oid.end
+        if kind == 28 {
+            // issuingDistributionPoint must be critical and CRL-wide.
+            flag = cert.field(data, pos, ext.end, 1)
+            if entry || flag.end - flag.data != 1 || data[flag.data] != 255 { return false }
+            pos = flag.end
+        }
+        value = cert.field(data, pos, ext.end, 4)
+        if value.end != ext.end || value.data == value.end { return false }
+        if kind == 28 {
+            if !covers(data, value, leaf, lp) { return false }
+        } else {
             if kind == 35 && !entry {
                 layout[6] = value.data
                 layout[7] = value.end
@@ -198,16 +287,17 @@ fn revoked(data: u8[], at: u64, end: u64, leaf: u8[], lp: u64[], v2: bool, mut l
             (data[id.data] == 0 && (n == 1 || data[id.data + 1] < 128)) { return 0 }
         if same(data, id.data, id.end, leaf, lp[2], lp[3]) { result = 2 }
         next = dateEnd(data, id.end, item.end)
-        if next == 0 || (next < item.end && (!v2 || !extensions(data, next, item.end, true, mut layout))) { return 0 }
+        if next == 0 || (next < item.end && (!v2 || !extensions(data, next, item.end, true, leaf, lp, mut layout))) { return 0 }
         pos = item.end
     }
     return result
 }
 
-// Layout shares the signature slots with chain.hChainLayout. The authority
-// key identifier, if present, occupies extension slots 6..8.
-fn inspect(data: u8[], leaf: u8[], lp: u64[], now: u64, mut p: u64[]) -> u64 {
-    if p.len < 19 || lp.len < 19 || data.len < 16 || data.len > 1_048_576 { return 0 }
+// Only signature coordinates are shared with chain.hChainLayout. The
+// authority key identifier uses the separate extension facts array.
+fn inspect(data: u8[], leaf: u8[], lp: u64[], now: u64, mut p: u64[], mut facts: u64[]) -> u64 {
+    if p.len < 19 || lp.len < 19 || facts.len < 9 || data.len < 16 || data.len > 1_048_576 { return 0 }
+    facts[8] = 0
     envelope = cert.field(data, 0, data.len, 48)
     if envelope.end != data.len { return 0 }
     tbs = cert.field(data, envelope.data, envelope.end, 48)
@@ -232,12 +322,12 @@ fn inspect(data: u8[], leaf: u8[], lp: u64[], now: u64, mut p: u64[]) -> u64 {
     if next < tbs.end && data[next] == 48 {
         list = cert.field(data, next, tbs.end, 48)
         if list.end == 0 { return 0 }
-        result = revoked(data, list.data, list.end, leaf, lp, v2, mut p)
+        result = revoked(data, list.data, list.end, leaf, lp, v2, mut facts)
         next = list.end
     }
     if next < tbs.end {
         wrapper = cert.field(data, next, tbs.end, 160)
-        if !v2 || wrapper.end != tbs.end || !extensions(data, wrapper.data, wrapper.end, false, mut p) { return 0 }
+        if !v2 || wrapper.end != tbs.end || !extensions(data, wrapper.data, wrapper.end, false, leaf, lp, mut facts) { return 0 }
     }
     signer = cert.field(data, tbs.end, envelope.end, 48)
     if signer.end == 0 || !same(data, pos, alg.end, data, tbs.end, signer.end) { return 0 }

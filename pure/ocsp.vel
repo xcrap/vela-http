@@ -1,4 +1,4 @@
-// OCSP v1 (RFC 6960). A single unsigned SHA-256 CertID request, and a
+// OCSP v1 (RFC 6960). A single unsigned CertID request and a
 // BasicOCSPResponse from the verified issuer or its authorized responder.
 // The chain verifier authenticates both the signer and the signed bytes.
 import cert
@@ -21,41 +21,63 @@ fn keyBits(issuer: u8[], ip: u64[]) -> cert.Field {
     return cert.Field(bits.data + 1, bits.end)
 }
 
-fn hashed(data: u8[], first: u64, stop: u64, mut out: u8[], at: u64) -> bool {
+fn hashed(data: u8[], first: u64, stop: u64, size: u64, mut out: u8[], at: u64) -> bool {
     if first >= stop || stop > data.len || stop - first > 16384 { return false }
-    value = heap(stop - first)
     digest = bytes(32)
-    return linuxsys.copy(mut value, 0, data, first, value.len) &&
-        sha256.hash(value, value.len, mut digest) && linuxsys.copy(mut out, at, digest, 0, 32)
+    if size == 20 {
+        if !responderHash(data, cert.Field(first, stop), mut digest) { return false }
+    } else {
+        value = heap(stop - first)
+        if size != 32 || !linuxsys.copy(mut value, 0, data, first, value.len) ||
+            !sha256.hash(value, value.len, mut digest) { return false }
+    }
+    return linuxsys.copy(mut out, at, digest, 0, size)
 }
 
-fn request(leaf: u8[], lp: u64[], issuer: u8[], ip: u64[], mut out: u8[]) -> u64 {
+// RFC 5019 uses a 20-byte CertID hash. Only an explicit malformedRequest
+// permits one retry. A signed error, unknown status, transport error or
+// invalid evidence cannot trigger that retry.
+fn retryID(data: u8[], n: u64) -> bool {
+    malformed = [48,3,10,1,1]
+    return n == malformed.len && n <= data.len && certnames.equal(data, 0, malformed, 0, n, false)
+}
+
+fn request(leaf: u8[], lp: u64[], issuer: u8[], ip: u64[], shortID: bool, mut out: u8[]) -> u64 {
     if lp.len < 19 || ip.len < 19 || lp[2] >= lp[3] || lp[3] > leaf.len ||
         lp[6] >= lp[7] || lp[7] > leaf.len || ip[10] >= ip[11] || ip[11] > issuer.len ||
         ip[11] - ip[10] != lp[7] - lp[6] ||
         !certnames.equal(leaf, lp[6], issuer, ip[10], lp[7] - lp[6], false) { return 0 }
     width = lp[3] - lp[2]
-    n = 95 + width
-    if width > 20 || n > out.len { return 0 }
     bits = keyBits(issuer, ip)
-    if bits.end == 0 { return 0 }
+    if bits.end == 0 || width > 20 { return 0 }
+    alg = [48,13,6,9,96,134,72,1,101,3,4,2,1,5,0]
+    legacy = [48,9,6,5,43,14,3,2,26,5,0]
+    size = 32
+    at = 10 + alg.len
+    if shortID {
+        size = 20
+        at = 10 + legacy.len
+        if !linuxsys.copy(mut out, 10, legacy, 0, legacy.len) { return 0 }
+    } else if !linuxsys.copy(mut out, 10, alg, 0, alg.len) { return 0 }
+    key = at + size + 2
+    serial = key + size + 2
+    n = serial + 2 + width
+    if n > out.len { return 0 }
     // OCSPRequest / TBSRequest / requestList / Request / CertID. All
     // lengths stay below 128 octets, even for a 20-octet positive serial.
     for i in 0..5 {
         out[i * 2] = 48
         out[i * 2 + 1] = n - i * 2 - 2
     }
-    alg = [48,13,6,9,96,134,72,1,101,3,4,2,1,5,0]
-    if !linuxsys.copy(mut out, 10, alg, 0, alg.len) { return 0 }
-    out[25] = 4
-    out[26] = 32
-    out[59] = 4
-    out[60] = 32
-    out[93] = 2
-    out[94] = width
-    if !hashed(leaf, lp[6], lp[7], mut out, 27) ||
-        !hashed(issuer, bits.data, bits.end, mut out, 61) ||
-        !linuxsys.copy(mut out, 95, leaf, lp[2], width) { return 0 }
+    out[at] = 4
+    out[at + 1] = size
+    out[key] = 4
+    out[key + 1] = size
+    out[serial] = 2
+    out[serial + 1] = width
+    if !hashed(leaf, lp[6], lp[7], size, mut out, at + 2) ||
+        !hashed(issuer, bits.data, bits.end, size, mut out, key + 2) ||
+        !linuxsys.copy(mut out, serial + 2, leaf, lp[2], width) { return 0 }
     return n
 }
 
@@ -175,15 +197,19 @@ fn revoked(data: u8[], value: cert.Field, produced: u64) -> bool {
 }
 
 // Require one unambiguous SingleResponse matching the original CertID.
-// Accept SHA-256 AlgorithmIdentifier with either NULL or absent parameters.
+// Allow the requested AlgorithmIdentifier with NULL or absent parameters.
 fn single(data: u8[], responses: cert.Field, req: u8[], n: u64, now: u64, produced: u64) -> u64 {
     item = cert.field(data, responses.data, responses.end, 48)
     if item.end == 0 || item.end != responses.end { return 0 }
     id = cert.field(data, item.data, item.end, 48)
     alg = cert.field(data, id.data, id.end, 48)
-    if alg.end == 0 || (alg.end - alg.data != 11 && alg.end - alg.data != 13) ||
-        !certnames.equal(data, alg.data, req, 12, alg.end - alg.data, false) ||
-        id.end - alg.end != n - 25 || !certnames.equal(data, alg.end, req, 25, n - 25, false) ||
+    expected = cert.field(req, 10, n, 48)
+    width = alg.end - alg.data
+    want = expected.end - expected.data
+    if expected.end == 0 || alg.end == 0 || (width != want && width + 2 != want) ||
+        !certnames.equal(data, alg.data, req, expected.data, width, false) ||
+        id.end - alg.end != n - expected.end ||
+        !certnames.equal(data, alg.end, req, expected.end, n - expected.end, false) ||
         id.end >= item.end { return 0 }
     tag = data[id.end]
     state = cert.field(data, id.end, item.end, tag)
@@ -197,7 +223,7 @@ fn single(data: u8[], responses: cert.Field, req: u8[], n: u64, now: u64, produc
     wrapper = cert.field(data, current.end, item.end, 160)
     next = cert.field(data, wrapper.data, wrapper.end, 24)
     until = timeValue(data, next)
-    if next.end != wrapper.end || until == ~0 || until <= now || !extensions(data, wrapper.end, item.end) {
+    if next.end != wrapper.end || until == ~0 || until <= now || until <= produced || !extensions(data, wrapper.end, item.end) {
         return 0
     }
     return result
@@ -205,9 +231,9 @@ fn single(data: u8[], responses: cert.Field, req: u8[], n: u64, now: u64, produc
 
 // At most one signer certificate and an optional exact copy of the known
 // issuer. No path building, trust anchors or additional signers from OCSP.
-fn certificates(data: u8[], pos: u64, stop: u64, issuer: u8[], mut p: u64[]) -> bool {
-    p[8] = 0
-    p[9] = 0
+fn certificates(data: u8[], pos: u64, stop: u64, issuer: u8[], mut signer: u64[]) -> bool {
+    signer[2] = 0
+    signer[3] = 0
     if pos == stop { return true }
     wrapper = cert.field(data, pos, stop, 160)
     list = cert.field(data, wrapper.data, wrapper.end, 48)
@@ -221,9 +247,9 @@ fn certificates(data: u8[], pos: u64, stop: u64, issuer: u8[], mut p: u64[]) -> 
             if included { return false }
             included = true
         } else {
-            if p[8] != 0 { return false }
-            p[8] = at
-            p[9] = item.end
+            if signer[2] != 0 { return false }
+            signer[2] = at
+            signer[3] = item.end
         }
         at = item.end
     }
@@ -270,14 +296,13 @@ fn noCheck(der: u8[], start: u64, end: u64) -> bool {
 }
 
 // Return 1 good, 2 revoked, or 0 unavailable. This is unsigned evidence until
-// chain authenticates it. In addition to the signatureOK offsets, p[6..7]
-// identifies the signed ResponderID, p[8..9] the optional delegate certificate
-// and p[10] the production time in Unix seconds.
-fn inspect(data: u8[], leaf: u8[], lp: u64[], issuer: u8[], ip: u64[], now: u64, mut p: u64[]) -> u64 {
-    if data.len < 32 || data.len > 1_048_576 || p.len < 19 || now > 253402300799 { return 0 }
-    req = bytes(115)
-    n = request(leaf, lp, issuer, ip, mut req)
-    if n == 0 { return 0 }
+// chain authenticates it. Keep the signature layout separate from the
+// responder metadata. signer[0..1] is the signed ResponderID, [2..3] is the
+// optional delegate, and [4] is the production time in Unix seconds.
+fn inspect(data: u8[], req: u8[], n: u64, issuer: u8[], ip: u64[], now: u64,
+    mut p: u64[], mut signer: u64[]) -> u64 {
+    if data.len < 32 || data.len > 1_048_576 || p.len < 19 || now > 253402300799 ||
+        ip.len < 19 || signer.len < 5 || n > req.len || n < 68 || n > 115 { return 0 }
     envelope = cert.field(data, 0, data.len, 48)
     if envelope.end != data.len { return 0 }
     status = cert.field(data, envelope.data, envelope.end, 10)
@@ -295,16 +320,18 @@ fn inspect(data: u8[], leaf: u8[], lp: u64[], issuer: u8[], ip: u64[], now: u64,
     algorithm = cert.field(data, signed.end, seq.end, 48)
     bits = cert.field(data, algorithm.end, seq.end, 3)
     if signed.end == 0 || algorithm.end == 0 || bits.end <= bits.data + 1 ||
-        data[bits.data] != 0 || !certificates(data, bits.end, seq.end, issuer, mut p) { return 0 }
+        data[bits.data] != 0 || !certificates(data, bits.end, seq.end, issuer, mut signer) { return 0 }
     if signed.data >= signed.end || (data[signed.data] != 161 && data[signed.data] != 162) { return 0 }
     id = cert.field(data, signed.data, signed.end, data[signed.data])
     if id.end == 0 || id.data == id.end { return 0 }
     direct = responder(data, signed.data, id.end, issuer, ip) == id.end
-    if direct != (p[8] == 0) { return 0 }
+    if direct != (signer[2] == 0) { return 0 }
     produced = cert.field(data, id.end, signed.end, 24)
     utc = now + 62135596800
     stamp = timeValue(data, produced)
-    if stamp < 62135596800 || stamp > utc { return 0 }
+    // A response generated during the five-second lookup can be newer
+    // than the fixed chain validation time. Never extend nextUpdate.
+    if stamp < 62135596800 || stamp > utc + 5 { return 0 }
     responses = cert.field(data, produced.end, signed.end, 48)
     if responses.end == 0 || !extensions(data, responses.end, signed.end) { return 0 }
     result = single(data, responses, req, n, utc, stamp)
@@ -313,9 +340,9 @@ fn inspect(data: u8[], leaf: u8[], lp: u64[], issuer: u8[], ip: u64[], now: u64,
     p[1] = signed.end
     p[4] = signed.end
     p[5] = algorithm.end
-    p[6] = signed.data
-    p[7] = id.end
-    p[10] = stamp - 62135596800
+    signer[0] = signed.data
+    signer[1] = id.end
+    signer[4] = stamp - 62135596800
     p[15] = signed.end
     p[16] = algorithm.end
     p[17] = bits.data

@@ -165,7 +165,7 @@ fn gzipReply(req: Request, raw: u8[], body: u8[], size: u64, mut out: u8[]) -> R
 }
 
 // Error 1 closes after a response. Error 2 is a disconnect between requests.
-// Larger values are final HTTP error statuses.
+// Error 3 is a failed response write. Values >= 400 are HTTP error statuses.
 struct Cursor {
     first: u64
     last: u64
@@ -525,7 +525,7 @@ fn receive(fd: u64, mut cache: u8[], input: Cursor, mut raw: u8[], request: Requ
     if plan.error != 0 { return problem(input, plan.error) }
     req.keep = plan.keep
     if req.version11 && plan.expect && (plan.chunked || plan.size > 0) {
-        if !control(fd, 100) { return problem(input, 1) }
+        if !control(fd, 100) { return problem(input, 3) }
     }
     c = input
     if plan.chunked { c = chunks(fd, mut cache, c, mut body) }
@@ -537,7 +537,8 @@ fn receive(fd: u64, mut cache: u8[], input: Cursor, mut raw: u8[], request: Requ
         if c.error != 0 { return c }
         req.tailEnd = c.used
     }
-    if !dispatch(fd, req, raw, body, handle) || !req.keep { return problem(c, 1) }
+    if !dispatch(fd, req, raw, body, handle) { return problem(c, 3) }
+    if !req.keep { return problem(c, 1) }
     return c
 }
 
@@ -556,20 +557,32 @@ fn request(fd: u64, mut cache: u8[], input: Cursor, keep: bool,
 // Serve up to limit requests on one borrowed, connected descriptor. The caller
 // closes it. An idle disconnect does not spend the request budget.
 fn connection(fd: u64, limit: u64, handle: fn(Request, u8[], u8[], mut u8[]) -> Reply) -> u64 {
+    result = connectionResult(fd, limit, handle)
+    return result.count
+}
+
+// The request budget includes error replies. A TLS caller also needs to
+// distinguish an idle disconnect from an unfinished request or response.
+struct ConnectionResult {
+    count: u64
+    complete: bool
+}
+
+fn connectionResult(fd: u64, limit: u64, handle: fn(Request, u8[], u8[], mut u8[]) -> Reply) -> ConnectionResult {
     cache = bytes(8192)
     c = Cursor(0, 0, 0, 0, 0)
     count = 0
     while count < limit && count < 100 {
         c.deadline = sock.now() + 5000
         c = request(fd, mut cache, c, count + 1 < limit && count < 99, handle)
-        if c.error == 2 { return count }
+        if c.error == 2 { return ConnectionResult(count, count > 0) }
         count = count + 1
         if c.error != 0 {
             if c.error >= 400 { control(fd, c.error) }
-            return count
+            return ConnectionResult(count, c.error == 1)
         }
     }
-    return count
+    return ConnectionResult(count, count > 0)
 }
 
 // A zero request limit runs until the listener fails. The listener and all

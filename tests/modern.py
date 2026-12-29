@@ -150,6 +150,11 @@ fn main() {
     limit = scan.integer(arg(3), 0)
     writeFile(arg(1), http.port(server)?)?
     if arg(2) == "direct" {
+        for i in 1..u64(limit.value) {
+            socket = http.accept(server)?
+            pthread_create(socket)?
+            writeFile(arg(1) + ".closed" + text(i), "yes")?
+        }
         req = http.accept(server)?
         http.respond(req, 200, "", "direct")?
         http.shutdown(server)?
@@ -516,10 +521,22 @@ class Modern(unittest.TestCase):
         for version in ("1.2", "1.3"):
             with self.subTest(version=version), self.server(1, direct=True):
                 args = self.curl_args("2", "/direct")
-                args.extend(["--tlsv" + version, "--tls-max", version])
+                headers = self.port_file.with_suffix(".headers")
+                args.extend(["--tlsv" + version, "--tls-max", version, "--dump-header", headers])
                 result = subprocess.run(args, capture_output=True, timeout=12)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, b"direct\n1.1 200")
+                self.assertNotIn(b"alt-svc:", headers.read_bytes().lower())
+
+    def test_tls13_retries_for_supported_group(self):
+        # Send a P-256 share first while also advertising X25519. The server
+        # must request the latter before either side can finish the handshake.
+        with self.server(1):
+            cmd = self.curl_args("2", "/retry")
+            cmd.extend(["--tlsv1.3", "--curves", "P-256:X25519"])
+            result = subprocess.run(cmd, capture_output=True, timeout=12)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, b"GET /retry Pico \n2 200")
 
     def test_bad_credentials(self):
         for cert, key in [(self.ca, self.key), (self.cert, self.work / "ca.key"),
@@ -1102,13 +1119,14 @@ class Modern(unittest.TestCase):
                 status, _, body = reply(stream)
                 self.assertEqual((status, body), (200, b"POST /ok Pico data"))
 
-    def test_secure_websocket(self):
+    def websocket_exchange(self, alpn=True):
         wire = runpy.run_path(str(Path(__file__).with_name("websocket.py")))
         ctx = ssl.create_default_context(cafile=self.ca)
-        ctx.set_alpn_protocols(["http/1.1"])
-        with self.server(1), socket.create_connection((LOCAL, self.port), timeout=5) as conn:
+        if alpn:
+            ctx.set_alpn_protocols(["http/1.1"])
+        with socket.create_connection((LOCAL, self.port), timeout=5) as conn:
             with ctx.wrap_socket(conn, server_hostname="localhost") as tls, tls.makefile("rb") as stream:
-                self.assertEqual(tls.selected_alpn_protocol(), "http/1.1")
+                self.assertEqual(tls.selected_alpn_protocol(), "http/1.1" if alpn else None)
                 tls.sendall(b"GET /chat HTTP/1.1\r\nHost: localhost:" + str(self.port).encode() +
                             b"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: "
                             + wire["KEY"] + b"\r\nSec-WebSocket-Version: 13\r\n\r\n")
@@ -1118,6 +1136,30 @@ class Modern(unittest.TestCase):
                 tls.sendall(wire["frame"](1, b"hello", masked=True))
                 self.assertEqual(wire["receive"](stream, masked=False), (1, b"HTTP/1.1 hello"))
                 self.assertEqual(wire["receive"](stream, masked=False), (8, b"\x03\xe8done"))
+                tls.sendall(wire["frame"](8, b"\x03\xe8", masked=True))
+
+    def test_secure_websocket(self):
+        with self.server(1):
+            self.websocket_exchange()
+
+    def test_direct_wss_reaps_each_relay(self):
+        with self.server(4, direct=True) as server:
+            proc = Path("/proc") / str(server.pid)
+            children = proc / "task" / str(server.pid) / "children"
+            descriptors = proc / "fd"
+            baseline = len(list(descriptors.iterdir())) if descriptors.is_dir() else None
+            for i in range(1, 4):
+                self.websocket_exchange(alpn=i != 2)
+                self.marker(self.port_file.with_suffix(f".closed{i}"), server)
+                if children.is_file():
+                    self.assertFalse(children.read_text().strip())
+                elif os.uname().sysname == "Darwin":
+                    parents = subprocess.check_output(["ps", "-ax", "-o", "ppid="], text=True, timeout=5)
+                    self.assertEqual(parents.split().count(str(server.pid)), 0)
+                if baseline is not None:
+                    self.assertEqual(len(list(descriptors.iterdir())), baseline)
+            self.assertEqual(subprocess.check_output(self.curl_args("1.1", "/direct"), timeout=12),
+                             b"direct\n1.1 200")
 
 
 if __name__ == "__main__":

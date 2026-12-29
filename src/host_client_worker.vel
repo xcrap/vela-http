@@ -429,8 +429,7 @@ fn hcMuxIdle(group: u64) {
 
 fn hcMuxLane(group: u64, token: u64) -> u64 {
     for k in 14..48 {
-        if k == 32 || k == 33 { continue }
-        if slotGet(group, k) == token { return k }
+        if slotWord(k) && slotGet(group, k) == token { return k }
     }
     return 0
 }
@@ -497,37 +496,37 @@ fn hcMuxFlush(group: u64) -> u64 {
         token = slotGet(cmd, 1)
         body = slotBlob(cmd, 1)
         offset = slotGet(group, 9)
-        if offset == 0 && body.len != 0 {
-            if slotGet(token, 39) != group {
-                hcMuxPop(group, cmd)
-                continue
-            }
-            lane = hcMuxLane(group, 0)
-            if lane == 0 { return 0 }
-            slotSet(group, lane, token)
-        }
-        n = 0
-        if offset < 32 {
-            header = slotBlob(cmd, 0)
-            n = sock.kWrite(fd, header, offset, 32 - offset)
-        } else { n = sock.kWrite(fd, body, offset - 32, body.len - (offset - 32)) }
-        if n == ~0 - 1 {
-            if offset == 0 && body.len != 0 {
-                lane = hcMuxLane(group, token)
-                if lane != 0 { slotSet(group, lane, 0) }
-            }
-            return 1
-        }
-        if n == 0 || n > 32 + body.len - offset { return ~0 }
-        offset = offset + n
-        slotSet(group, 9, offset)
-        if offset == 32 + body.len {
-            if token == 0 { slotSet(group, 10, 1) }
-            else if body.len == 0 {
-                lane = hcMuxLane(group, token)
-                if lane != 0 { slotSet(group, lane, 0) }
-            }
+        if offset == 0 && body.len != 0 && slotGet(token, 39) != group {
             hcMuxPop(group, cmd)
+        } else {
+            if offset == 0 && body.len != 0 {
+                lane = hcMuxLane(group, 0)
+                if lane == 0 { return 0 }
+                slotSet(group, lane, token)
+            }
+            n = 0
+            if offset < 32 {
+                header = slotBlob(cmd, 0)
+                n = sock.kWrite(fd, header, offset, 32 - offset)
+            } else { n = sock.kWrite(fd, body, offset - 32, body.len - (offset - 32)) }
+            if n == ~0 - 1 {
+                if offset == 0 && body.len != 0 {
+                    lane = hcMuxLane(group, token)
+                    if lane != 0 { slotSet(group, lane, 0) }
+                }
+                return 1
+            }
+            if n == 0 || n > 32 + body.len - offset { return ~0 }
+            offset = offset + n
+            slotSet(group, 9, offset)
+            if offset == 32 + body.len {
+                if token == 0 { slotSet(group, 10, 1) }
+                else if body.len == 0 {
+                    lane = hcMuxLane(group, token)
+                    if lane != 0 { slotSet(group, lane, 0) }
+                }
+                hcMuxPop(group, cmd)
+            }
         }
     }
     return 0

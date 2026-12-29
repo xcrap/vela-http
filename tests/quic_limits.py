@@ -17,6 +17,27 @@ class Limits(unittest.TestCase):
         self.fixture = wire.Streams()
         self.addCleanup(self.fixture.doCleanups)
 
+    def test_control_stream_windows(self):
+        with self.fixture.server() as server:
+            peer = self.fixture.peer(server)
+            # A large extension and a parallel QPACK stream both span
+            # multiple receive windows. The 64-byte table holds one entry,
+            # so every Duplicate evicts the preceding x:v.
+            peer.send(2, wire.frame(0x21, bytes(70001)))
+            peer.send(6, b"\x02\x3f\x21\x41x\x01v" + bytes(70000))
+            for sid in (2, 6):
+                stream = peer.quic._streams[sid]
+                self.assertTrue(peer.wait(lambda: peer.closed or stream.max_stream_data_remote > 70010))
+                self.assertIsNone(peer.closed)
+            self.fixture.ordinary(peer, 0)
+            # A completed extension must not occupy the last credit slot
+            # needed to open the peer's QPACK decoder.
+            peer.send(10, b"\x21", True)
+            self.assertTrue(peer.wait(lambda: peer.closed or peer.quic._remote_max_streams_uni >= 4))
+            self.assertIsNone(peer.closed)
+            peer.send(14, b"\x03")
+            self.fixture.ordinary(peer, 4)
+
     def test_all_32_lanes_then_recycle(self):
         # Leave 31 uploads open. Stream 124 cannot finish on a 16-lane
         # listener because none of the earlier streams has sent FIN.

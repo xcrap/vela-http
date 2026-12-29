@@ -198,7 +198,149 @@ fn flood() {
     sock.close(local)
 }
 
+fn lifecycle() {
+    io = array(4608)
+    ids = bytes(60)
+    data = heap(32768 + quic.controlBytes())
+    seen = heap(quic.mapBytes())
+    progress = array(quic.progressWords(0))
+    key = bytes(44)
+    frame = [1]
+    if quic.transmit(~0, mut io, ids, 1, key, frame, 1) || io[32] != 0 { fail("failed send retained") }
+    qpath.rememberFlight(mut io, 32, 1, 0, frame, 1)
+    done = [30]
+    if !quic.frames(done, 1, 2, mut io, mut data, mut seen, mut progress) ||
+        io[3436] != 1 || io[32] != 0 { fail("handshake confirmation") }
+    // A lost ACK is recoverable. Packet 2 is missing and cannot be ACKed.
+    ack = bytes(32)
+    io[19] = 1
+    quic.ackRanges(mut io, 2, mut ack)
+    io[19] = 3
+    quic.ackRanges(mut io, 2, mut ack)
+    io[19] = 4
+    n = quic.ackRanges(mut io, 2, mut ack)
+    if n != 7 || ack[3] != 1 || ack[4] != 1 || ack[5] != 0 || ack[6] != 0 {
+        fail("gap in ACK ranges")
+    }
+    io[8] = 5
+    for j in 0..4 { qpath.rememberFlight(mut io, qpath.flightSlot(j), 2, j + 1, frame, 1) }
+    if quic.ackEnd(ack, n, 1, 2, false, mut io) != n || io[32] != 0 ||
+        io[182] != 1 || io[332] != 0 || io[482] != 0 { fail("ACK released wrong flight") }
+    // Path validation can span several received packets. A later
+    // arrival must not hide a higher packet number or fill a gap.
+    io[19] = 32
+    quic.holdPathAck(mut io)
+    io[19] = 30
+    quic.holdPathAck(mut io)
+    io[19] = 16
+    quic.holdPathAck(mut io)
+    if io[4562] != 33 || quic.ackBytes(io, 2, io[4562] - 1, mut ack) != 7 ||
+        ack[1] != 32 || ack[3] != 1 || ack[4] != 0 || ack[5] != 0 || ack[6] != 0 {
+        fail("deferred path ACK ranges")
+    }
+    // FIN and a graceful application close in one packet.
+    last = [11,0,1,55,29,65,0,0]
+    if !quic.frames(last, last.len, 2, mut io, mut data, mut seen, mut progress) ||
+        progress[1] != 1 || progress[0] != 2 || data[0] != 55 || io[21] == 0 || progress[9] != 0 {
+        fail("final data lost on close")
+    }
+    io[21] = 0
+    close = [28,0,0,0]
+    if !quic.frames(close, close.len, 2, mut io, mut data, mut seen, mut progress) ||
+        io[21] == 0 { fail("transport NO_ERROR") }
+    io[21] = 0
+    update = [6,0,5,24,0,0,1,0]
+    if quic.frames(update, update.len, 2, mut io, mut data, mut seen, mut progress) ||
+        io[3849] != 266 { fail("QUIC TLS KeyUpdate alert") }
+}
+
+fn endpoints() {
+    server = array(4608)
+    server[10] = 1
+    server[9] = 8
+    server[11] = 8
+    server[4354] = 50000
+    client = array(4608)
+    client[9] = 8
+    client[11] = 8
+    ids = bytes(60)
+    qpath.first(mut client, ids)
+    params = bytes(256)
+    n = quic.parameters(server, ids, mut params)
+    params[n] = 13
+    params[n + 1] = 49
+    params[n + 2] = 127
+    params[n + 5] = 1
+    params[n + 7] = 80
+    params[n + 26] = 8
+    params[n + 27] = 9
+    params[n + 51] = 2
+    params[n + 52] = 16
+    params[n + 53] = 42
+    if n == 0 || !quic.negotiate(mut client, ids, params, n + 69) || client[4309] != 50000 ||
+        client[3433] != 2 || client[3256] != 2 { fail("optional preferred address") }
+    reset = bytes(21)
+    reset[0] = 64
+    reset[5] = 42
+    if !qpath.statelessReset(client, reset, reset.len) { fail("active reset token") }
+    reset[20] = 1
+    if qpath.statelessReset(client, reset, reset.len) { fail("unrelated datagram") }
+    if qpath.preferred(mut server, params, n + 2, 49) ||
+        qpath.preferred(mut client, params, n + 2, 48) { fail("preferred address scope") }
+}
+
+// A third address can send a probe without taking the candidate's
+// place. Reply there, using at most three times the bytes received.
+fn visitingPath() {
+    io = array(4608)
+    ids = bytes(60)
+    oldPort = array(1)
+    visitorPort = array(1)
+    localPort = array(1)
+    old = receiver(mut oldPort)
+    visitor = receiver(mut visitorPort)
+    local = receiver(mut localPort)
+    addr = bytes(16)
+    sock.address(mut addr, 2130706433, oldPort[0])
+    tx = bytes(32)
+    rx = bytes(32)
+    rx[0] = 1
+    key = bytes(44)
+    if !quic.init(mut io, mut ids, true) || !qpath.bind(mut io, addr) ||
+        !qupdate.install(mut io, tx, rx) { fail("path setup") }
+    qpath.first(mut io, ids)
+    sock.address(mut addr, 2130706433, localPort[0])
+    qpath.pack(mut io, 3225, addr, 0, 16)
+    sock.address(mut addr, 2130706433, visitorPort[0])
+    qpath.pack(mut io, 3221, addr, 0, 16)
+    io[1] = 100
+    io[22] = 1
+    io[3238] = 1
+    io[3242] = sock.now() + 500
+    timer = io[3242]
+    io[3252] = 1
+    io[3253] = 127
+    packet = bytes(1350)
+    if !qpath.observe(local, mut io, key) || io[3238] != 1 || io[3242] != timer ||
+        !sock.waitUntil(visitor, 0, sock.now() + 1000) ||
+        linuxsys.osRecvFrom(visitor, mut packet, mut addr) != 300 {
+        fail("reply on a third path")
+    }
+    io[19] = 4
+    quic.holdPathAck(mut io)
+    qpath.abandon(mut io)
+    if !quic.releasePathAck(local, mut io, ids, key) || io[4562] != 0 ||
+        !sock.waitUntil(old, 0, sock.now() + 1000) ||
+        linuxsys.osRecvFrom(old, mut packet, mut addr) > packet.len { fail("ACK after fallback") }
+    sock.close(old)
+    sock.close(visitor)
+    sock.close(local)
+}
+
 fn main() {
+    visitingPath()
+    lifecycle()
+    endpoints()
     established()
     handshake()
     flood()

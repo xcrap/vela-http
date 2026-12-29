@@ -34,23 +34,48 @@ import sock
 //  0 subjectAltName, 3 subjectKeyIdentifier, 6 authorityKeyIdentifier,
 //  9 basicConstraints, 12 keyUsage, 15 extKeyUsage, 18 nameConstraints
 
-fn hostChain(leaf: u8[], issuer: u8[], host: string, utc: u64) -> bool {
-    return checkChain(leaf, issuer, host, utc, false)
-}
-
-fn clientChain(leaf: u8[], issuer: u8[], utc: u64) -> bool {
-    return checkChain(leaf, issuer, "", utc, true)
-}
-
-fn checkChain(leaf: u8[], issuer: u8[], host: string, utc: u64, client: bool) -> bool {
-    lp = array(19)
-    lf = array(21)
-    budget = searchBudget()
-    empty = bytes(1)
-    offsets = array(1)
-    return hChainLayout(leaf, mut lp) && hChainExtensions(leaf, lp[14], lp[1], mut lf) &&
-        endEntity(leaf, lp, lf, host, utc, client) && related(leaf, lp, lf, issuer, utc, client, 0) &&
-        signatureOK(leaf, lp, issuer) && admits(issuer, leaf, empty, offsets, 0, mut budget)
+// Local identities are supplied leaf first. Check each date and each
+// supplied link on load and reload, before the pair can replace a live
+// identity. The remote peer still chooses its own trust anchor. A leaf
+// without an issuer can be self-signed or completed by the peer.
+fn localIdentity(data: u8[], now: u64) -> Result {
+    if now > 253402300799 { return failure("TLS identity needs a working wall clock") }
+    at = 0
+    while at < data.len {
+        entry = cert.field(data, at, data.len, 48)
+        tbs = cert.field(data, entry.data, entry.end, 48)
+        if tbs.data >= tbs.end { return failure("invalid TLS identity certificate") }
+        pos = tbs.data
+        if data[pos] == 160 {
+            version = cert.field(data, pos, tbs.end, 160)
+            if version.end == 0 { return failure("invalid TLS identity version") }
+            pos = version.end
+        }
+        serial = cert.field(data, pos, tbs.end, 2)
+        alg = cert.field(data, serial.end, tbs.end, 48)
+        name = cert.field(data, alg.end, tbs.end, 48)
+        span = cert.field(data, name.end, tbs.end, 48)
+        if serial.end == 0 || alg.end == 0 || name.data >= name.end ||
+            span.end == 0 || !certnames.period(data, span.data, span.end, now) {
+            return failure("TLS identity outside its validity period or invalid certificate dates")
+        }
+        if entry.end < data.len {
+            next = cert.field(data, entry.end, data.len, 48)
+            if next.end == 0 || !named(data, entry.end, next.end, data, alg.end, name.end) {
+                return failure("expected TLS identity in leaf-to-issuer order")
+            }
+            child = heap(entry.end - at)
+            issuer = heap(next.end - entry.end)
+            layout = array(19)
+            if !linuxsys.copy(mut child, 0, data, at, child.len) ||
+                !linuxsys.copy(mut issuer, 0, data, entry.end, issuer.len) ||
+                !hChainLayout(child, mut layout) || !signatureOK(child, layout, issuer) {
+                return failure("invalid signature in TLS identity chain")
+            }
+        }
+        at = entry.end
+    }
+    return success("")
 }
 
 // Match the issuer name before allocating and verifying a candidate. The
@@ -376,12 +401,13 @@ fn visit(child: u8[], endpoint: u8[], peers: u8[], offsets: u64[], count: u64, s
 
 fn crlStatus(data: u8[], child: u8[], lp: u64[], issuer: u8[], now: u64) -> u64 {
     p = array(19)
-    status = crl.inspect(data, child, lp, now, mut p)
+    facts = array(21)
+    status = crl.inspect(data, child, lp, now, mut p, mut facts)
     if status == 0 { return 0 }
     ip = array(19)
     ef = array(21)
     if !hChainLayout(issuer, mut ip) || !hChainExtensions(issuer, ip[14], ip[1], mut ef) ||
-        !hChainAuthority(data, p, issuer, ef, ip, true) { return 0 }
+        !hChainAuthority(data, facts, issuer, ef, ip, true) { return 0 }
     bits = cert.field(issuer, ef[12], ef[13], 3)
     if bits.end - bits.data < 2 || (issuer[bits.data + 1] & 2) == 0 ||
         !signatureOK(data, p, issuer) { return 0 }
@@ -438,7 +464,7 @@ fn statusOK(child: u8[], lp: u64[], issuer: u8[], policy: u8[], now: u64, mut bu
     for i in 0..4 {
         uri = certfetch.location(child, points, 0, i)
         if uri.end == 0 || budget[2] == 0 {
-            return checkResponder(child, lp, issuer, policy, aia, mut budget)
+            return checkResponder(child, lp, issuer, policy, aia, now, mut budget)
         }
         budget[2] = budget[2] - 1
         buf = heap(1_048_576)
@@ -450,31 +476,37 @@ fn statusOK(child: u8[], lp: u64[], issuer: u8[], policy: u8[], now: u64, mut bu
             if status != 0 { return status == 1 }
         }
     }
-    return checkResponder(child, lp, issuer, policy, aia, mut budget)
+    return checkResponder(child, lp, issuer, policy, aia, now, mut budget)
 }
 
-fn checkResponder(child: u8[], lp: u64[], issuer: u8[], policy: u8[], aia: cert.Field, mut budget: u64[]) -> bool {
+fn checkResponder(child: u8[], lp: u64[], issuer: u8[], policy: u8[], aia: cert.Field, now: u64, mut budget: u64[]) -> bool {
     responder = certfetch.location(child, aia, 1, 0)
     if responder.end == 0 || budget[2] == 0 { return false }
     ip = array(19)
     ef = array(21)
     if !hChainLayout(issuer, mut ip) || !hChainExtensions(issuer, ip[14], ip[1], mut ef) { return false }
-    request = bytes(512)
-    count = ocsp.request(child, lp, issuer, ip, mut request)
-    if count == 0 { return false }
+    request = bytes(115)
     for i in 0..4 {
         uri = certfetch.location(child, aia, 1, i)
         if uri.end == 0 || budget[2] == 0 { return false }
-        budget[2] = budget[2] - 1
         buf = heap(1_048_576)
+        count = ocsp.request(child, lp, issuer, ip, false, mut request)
+        if count == 0 { return false }
+        budget[2] = budget[2] - 1
         n = certfetch.exchange(child, uri, policy, budget[3], request, count, mut buf)
-        if n != 0 {
+        if ocsp.retryID(buf, n) && budget[2] != 0 {
+            count = ocsp.request(child, lp, issuer, ip, true, mut request)
+            if count == 0 { return false }
+            budget[2] = budget[2] - 1
+            n = certfetch.exchange(child, uri, policy, budget[3], request, count, mut buf)
+        }
+        if n > 0 {
             data = heap(n)
             p = array(19)
             if !linuxsys.copy(mut data, 0, buf, 0, n) { return false }
-            now = cert.utcNow()
-            status = ocsp.inspect(data, child, lp, issuer, ip, now, mut p)
-            if status != 0 && responderOK(data, p, issuer, ip, ef, now, mut budget) { return status == 1 }
+            info = array(5)
+            status = ocsp.inspect(data, request, count, issuer, ip, now, mut p, mut info)
+            if status != 0 && responderOK(data, p, info, issuer, ip, ef, now, mut budget) { return status == 1 }
         }
     }
     return false
@@ -482,19 +514,19 @@ fn checkResponder(child: u8[], lp: u64[], issuer: u8[], policy: u8[], aia: cert.
 
 // No delegated paths beyond one certificate issued by this exact CA.
 // The CertID always uses the issuer, even when the response key differs.
-fn responderOK(data: u8[], p: u64[], issuer: u8[], ip: u64[], ef: u64[], now: u64, mut budget: u64[]) -> bool {
-    if p[8] == 0 {
+fn responderOK(data: u8[], p: u64[], info: u64[], issuer: u8[], ip: u64[], ef: u64[], now: u64, mut budget: u64[]) -> bool {
+    if info[2] == 0 {
         bits = cert.field(issuer, ef[12], ef[13], 3)
         return bits.end - bits.data >= 2 && (issuer[bits.data + 1] & 128) != 0 && signatureOK(data, p, issuer)
     }
-    signer = heap(p[9] - p[8])
+    signer = heap(info[3] - info[2])
     sp = array(19)
     sf = array(21)
-    if !linuxsys.copy(mut signer, 0, data, p[8], signer.len) || !hChainLayout(signer, mut sp) ||
+    if !linuxsys.copy(mut signer, 0, data, info[2], signer.len) || !hChainLayout(signer, mut sp) ||
         !hChainExtensions(signer, sp[14], sp[1], mut sf) || sp[11] - sp[10] <= 2 ||
         !hChainSame(signer, sp[6], sp[7], issuer, ip[10], ip[11]) ||
-        ocsp.responder(data, p[6], p[7], signer, sp) != p[7] ||
-        !certnames.period(signer, sp[8], sp[9], now) || !certnames.period(signer, sp[8], sp[9], p[10]) {
+        ocsp.responder(data, info[0], info[1], signer, sp) != info[1] ||
+        !certnames.period(signer, sp[8], sp[9], now) || !certnames.period(signer, sp[8], sp[9], info[4]) {
         return false
     }
     if ef[5] == 0 || sf[8] == 0 || !hChainAuthority(signer, sf, issuer, ef, ip, true) { return false }
@@ -513,8 +545,11 @@ fn endEntity(leaf: u8[], lp: u64[], lf: u64[], host: string, utc: u64, client: b
         return false
     }
     unnamed = lp[11] - lp[10] == 2
-    if client { return !unnamed && lf[2] != 2 }
-    return lf[2] != 0 && (!unnamed || lf[2] == 2) && hChainNames(leaf, lf[0], lf[1], host)
+    if client {
+        if lf[2] == 2 { return certnames.clientURI(leaf, lf[0], lf[1]) }
+        return !unnamed
+    }
+    return lf[2] != 0 && (!unnamed || lf[2] == 2) && certnames.names(leaf, lf[0], lf[1], host)
 }
 
 fn signingKey(leaf: u8[]) -> bool {
@@ -549,20 +584,7 @@ fn signatureOK(leaf: u8[], lp: u64[], issuer: u8[]) -> bool {
     key = bytes(32)
     if cert.publicKey(issuer, issuer.len, mut key) { return hChainSigned(leaf, lp, key) }
     wide = bytes(97)
-    if p384.publicKey(issuer, issuer.len, mut wide) {
-        header = [48,10,6,8,42,134,72,206,61,4,3]
-        if lp[16] - lp[15] != 12 || !hChainSame(leaf, lp[15], lp[15] + 11, header, 0, 11) ||
-            lp[18] <= lp[17] + 1 { return false }
-        kind = leaf[lp[16] - 1]
-        if kind < 2 || kind > 4 { return false }
-        count = lp[1] - lp[0]
-        length = lp[18] - lp[17] - 1
-        signed = heap(count)
-        proof = bytes(104)
-        return linuxsys.copy(mut signed, 0, leaf, lp[0], count) &&
-            linuxsys.copy(mut proof, 0, leaf, lp[17] + 1, length) &&
-            p384.verify(wide, signed, count, proof, length, (kind + 2) * 256 + 3)
-    }
+    if p384.publicKey(issuer, issuer.len, mut wide) { return ecSigned(leaf, lp, wide) }
     scheme = rsaalg.algorithm(leaf, lp[15], lp[16])
     if scheme == 0 || lp[18] <= lp[17] + 1 { return false }
     size = lp[1] - lp[0]
@@ -869,13 +891,6 @@ fn hChainAuthority(der: u8[], facts: u64[], anchor: u8[], af: u64[], ap: u64[], 
     return at == stop && named == numbered
 }
 
-// GeneralName tags: otherName, rfc822Name, dNSName, x400Address,
-// directoryName, ediPartyName, URI, iPAddress and registeredID.
-fn hChainGeneral(tag: u64) -> bool {
-    return tag == 160 || tag == 129 || tag == 130 || tag == 163 || tag == 164 ||
-        tag == 165 || tag == 134 || tag == 135 || tag == 136
-}
-
 // Nonempty GeneralNames holding a directoryName. With check set, the first
 // directoryName must equal the Name at anchor[first..stop].
 fn hChainDirectory(der: u8[], first: u64, stop: u64, anchor: u8[], nameFirst: u64, nameStop: u64,
@@ -884,7 +899,7 @@ fn hChainDirectory(der: u8[], first: u64, stop: u64, anchor: u8[], nameFirst: u6
     at = first
     found = false
     while at < stop {
-        if !hChainTag(der, at, stop) || !hChainGeneral(der[at]) { return false }
+        if !hChainTag(der, at, stop) || !certnames.generalNameTag(der[at]) { return false }
         entry = cert.field(der, at, stop, der[at])
         if entry.end == 0 || entry.data == entry.end { return false }
         if der[at] == 164 && !found {
@@ -895,68 +910,6 @@ fn hChainDirectory(der: u8[], first: u64, stop: u64, anchor: u8[], nameFirst: u6
         at = entry.end
     }
     return found
-}
-
-// subjectAltName for the reference identity. A DNS host matches a dNSName
-// ignoring ASCII case, or a wildcard that is exactly the leftmost label of a
-// name with at least three labels. IP addresses match only iPAddress entries
-// of their own family. Malformed or duplicate entries reject the leaf.
-fn hChainNames(der: u8[], first: u64, stop: u64, host: string) -> bool {
-    reference = heap(253)
-    kind = certnames.reference(host, mut reference)
-    if kind == 0 { return false }
-    size = certnames.referenceSize(host, kind)
-    list = cert.field(der, first, stop, 48)
-    if list.end != stop || list.data == stop { return false }
-    seen = array(512)
-    count = 0
-    at = list.data
-    matched = false
-    while at < stop {
-        if !hChainTag(der, at, stop) || !hChainGeneral(der[at]) { return false }
-        tag = der[at]
-        entry = cert.field(der, at, stop, tag)
-        if entry.end == 0 || !certnames.unique(der, at, entry, mut seen, count) { return false }
-        width = entry.end - entry.data
-        if tag == 130 {
-            wild = width > 2 && der[entry.data] == '*' && der[entry.data + 1] == '.'
-            if wild {
-                if !certnames.dnsName(der, entry.data + 2, entry.end) { return false }
-                if kind == 130 && hChainWildcard(der, entry.data + 2, entry.end, reference, size) {
-                    matched = true
-                }
-            } else {
-                if !certnames.dnsName(der, entry.data, entry.end) { return false }
-                if kind == 130 && width == size && certnames.equal(der, entry.data, reference, 0, size, true) {
-                    matched = true
-                }
-            }
-        } else if tag == 135 {
-            if width != 4 && width != 16 { return false }
-            if kind == 135 && width == size && certnames.equal(der, entry.data, reference, 0, size, false) {
-                matched = true
-            }
-        }
-        count = count + 1
-        at = entry.end
-    }
-    return matched
-}
-
-// der[first..stop] is the valid DNS suffix after "*.". It needs two labels.
-// The wildcard stands for the host's whole first label, which is nonempty.
-fn hChainWildcard(der: u8[], first: u64, stop: u64, reference: u8[], n: u64) -> bool {
-    if first >= stop || n > reference.len { return false }
-    dotted = false
-    for i in first..stop {
-        if der[i] == '.' { dotted = true }
-    }
-    if !dotted { return false }
-    label = 0
-    while label < n && reference[label] != '.' { label = label + 1 }
-    if label == 0 || label >= n { return false }
-    rest = n - label - 1
-    return rest == stop - first && certnames.equal(der, first, reference, label + 1, rest, true)
 }
 
 // Verify the exact TBSCertificate bytes against a 64-byte Ed25519 signature
@@ -973,16 +926,20 @@ fn hChainSigned(der: u8[], p: u64[], key: u8[]) -> bool {
     return ed25519.verify(key, message, size, signature)
 }
 
-// ecdsa-with-SHA256 with absent parameters. Verify the complete, encoded
-// TBSCertificate including tag and length exactly as received.
+// ECDSA with SHA-256, SHA-384 or SHA-512 and absent parameters. Verify
+// the entire encoded signed part including tag and length as received.
 fn ecSigned(der: u8[], pos: u64[], key: u8[]) -> bool {
-    alg = [48,10,6,8,42,134,72,206,61,4,3,2]
-    if !hChainSame(der, pos[4], pos[5], alg, 0, alg.len) ||
-        !hChainSame(der, pos[15], pos[16], alg, 0, alg.len) || pos[18] <= pos[17] + 1 { return false }
+    header = [48,10,6,8,42,134,72,206,61,4,3]
+    if pos[16] - pos[15] != 12 || !hChainSame(der, pos[15], pos[15] + 11, header, 0, 11) ||
+        !hChainSame(der, pos[4], pos[5], der, pos[15], pos[16]) || pos[18] <= pos[17] + 1 { return false }
+    kind = der[pos[16] - 1]
+    if kind < 2 || kind > 4 { return false }
     n = pos[1] - pos[0]
     sn = pos[18] - pos[17] - 1
     msg = heap(n)
-    sig = bytes(72)
-    return linuxsys.copy(mut msg, 0, der, pos[0], n) &&
-        linuxsys.copy(mut sig, 0, der, pos[17] + 1, sn) && p256.verify(key, msg, n, sig, sn)
+    sig = bytes(104)
+    if !linuxsys.copy(mut msg, 0, der, pos[0], n) ||
+        !linuxsys.copy(mut sig, 0, der, pos[17] + 1, sn) { return false }
+    if key.len == 65 { return sn <= 72 && p256.verifyHash(key, msg, n, sig, sn, kind * 16) }
+    return p384.verify(key, msg, n, sig, sn, (kind + 2) * 256 + 3)
 }

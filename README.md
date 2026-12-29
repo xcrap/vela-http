@@ -51,11 +51,13 @@ up to 512 certificates in 1 MiB. Vela reads files on macOS and leaves the Keycha
 source fails the connection. Vela verifies Ed25519, P-256, P-384 and
 2048–4096-bit RSA with the rsaEncryption identifier. RSA signatures
 use SHA-256, SHA-384 or SHA-512. TLS 1.3 uses RSA-PSS for CertificateVerify.
+Outbound HTTPS and WSS use TLS 1.3 with X25519. The client can answer
+a cookie-only HelloRetryRequest on TCP. It requires the requested HTTP
+version and reports a negotiation failure if the peer cannot provide it.
 Local signing identities support Ed25519, P-256, P-384 and RSA. Chain building
 uses exact DER issuer names, at most eight intermediate CAs and a budget of
-32 candidate issuers. DNS and IP name constraints are enforced throughout
-the path. Unsupported constraints and unknown critical extensions fail
-validation. See [certificate path tests](tests/certificate_paths.py) for examples.
+32 candidate issuers. Vela checks DNS, IP and URI host constraints along the
+path. Unsupported constraints and unknown critical extensions fail validation. See [certificate path tests](tests/certificate_paths.py) for examples.
 
 ## Certificate downloads and revocation
 
@@ -89,11 +91,14 @@ locations, or where you configured a CRL of the same issuer. Use `http.revocatio
 
 For offline validation use `http.revocation("required", "lists.pem")?`.
 The file can hold up to 32 PEM or concatenated DER CRLs in 1 MiB.
-Vela checks local lists first. Only direct, complete CRLs are supported,
-and the call fails for any other file. An expired list counts as missing
-evidence.
-OCSP requests use a SHA-256 CertID and HTTP POST. A response needs a
-current nextUpdate and a signature from the issuer or one authorized
+Vela checks local lists first. A direct CRL must cover all reasons. For a
+list scoped to a distribution point, its URI and certificate class must
+match the certificate. An expired list counts as missing evidence.
+OCSP requests start with a SHA-256 CertID over HTTP POST. If the
+responder returns `malformedRequest`, Vela can retry once with SHA-1
+for the identifier only, within the same budget. The signature checks
+stay the same. A response needs a current nextUpdate and a signature
+from the issuer or one authorized
 responder it certified directly. A delegated signer needs digitalSignature
 usage, the OCSP Signing purpose and the OCSP no-check extension. The
 client checks both signatures. HTTPS and LDAP fetches, delta CRLs and

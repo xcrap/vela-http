@@ -2,6 +2,7 @@
 // (ecdsa_secp256r1_sha256).
 import linuxsys
 import sha256
+import rsapad
 //
 // publicKey(seed, mut key) writes the 65-byte SEC 1 uncompressed point
 // 04 || X || Y for the 32-byte big-endian private scalar d = seed[0..32].
@@ -110,6 +111,12 @@ fn sign(seed: u8[], message: u8[], n: u64, mut out: u8[]) -> u64 {
 }
 
 fn verify(key: u8[], message: u8[], n: u64, signature: u8[], sn: u64) -> bool {
+    return verifyHash(key, message, n, signature, sn, 32)
+}
+
+// X.509 can specify a longer SHA-2 digest than the TLS P-256 scheme.
+// ECDSA consumes its leftmost 256 bits, as in the P-384 verifier.
+fn verifyHash(key: u8[], message: u8[], n: u64, signature: u8[], sn: u64, size: u64) -> bool {
     if key.len < 65 || n > message.len || sn > signature.len { return false }
     if key[0] != 4 { return false }
     rb = bytes(32)
@@ -139,8 +146,8 @@ fn verify(key: u8[], message: u8[], n: u64, signature: u8[], sn: u64) -> bool {
     fcopy(mut w, q + 16, oneP())
     if !onCurve(mut w, q, q + 8) { return false }
 
-    digest = bytes(32)
-    if !sha256.hash(message, n, mut digest) { return false }
+    digest = bytes(64)
+    if !rsapad.hash(message, n, size, mut digest) { return false }
     loadLimbs(mut w, e, digest, 0)
     reduceOnce(mut w, e, modN())
 

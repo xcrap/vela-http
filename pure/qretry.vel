@@ -55,8 +55,30 @@ fn authenticate(secret: u8[], peer: u8[], retry: u8[], source: u8[], sn: u64,
         hkdf.hmac(secret, 32, message, 58 + peer.len, mut out)
 }
 
+// Only answer an authentic but expired Retry token for this exact peer.
+// Unknown tokens remain silent. The reply never starts a connection.
+fn expired(retry: u8[], source: u8[], sn: u64, mut out: u8[]) -> u64 {
+    header = bytes(40)
+    header[0] = 193
+    header[4] = 1
+    header[5] = sn
+    if sn > 20 || !linuxsys.copy(mut header, 6, source, 0, sn) ||
+        !linuxsys.copy(mut header, 7 + sn, retry, 0, 8) { return 0 }
+    header[6 + sn] = 8
+    header[16 + sn] = 22
+    secret = bytes(32)
+    key = bytes(44)
+    close = [28, 11, 0, 0] // INVALID_TOKEN
+    ok = qpacket.initial(retry, 8, true, mut secret) && qpacket.keys(secret, mut key)
+    n = 0
+    if ok { n = qpacket.seal(key, 0, header, 19 + sn, close, close.len, mut out) }
+    hkdf.wipe(mut secret)
+    hkdf.wipe(mut key)
+    return n
+}
+
 // 0 drop, 1 accept an address nobody has proven, 2 accept a valid token,
-// otherwise the size of one bounded Retry response. A token is checked
+// otherwise the size of one bounded Retry or close. A token is checked
 // whenever the Initial carries one. Without a token, required decides
 // between a connection now and a Retry that costs the listener no state.
 fn admit(secret: u8[], required: bool, peer: u8[], data: u8[], n: u64, mut out: u8[]) -> u64 {
@@ -87,7 +109,7 @@ fn admit(secret: u8[], required: bool, peer: u8[], data: u8[], n: u64, mut out: 
             !same(digest, 0, token, 29, 16) { return 0 }
         issued = sock.unpack(token, 0)
         now = sock.now()
-        if now < issued || now - issued > 10000 { return 0 }
+        if now < issued || now - issued > 10000 { return expired(retry, source, sn, mut out) }
         return 2
     }
     if out.len < 96 || !linuxsys.copy(mut original, 0, data, 6, dn) ||
@@ -186,7 +208,7 @@ fn hello(io: u64[], mut out: u8[]) -> u64 {
     frame = bytes(1100)
     used = 0
     for j in 0..16 {
-        at = 32 + j * 150
+        at = qpath.flightSlot(j)
         n = io[at]
         if n != 0 && io[at + 1] == 0 {
             if n > 1100 { return 0 }

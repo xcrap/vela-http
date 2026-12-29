@@ -7,6 +7,8 @@ import cert
 import sock
 import linuxsys
 import sha256
+import hello
+import helloread
 
 fn digit(c: u64) -> u64 {
     if c >= '0' && c <= '9' { return c - '0' }
@@ -199,6 +201,63 @@ fn relayLimits() {
     if tls12.abandoned(30001, true) || tls12.abandoned(300000, true) ||
         !tls12.abandoned(300001, true) { fail("partial record limit") }
     if tls12.interval(0) != 4 || tls12.interval(29999) != 4 || tls12.interval(30000) != 50 { fail("poll slice") }
+    selected = array(3)
+    if tls12.writePatience(selected) != 10000 { fail("default relay write allowance") }
+    selected[2] = 45000
+    if tls12.writePatience(selected) != 45000 { fail("server relay write allowance") }
+}
+
+fn retryCookie() {
+    state = heap(131072)
+    first = bytes(1024)
+    second = bytes(1024)
+    retry = bytes(88)
+    empty = heap(0)
+    n = tls.clientHello(mut state, "localhost", "h2", empty, 0, mut first)
+    if n == 0 || hello.retry(empty, 0, mut retry) != 56 { fail("retry headers") }
+    // A client that already offered X25519 can only be asked for a cookie.
+    retry[3] = 54
+    retry[43] = 14
+    cookie = [0,44,0,4,0,2,65,66]
+    if !linuxsys.copy(mut retry, 50, cookie, 0, cookie.len) { fail("cookie") }
+    next = tls.clientRetry(mut state, retry, 58, mut second)
+    if next != n + 8 || !helloread.carries(second, next, 44) ||
+        !tls.equal(second, n, cookie, cookie.len) || state[0] != 254 || state[36] != 2 ||
+        state[94] != 1 || tls.clientRetry(mut state, retry, 58, mut second) != 0 { fail("cookie retry") }
+    tls.wipe(mut state)
+    // Preserve a nonempty session ID while extending the original offer.
+    first[38] = 1
+    if !linuxsys.copy(mut second, 0, first, 0, 39) ||
+        !linuxsys.copy(mut second, 40, first, 39, n - 39) { fail("hello copy") }
+    second[39] = 77
+    hello.put24(mut second, 1, n - 3)
+    ticket = [3,4,5]
+    size = hello.pskOffer(mut second, n + 1, ticket, ticket.len, 0)
+    if size != n + 61 || second[39] != 77 || !helloread.carries(second, size, 45) ||
+        !helloread.carries(second, size, 41) || !helloread.carries(second, size, 42) { fail("PSK layout") }
+    random = bytes(32)
+    pub = bytes(32)
+    choice = array(1)
+    size = hello.server(random, pub, empty, 0, mut second)
+    size = hello.pskSelect(mut second, size, 0)
+    if size != 96 || !helloread.serverChoice(second, size, mut pub, true, mut choice) ||
+        choice[0] != 1 { fail("PSK selection") }
+    size = hello.extensions("", empty, 0, mut second)
+    size = hello.earlyAccept(mut second, size)
+    expected = [8,0,0,6,0,4,0,42,0,0]
+    if size != 10 || !tls.equal(second, 0, expected, 10) { fail("early data signal") }
+}
+
+fn credentials(seed: u8[], der: u8[]) {
+    // A P-256-only request cannot use the test identity's Ed25519 key.
+    request = [13,0,0,11,0,0,8,0,13,0,4,0,2,4,3]
+    mask = tls.requestedAlgorithms(request, request.len)
+    if mask != 5 { fail("CertificateRequest algorithms") }
+    state = heap(131072)
+    proof = heap(32768)
+    empty = [11,0,0,4,0,0,0,0]
+    if tls.clientCredentials(mut state, seed, der, mask, mut proof) != 44 ||
+        !tls.equal(proof, 0, empty, empty.len) || proof[8] != 20 { fail("empty client certificate") }
 }
 
 fn main() {
@@ -206,11 +265,17 @@ fn main() {
     profile()
     retirement()
     relayLimits()
+    retryCookie()
+    empty = heap(0)
+    credentials(empty, empty)
     if sock.argNumber(1, 0) == 1 {
         seed = bytes(32)
         der = heap(16384)
         n = cert.readIdentity(mut seed, mut der)
         if n == 0 { fail("identity") }
+        leaf = heap(n)
+        if !linuxsys.copy(mut leaf, 0, der, 0, n) { fail("identity copy") }
+        credentials(seed, leaf)
         roundTrip(seed, der, n, "h2", 0)
         roundTrip(seed, der, n, "h3", 3)
     }

@@ -125,6 +125,11 @@ fn closeCode(fd: u64, code: u64) {
 fn control(fd: u64, opcode: u64, data: u8[], n: u64) -> bool {
     if opcode == 9 { return send(fd, 10, data, n) }
     if opcode == 10 { return true }
+    closeReply(fd, opcode, data, n)
+    return false
+}
+
+fn closeReply(fd: u64, opcode: u64, data: u8[], n: u64) -> bool {
     if opcode != 8 || n == 1 {
         closeCode(fd, 1002)
         return false
@@ -135,13 +140,9 @@ fn control(fd: u64, opcode: u64, data: u8[], n: u64) -> bool {
             closeCode(fd, 1007)
             return false
         }
-        if code == 1010 {
-            send(fd, 8, data, 0)
-            return false
-        }
+        if code == 1010 { return send(fd, 8, data, 0) }
     }
-    send(fd, 8, data, n)
-    return false
+    return send(fd, 8, data, n)
 }
 
 fn message(fd: u64, opcode: u64, data: u8[], size: u64,
@@ -161,6 +162,12 @@ fn message(fd: u64, opcode: u64, data: u8[], size: u64,
 
 fn frames(fd: u64, mut input: u8[], pending: u64,
           handle: fn(u64, u8[], u64, mut u8[]) -> u64) {
+    framesClosed(fd, mut input, pending, handle)
+}
+
+// True only after a validated peer Close and a completed reply.
+fn framesClosed(fd: u64, mut input: u8[], pending: u64,
+                handle: fn(u64, u8[], u64, mut u8[]) -> u64) -> bool {
     info = array(6)
     data = bytes(8192)
     small = bytes(125)
@@ -173,19 +180,19 @@ fn frames(fd: u64, mut input: u8[], pending: u64,
         parsed = wsframe.parse(input, n, true, mut info)
         if parsed == 2 {
             closeCode(fd, 1002)
-            return
+            return false
         }
         // The codec publishes the length with the complete frame header.
         // Check the remaining message budget before waiting for any DATA.
         if info[0] < 8 && info[2] > data.len - total {
             closeCode(fd, 1009)
-            return
+            return false
         }
         if parsed == 0 {
             wait = serve.waitTime(deadline)
-            if wait == 0 || n >= input.len { return }
+            if wait == 0 || n >= input.len { return false }
             received = sock.read(fd, mut input, n, input.len - n, wait)
-            if received == 0 || received > input.len - n { return }
+            if received == 0 || received > input.len - n { return false }
             n = n + received
         } else {
             op = info[0]
@@ -194,29 +201,30 @@ fn frames(fd: u64, mut input: u8[], pending: u64,
             if start < 6 || start > n || size > n - start ||
                 wsframe.unmask_frame(mut input, start, size, info[4]) != 1 {
                 closeCode(fd, 1002)
-                return
+                return false
             }
             if op >= 8 {
                 if size > 125 || info[3] == 0 {
                     closeCode(fd, 1002)
-                    return
+                    return false
                 }
                 serve.copy(mut small, 0, input, start, start + size)
-                if !control(fd, op, small, size) { return }
+                if op == 8 { return closeReply(fd, op, small, size) }
+                if !control(fd, op, small, size) { return false }
             } else {
                 if (op == 0) != (opcode != 0) || op > 2 {
                     closeCode(fd, 1002)
-                    return
+                    return false
                 }
                 if op != 0 { opcode = op }
                 if size > data.len - total || fragments == 256 {
                     closeCode(fd, 1009)
-                    return
+                    return false
                 }
                 total = serve.copy(mut data, total, input, start, start + size)
                 fragments = fragments + 1
                 if info[3] != 0 {
-                    if !message(fd, opcode, data, total, handle) { return }
+                    if !message(fd, opcode, data, total, handle) { return false }
                     opcode = 0
                     total = 0
                     fragments = 0
@@ -228,14 +236,19 @@ fn frames(fd: u64, mut input: u8[], pending: u64,
             for i in 0..n { input[i] = input[consumed + i] }
         }
     }
+    return false
 }
 
 // Borrow the connected descriptor through the close handshake. The caller
 // owns the socket and closes it after this function returns.
 fn session(fd: u64, handle: fn(u64, u8[], u64, mut u8[]) -> u64) {
+    sessionClosed(fd, handle)
+}
+
+fn sessionClosed(fd: u64, handle: fn(u64, u8[], u64, mut u8[]) -> u64) -> bool {
     input = bytes(16384)
     pending = upgrade(fd, mut input)
-    if pending != sock.error() { frames(fd, mut input, pending, handle) }
+    return pending != sock.error() && framesClosed(fd, mut input, pending, handle)
 }
 
 fn run(port: u64, limit: u64, handle: fn(u64, u8[], u64, mut u8[]) -> u64) -> u64 {

@@ -217,7 +217,7 @@ fn check(cache: u8[], ch: u8[], n: u64, mut psk: u8[]) -> u64 {
     if !valid(cache, now) || helloread.be16(cache, 0) != 32 { return 0 }
     offer = helloread.offered(ch, n)
     name = bytes(32)
-    if !offer.modes || !offer.early || offer.psk == 0 || offer.psk + 71 != n ||
+    if !offer.modes || offer.psk == 0 || offer.psk + 71 != n ||
         !nameHash(ch, n, mut name) { return 0 }
     diff = 0
     for i in 0..32 {

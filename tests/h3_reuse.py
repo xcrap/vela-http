@@ -46,10 +46,11 @@ fn main() {
     b = http.session()?
     count = 3
     if mode == "rotate" { count = 40 }
+    if mode == "overflow" || mode == "overflow-direct" { count = 1 }
     for i in 0..count {
         q = http.request("GET", root + text(i))
         q.options = http.trust(options, "ca.pem")?
-        q.session = a
+        if mode != "overflow-direct" { q.session = a }
         if i == 1 {
             if mode == "separate" { q.session = b }
             if mode == "clear" { http.clearCookies(a)? }
@@ -70,7 +71,10 @@ fn main() {
             while http.poll(id, 500)? == "0" { }
         }
         result = http.wait(id)
-        if mode == "reset" && i == 1 {
+        if mode == "overflow" || mode == "overflow-direct" {
+            if result.ok { fail("unexpected oversized response") }
+            print(result.error)
+        } else if mode == "reset" && i == 1 {
             if result.ok { fail("reset reported success") }
             print("reset")
         } else {
@@ -98,21 +102,44 @@ class CreditPeer(peer.QuicConnection):
             self.blocked = True
 
 
+class DelayedCredit(CreditPeer):
+    """Hold the next stream grant until 120 ms after STREAMS_BLOCKED."""
+    release = None
+
+    def _write_connection_limits(self, builder, space):
+        if self.blocked and self.release is None:
+            self.release = time.monotonic() + 0.12
+        if self.release is not None and time.monotonic() >= self.release:
+            return super()._write_connection_limits(builder, space)
+        limit = self._local_max_streams_bidi
+        value = limit.value
+        limit.value = limit.sent
+        try:
+            super()._write_connection_limits(builder, space)
+        finally:
+            limit.value = value
+
+
 class Connection:
     def __init__(self, work, data, mode):
         config = peer.configuration(work, False)
         if mode in ("credit", "muxpost"):
             config.max_data = 32768
             config.max_stream_data = 32768
+        if mode == "tiny":
+            config.max_data = 8
+            config.max_stream_data = 3
         if mode == "idle":
             config.idle_timeout = .6
         cid = peer.pull_quic_header(peer.Buffer(data=data), host_cid_length=8).destination_cid
         implementation = CreditPeer if mode == "cancelcredit" else peer.QuicConnection
+        if mode == "delayedcredit":
+            implementation = DelayedCredit
         self.quic = implementation(configuration=config, original_destination_connection_id=cid)
         self.capped = mode == "muxcredit"
         self.finished = 0
         self.stopped = {}
-        if mode in ("credit", "cancelcredit") or self.capped:
+        if mode in ("credit", "cancelcredit", "delayedcredit") or self.capped:
             # MAX_STREAMS is cumulative. Each closed stream gives aioquic
             # one more stream to advertise after the initial allowance.
             limit = self.quic._local_max_streams_bidi
@@ -255,6 +282,14 @@ class Session(unittest.TestCase):
                                 continue
                             index = len(responses)
                             self.assertEqual(headers[b":path"], f"/{index}".encode())
+                            if mode in ("overflow", "overflow-direct"):
+                                # An open response with no Content-Length. Its
+                                # first DATA header exceeds the buffered limit.
+                                fields = peer.frame(1, peer.section([(b":status", b"200")]))
+                                data = b"\x00" + peer.encode_uint_var(16777217)
+                                conn.quic.send_stream_data(sid, fields + data)
+                                responses.append("HTTP/3 response too large")
+                                continue
                             if sid:
                                 self.assertEqual(headers.get(b"cookie"), b"token=one")
                             if mode == "credit" or (mode == "reset" and index == 1):
@@ -297,6 +332,18 @@ class Session(unittest.TestCase):
 
     def test_connection_and_stream_credit(self):
         self.exercise("credit", [[0, 4, 8]])
+
+    def test_idle_probe_waits_for_delayed_stream_credit(self):
+        connections = self.exercise("delayedcredit", [[0, 4, 8]])
+        self.assertIsNotNone(connections[0].quic.release)
+
+    def test_fragmented_settings_and_request_credit(self):
+        self.exercise("tiny", [[0, 4, 8]])
+
+    def test_oversized_data_without_content_length(self):
+        for mode in ("overflow", "overflow-direct"):
+            with self.subTest(mode=mode):
+                self.exercise(mode, [[0]])
 
     def test_cancel_releases_credit_for_queued_request(self):
         self.exercise("cancelcredit", [[0, 4]])

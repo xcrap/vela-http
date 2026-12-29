@@ -5,6 +5,7 @@ import socketserver
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 
 import cert_fetch as harness
@@ -101,6 +102,8 @@ def pki(folder, origin):
             "-out", name + ".pem")
         run("ocsp", "-sha256", "-issuer", "root.pem", "-cert", name + ".pem",
             "-no_nonce", "-reqout", name + ".der")
+    run("ocsp", "-sha1", "-issuer", "root.pem", "-cert", "server.pem",
+        "-no_nonce", "-reqout", "id-only.der")
     (folder / "status.db").touch()
     (folder / "unknown.db").touch()
     run("ca", "-batch", "-valid", "server.pem")
@@ -146,6 +149,12 @@ def attach(data, certificate):
 def response(folder, mode, body):
     # Feed the exact POST bytes to the OpenSSL responder. The wrong-serial
     # case deliberately returns a valid signed status for another request.
+    if mode == "delayed":
+        time.sleep(1.05)  # producedAt crosses the chain's verification second
+    if mode.startswith("id-only/"):
+        if body == (folder / "server.der").read_bytes():
+            return bytes.fromhex("30030a0101")  # malformedRequest
+        mode = mode.split("/", 1)[1]
     (folder / "received.der").write_bytes(body)
     delegated = mode.startswith("delegated/")
     if delegated:
@@ -245,6 +254,18 @@ class Online(unittest.TestCase):
         self.assertNotIn(b"cookie", headers)
         self.assertNotIn(b"authorization", headers)
         self.assertEqual(body, (self.folder / "server.der").read_bytes())
+
+    def test_explicit_cert_id_retry(self):
+        for mode in ("good", "revoked", "serial", "signature"):
+            with self.subTest(mode=mode):
+                self.http.mode = "id-only/" + mode
+                self.connect(mode == "good", "server.pem", mode="required")
+                self.assertEqual(self.http.errors, [])
+                self.assertEqual([body for _, _, body in self.http.requests],
+                                 [(self.folder / name).read_bytes() for name in ("server.der", "id-only.der")])
+
+    def test_production_during_fetch(self):
+        self.check_status("delayed", True)
 
     def test_signed_status(self):
         for mode in ("good", "by_key", "embedded"):

@@ -414,6 +414,7 @@ fn hcMuxAccept(id: u64, code: u64, data: Blob) -> Result {
     if code == 3 {
         hcMuxRelease(id, true)
         if sock.now() >= slotGet(id, 4) { return failure("HTTP transfer timed out") }
+        if data.len != 0 { return failure(bytesText(data)?) }
         return failure("HTTP stream failed")
     }
     if code >= 200 && code <= 599 {

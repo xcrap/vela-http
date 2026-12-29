@@ -197,14 +197,10 @@ fn arm(mut io: u64[], request: u8[], n: u64) -> bool {
     size = stream(request, n, mut frame)
     if size == 0 { return false }
     for j in 0..16 {
-        at = 32 + j * 150
+        at = qpath.flightSlot(j)
         if io[at] == 0 {
-            io[at] = size
-            io[at + 1] = 2
-            io[at + 2] = sock.now() + 300
-            io[at + 3] = 0
-            io[at + 4] = 0
-            qpath.pack(mut io, at + 8, frame, 0, size)
+            qpath.rememberFlight(mut io, at, 2, 0, frame, size)
+            if io[3584] != 0 { io[at + 2] = sock.now() }
             io[14] = io[14] - n
             io[30] = io[30] + n
             return true
@@ -243,7 +239,11 @@ fn crypto(mut io: u64[], off: u64, data: u8[], start: u64, n: u64) -> bool {
         qpath.unpack(io, 4026, mut block, 0, count)
         while count >= io[3848] + 4 {
             pos = io[3848]
-            if block[pos] != 4 { return false }
+            if block[pos] != 4 {
+                // QUIC never carries a TLS KeyUpdate.
+                if block[pos] == 24 { io[3849] = 266 }
+                return false
+            }
             length = tls.length(block, pos + 1) + 4
             if length > count - pos { return true }
             if !linuxsys.copy(mut ticket, 0, block, pos, length) ||
@@ -333,11 +333,13 @@ fn open(mut io: u64[], state: u8[], mut payload: u8[]) -> u64 {
     if size == 0 { return 0 }
     if (info[2] & 252) != 208 { return ~0 }
     result = classify(payload, size)
-    if result == 0 { return ~0 }
-    if result == 2 { return 0 }
+    // Unsupported requests, including normal GETs with optional fields,
+    // are not early input. Leave the packet unacknowledged for 1-RTT.
+    if result != 1 { return 0 }
     number = info[0]
     entry = 2944 + number % 256
     if number + 256 < io[5] || io[entry] == number + 1 { return 0 }
+    io[3850] = 1 // Only an admitted stream zero may report early data.
     io[entry] = number + 1
     io[19] = number
     if number >= io[5] { io[5] = number + 1 }

@@ -14,6 +14,7 @@
 // Limits: host and alpn at most 255 bytes, transport parameters at most
 // 4096 bytes and a legacy session id at most 32 bytes. An empty host,
 // empty alpn or zero pn omits that extension.
+import helloread
 
 // Fixed extension sizes in a ClientHello, including their 4-byte headers:
 // supported_groups 8, signature_algorithms 8, key_share 42 and
@@ -186,6 +187,21 @@ fn server(random: u8[], share: u8[], session: u8[], sn: u64, mut out: u8[]) -> u
     return total
 }
 
+// HelloRetryRequest asks for X25519 and echoes the original session ID.
+fn retry(session: u8[], sn: u64, mut out: u8[]) -> u64 {
+    if sn > 32 || sn > session.len || out.len < 56 + sn { return 0 }
+    magic = [207,33,173,116,229,154,97,17,190,29,140,2,30,101,184,145,
+             194,162,17,22,122,187,140,94,7,158,9,226,200,168,51,156]
+    put8(mut out, 0, 2)
+    put24(mut out, 1, 52 + sn)
+    put16(mut out, 4, 771)
+    putBytes(mut out, 6, magic, 32)
+    put8(mut out, 38, sn)
+    pos = putBytes(mut out, 39, session, sn)
+    tail = [19,1,0,0,12,0,43,0,2,3,4,0,51,0,2,0,29]
+    return putBytes(mut out, pos, tail, tail.len)
+}
+
 // EncryptedExtensions with ALPN (if alpn) then quic_transport_parameters
 // (if pn > 0). With neither the message is 08 000002 0000.
 fn extensions(alpn: string, params: u8[], pn: u64, mut out: u8[]) -> u64 {
@@ -213,11 +229,13 @@ fn extensions(alpn: string, params: u8[], pn: u64, mut out: u8[]) -> u64 {
 // length fields include its final length (RFC 8446 section 4.2.11.2).
 fn pskOffer(mut out: u8[], n: u64, ticket: u8[], tn: u64, age: u64) -> u64 {
     if n < 47 || n > out.len || n > 6000 || tn > 256 || tn > ticket.len { return 0 }
+    first = helloread.extensionsAt(out, n)
+    if first == 0 || helloread.carries(out, n, 45) || helloread.carries(out, n, 41) { return 0 }
     total = n + 6
     if tn != 0 { total = total + 4 + 4 + 8 + tn + 35 }
     if total > out.len { return 0 }
     put24(mut out, 1, total - 4)
-    put16(mut out, 45, total - 47)
+    put16(mut out, first - 2, total - first)
     at = put16(mut out, n, 45)
     at = put16(mut out, at, 2)
     at = put16(mut out, at, 257)
@@ -240,8 +258,11 @@ fn pskOffer(mut out: u8[], n: u64, ticket: u8[], tn: u64, age: u64) -> u64 {
 // Select the first (and only) PSK identity together with X25519.
 fn pskSelect(mut out: u8[], n: u64, sn: u64) -> u64 {
     if sn > 32 || n != 90 + sn || out.len < n + 6 { return 0 }
+    if out[0] != 2 || out[38] != sn || helloread.be24(out, 1) != n - 4 { return 0 }
+    first = 44 + out[38]
+    if helloread.be16(out, first - 2) != n - first { return 0 }
     put24(mut out, 1, n + 2)
-    put16(mut out, 42 + sn, n + 6 - 44 - sn)
+    put16(mut out, first - 2, n + 6 - first)
     put16(mut out, n, 41)
     put16(mut out, n + 2, 2)
     return put16(mut out, n + 4, 0)
@@ -251,6 +272,7 @@ fn pskSelect(mut out: u8[], n: u64, sn: u64) -> u64 {
 // EndOfEarlyData message is sent on a QUIC connection (RFC 9001).
 fn earlyAccept(mut out: u8[], n: u64) -> u64 {
     if n < 6 || n > 6000 || n + 4 > out.len { return 0 }
+    if out[0] != 8 || helloread.be24(out, 1) != n - 4 || helloread.be16(out, 4) != n - 6 { return 0 }
     put24(mut out, 1, n)
     put16(mut out, 4, n - 2)
     put16(mut out, n, 42)

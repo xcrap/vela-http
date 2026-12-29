@@ -58,7 +58,7 @@ fn chat(ip: u64, port: u64, pin: u8[], mut out: u8[]) -> u64 {
             if ended.opcode == 8 { count = reply.size }
         }
     }
-    ok = tlsio.finish(ch)
+    ok = tlsio.finishMessage(ch, count != ~0)
     sock.close(fd)
     if !ok { return ~0 }
     return count

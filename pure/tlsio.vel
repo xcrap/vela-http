@@ -5,6 +5,7 @@ import sock
 import linuxsys
 import tls
 import tls12
+import hello
 import helloread
 import hkdf
 import gcm
@@ -130,7 +131,8 @@ fn decrypt(mut traffic: u8[], header: u8[], wire: u8[], mut plain: u8[]) -> Fram
 }
 
 fn alert(fd: u64, code: u64, encrypted: bool, mut tx: u8[]) {
-    if code == 0 { return }
+    // A peer alert is already terminal. Never echo it back.
+    if code == 0 || code > 255 { return }
     wire = bytes(32)
     n = 7
     if encrypted {
@@ -172,10 +174,15 @@ fn sendFlight(fd: u64, deadline: u64, mut tx: u8[], encrypted: bool, data: u8[],
 
 // Compatibility CCS is ignored only after ClientHello has been sent or
 // received and before the peer's Finished, under the handshake deadline.
-fn helloHeader(fd: u64, deadline: u64, afterClientHello: bool, mut head: u8[]) -> bool {
+fn helloHeader(fd: u64, deadline: u64, afterClientHello: bool, mut head: u8[], mut detail: u64[]) -> bool {
     dummy = bytes(1)
     while exact(fd, deadline, mut head, 5) {
         if head[0] == 22 { return true }
+        if head[0] == 21 && be16(head, 3) == 2 {
+            reason = bytes(2)
+            if exact(fd, deadline, mut reason, 2) { detail[0] = 257 + reason[1] }
+            return false
+        }
         if !afterClientHello || head[0] != 20 || be16(head, 3) != 1 ||
             !exact(fd, deadline, mut dummy, 1) || dummy[0] != 1 { return false }
     }
@@ -183,10 +190,16 @@ fn helloHeader(fd: u64, deadline: u64, afterClientHello: bool, mut head: u8[]) -
 }
 
 fn readHello(fd: u64, deadline: u64, afterClientHello: bool, mut msg: u8[]) -> u64 {
+    detail = array(1)
+    return readHelloDetail(fd, deadline, afterClientHello, mut msg, mut detail)
+}
+
+fn readHelloDetail(fd: u64, deadline: u64, afterClientHello: bool, mut msg: u8[], mut detail: u64[]) -> u64 {
+    if detail.len == 0 { return 0 }
     head = bytes(5)
     used = 0
     while used < msg.len {
-        if !helloHeader(fd, deadline, afterClientHello, mut head) { return 0 }
+        if !helloHeader(fd, deadline, afterClientHello, mut head, mut detail) { return 0 }
         n = be16(head, 3)
         if n == 0 || n > 16384 || n > msg.len - used { return 0 }
         at = used
@@ -203,6 +216,34 @@ fn readHello(fd: u64, deadline: u64, afterClientHello: bool, mut msg: u8[]) -> u
         }
     }
     return 0
+}
+
+// Classify a failed transition without exposing certificate bytes or
+// state. An empty Certificate in response to required mTLS is distinct
+// from an invalid chain or a failed CertificateVerify.
+fn messageAlert(server: bool, phase: u64, msg: u8[], n: u64, alpn: string) -> u64 {
+    if n < 4 || n > msg.len { return 50 }
+    if server {
+        if phase == 1 && msg[0] == 11 {
+            if n == 8 && msg[4] == 0 && tls.length(msg, 5) == 0 { return 116 }
+            return 42
+        }
+        if phase == 2 && msg[0] == 15 { return 51 }
+        if (phase == 0 || phase == 3) && msg[0] == 20 { return 51 }
+    } else {
+        if phase == 2 && msg[0] == 8 {
+            if alpn == "h2" {
+                extra = bytes(4096)
+                info = array(4)
+                if helloread.extensions(msg, n, "", mut extra, mut info) { return 120 }
+            }
+            return 47
+        }
+        if phase == 3 && msg[0] == 11 { return 42 }
+        if phase == 4 && msg[0] == 15 { return 51 }
+        if phase == 5 && msg[0] == 20 { return 51 }
+    }
+    return 10
 }
 
 // Only protected handshake messages contribute to this flight's transcript.
@@ -234,7 +275,7 @@ fn receiveFlight(fd: u64, deadline: u64, server: bool, alpn: string, host: strin
         } else if frame.kind != 20 {
             budget = 0
             if frame.kind == 0 { return frame.size }
-            if frame.kind == 21 { return 0 }
+            if frame.kind == 21 { return 257 + plain[1] }
             if frame.kind != 22 { return 10 }
             if !linuxsys.copy(mut queue, used, plain, 0, frame.size) { return 22 }
             used = used + frame.size
@@ -244,16 +285,18 @@ fn receiveFlight(fd: u64, deadline: u64, server: bool, alpn: string, host: strin
                 if !linuxsys.copy(mut msg, 0, queue, at, size) { return 50 }
                 at = at + size
                 if server {
+                    phase = state[tls.base() + 10]
                     step = tls.serverAuthMessage(mut state, msg, size, issuer, mut peerDer)
-                    if step == 0 { return 51 }
+                    if step == 0 { return messageAlert(true, phase, msg, size, alpn) }
                     if step == 2 {
                         if at != used { return 10 }
                         return 256
                     }
                 } else {
+                    phase = state[tls.base()]
                     result = tls.clientFlightAuth(mut state, msg, size, alpn, host, pin,
                         mut peer, mut reply, seed, der)
-                    if result == 0 { return 40 }
+                    if result == 0 { return messageAlert(false, phase, msg, size, alpn) }
                     if result > 1 {
                         if at != used { return 10 }
                         if !sendFlight(fd, deadline, mut tx, true, reply, 0, result) { return 0 }
@@ -303,7 +346,8 @@ fn postHandshake(server: bool, plain: u8[], n: u64, mut pending: u8[], have: u64
     while used - at >= 4 && messageSize(pending, at) <= used - at {
         end = at + messageSize(pending, at)
         if pending[at] == 24 {
-            if end != at + 5 || end != used || pending[at + 4] > 1 { return bad }
+            if end != at + 5 || end != used { return bad }
+            if pending[at + 4] > 1 { return Post(0, 4) }
             return Post(0, 1 + pending[at + 4])
         }
         if pending[at] != 4 || server || !ticket(pending, at, end) { return bad }
@@ -370,6 +414,7 @@ fn receive(fd: u64, local: u64, server: bool, reader: Reader, mut state: u8[], m
     if frame.kind == 0 { return readFailed(frame.size) }
     if frame.kind == 22 {
         post = postHandshake(server, plain, frame.size, mut pending, r.post)
+        if post.change == 4 { return readFailed(47) }
         if post.change == 3 { return readFailed(10) }
         r.post = post.used
         if post.change != 0 {
@@ -453,6 +498,14 @@ fn overdue(state: u8[], rx: u8[]) -> bool {
 }
 
 fn relayCode(fd: u64, local: u64, server: bool, mut state: u8[], mut rx: u8[], mut tx: u8[]) -> u64 {
+    // The client caller enforces its own transfer deadline, including
+    // long uploads. A standalone server uses the default write timeout.
+    patience = 10000
+    if !server { patience = 2147483647 }
+    return relayFor(fd, local, server, mut state, mut rx, mut tx, patience)
+}
+
+fn relayFor(fd: u64, local: u64, server: bool, mut state: u8[], mut rx: u8[], mut tx: u8[], patience: u64) -> u64 {
     tls.settle(mut state)
     head = bytes(5)
     incoming = heap(16401)
@@ -504,7 +557,7 @@ fn relayCode(fd: u64, local: u64, server: bool, mut state: u8[], mut rx: u8[], m
         }
         now = sock.now()
         if ready || w.progress != beforeWrite { written = now }
-        if now - written > 10000 { return 1 }
+        if now - written > patience { return 1 }
         // An unfinished record or handshake message owes us more bytes.
         partial = r.used != 0 || r.post != 0
         if r.progress != beforeRead || w.progress != beforeWrite {
@@ -543,9 +596,15 @@ fn bridge(fd: u64, server: bool, alive: u64, mut state: u8[], mut rx: u8[], mut 
 // alive stays open until this process ends, which tells the owner so. The
 // process that accepts connections never holds their traffic secrets.
 fn serveChild(fd: u64, local: u64, alive: u64, protocol: string, seed: u8[], der: u8[], issuer: u8[]) {
+    serveChildFor(fd, local, alive, protocol, seed, der, issuer, 10000)
+}
+
+fn serveChildFor(fd: u64, local: u64, alive: u64, protocol: string, seed: u8[], der: u8[], issuer: u8[],
+                 patience: u64) {
     tls12.isolate(fd, local, alive)
-    selected = array(2)
+    selected = array(3)
     selected[1] = local
+    selected[2] = patience
     peer = heap(16387)
     failed = negotiateAuth(fd, protocol, seed, der, der.len, mut selected, issuer, mut peer)
     sock.close(local)
@@ -559,10 +618,10 @@ fn attach(fd: u64, selected: u64[], peerDer: u8[], mut state: u8[], mut rx: u8[]
     code = 1
     if epoch(state, false, true, mut rx) && epoch(state, true, true, mut tx) &&
         tls12.announce(local, selected[0], peerDer) {
-        code = relayCode(fd, local, true, mut state, mut rx, mut tx)
+        code = relayFor(fd, local, true, mut state, mut rx, mut tx, tls12.writePatience(selected))
     }
     retire(mut state, mut rx, mut tx)
-    if code == 0 && selected[0] != 2 { tls12.linger(fd) }
+    if code == 0 { tls12.linger(fd) }
     sock.close(local)
     sock.close(fd)
     sock.quit(code)
@@ -639,12 +698,22 @@ fn clientWatched(fd: u64, host: string, alpn: string, pin: u8[], alive: u64) -> 
 
 fn clientAuth(fd: u64, host: string, alpn: string, pin: u8[], seed: u8[], der: u8[],
               deadline: u64, alive: u64) -> Channel {
+    detail = array(1)
+    return clientAuthDetail(fd, host, alpn, pin, seed, der, deadline, alive, mut detail)
+}
+
+// detail[0] is 0 for an I/O failure, 1..255 for a local alert, or
+// 257 + description for an alert read from the peer.
+fn clientAuthDetail(fd: u64, host: string, alpn: string, pin: u8[], seed: u8[], der: u8[],
+                     deadline: u64, alive: u64, mut detail: u64[]) -> Channel {
+    if detail.len == 0 { return unavailable() }
+    detail[0] = 0
     if fd > 2147483647 || pin.len < 32 { return unavailable() }
     if (seed.len != 0 || der.len != 0) && !tls.keyMatches(seed, der, der.len) { return unavailable() }
     state = heap(131072)
     rx = bytes(36)
     tx = bytes(36)
-    channel = clientOpen(fd, host, alpn, pin, seed, der, deadline, alive, mut state, mut rx, mut tx)
+    channel = clientOpen(fd, host, alpn, pin, seed, der, deadline, alive, mut state, mut rx, mut tx, mut detail)
     retire(mut state, mut rx, mut tx)
     return channel
 }
@@ -658,22 +727,42 @@ fn retire(mut state: u8[], mut rx: u8[], mut tx: u8[]) {
 }
 
 fn clientOpen(fd: u64, host: string, alpn: string, pin: u8[], seed: u8[], der: u8[],
-              deadline: u64, alive: u64, mut state: u8[], mut rx: u8[], mut tx: u8[]) -> Channel {
+              deadline: u64, alive: u64, mut state: u8[], mut rx: u8[], mut tx: u8[], mut detail: u64[]) -> Channel {
     issuer = heap(0)
     unused = bytes(1)
     empty = bytes(1)
     msg = heap(32768)
     sent = tls.clientHello(mut state, host, alpn, empty, 0, mut msg)
     if !sendFlight(fd, deadline, mut tx, false, msg, 0, sent) { return unavailable() }
-    n = readHello(fd, deadline, true, mut msg)
+    n = readHelloDetail(fd, deadline, true, mut msg, mut detail)
+    if n >= 44 && msg[0] == 2 && helloread.retryRandom(msg, 6) {
+        second = heap(65536)
+        size = tls.clientRetry(mut state, msg, n, mut second)
+        if size == 0 {
+            detail[0] = 47
+            alert(fd, 47, false, mut tx)
+            return unavailable()
+        }
+        if !sendFlight(fd, deadline, mut tx, false, second, 0, size) { return unavailable() }
+        n = readHelloDetail(fd, deadline, true, mut msg, mut detail)
+        if n >= 44 && helloread.retryRandom(msg, 6) {
+            detail[0] = 10
+            alert(fd, 10, false, mut tx)
+            return unavailable()
+        }
+    }
     if n == 0 || !tls.clientServerHello(mut state, msg, n) ||
         !epoch(state, true, false, mut rx) || !epoch(state, false, false, mut tx) {
-        if n != 0 { alert(fd, 40, false, mut tx) }
+        if n != 0 {
+            detail[0] = 40
+            alert(fd, 40, false, mut tx)
+        }
         return unavailable()
     }
     result = receiveFlight(fd, deadline, false, alpn, host, pin, mut state, mut rx, mut tx,
         seed, der, issuer, mut unused, 0)
     if result != 256 {
+        detail[0] = result
         alert(fd, result, true, mut tx)
         return unavailable()
     }
@@ -698,6 +787,7 @@ fn negotiate(fd: u64, protocol: string, seed: u8[], der: u8[], dn: u64, mut sele
 // service with the same certificate reach this one. A missing extension means
 // HTTP/1.1. A hello that is unusable for any other reason keeps alert 40.
 fn refusal(msg: u8[], n: u64, alpn: string, scheme: u64) -> u64 {
+    if n >= 6 && n <= msg.len && msg[0] == 1 && be16(msg, 4) < 771 { return 70 }
     share = bytes(32)
     session = bytes(32)
     peer = bytes(4096)
@@ -733,29 +823,50 @@ fn serverOpen(fd: u64, protocol: string, seed: u8[], der: u8[], dn: u64, mut sel
     n = readHello(fd, deadline, false, mut msg)
     if n == 0 { return unavailable() }
     alpn = protocol
-    // The freestanding entry points also use this path. Compare the
-    // literal bytes without pulling in the hosted text runtime.
-    // A direct accept loop only parses HTTP/1.x. Keep its no-ALPN and
-    // TLS 1.2 fallbacks, but never select h2 unless run owns the listener.
-    direct = protocol.len == 5 && protocol[4] == 49
-    if (protocol.len == 4 || direct) && protocol[0] == 104 && protocol[1] == 116 &&
-       protocol[2] == 116 && protocol[3] == 112 {
-        scheme = tls.identityScheme(seed, der, dn)
-        if tls12.offered(msg, n, scheme) {
-            fallback = tls12.acceptFor(fd, deadline, msg, n, seed, der, dn, mut selected, issuer, mut peerDer, !direct)
+    // "http" is a concurrent listener. Direct accept and standalone
+    // HTTP/1.1 cannot dispatch h2. An explicit h2 endpoint requires ALPN.
+    h1 = protocol == "http" || protocol == "http1" || protocol == "http/1.1"
+    h2 = protocol == "http" || protocol == "h2"
+    scheme = tls.identityScheme(seed, der, dn)
+    if h1 || h2 {
+        chosen = array(1)
+        choice = tls12.offerFor(msg, n, scheme, mut chosen, h2)
+        if choice != 0 {
+            if !h1 && (choice == 1 || choice == 3) { choice = 120 }
+            fallback = tls12.acceptChoice(fd, deadline, msg, n, seed, der, dn, mut selected,
+                issuer, mut peerDer, choice, chosen[0])
             return Channel(fallback.fd, fallback.pid)
         }
         share = bytes(32)
         session = bytes(32)
         parsed = array(2)
+        // A full TCP handshake can request a supported group when the
+        // first offer included a different share or an empty share list.
+        if !helloread.carries(msg, n, 41) && !helloread.carries(msg, n, 57) &&
+            helloread.checkOffer(msg, n, "", scheme, mut share, mut session, mut peer, mut parsed, true) {
+            retry = bytes(88)
+            size = hello.retry(session, parsed[0], mut retry)
+            if !tls.retryTranscript(mut state, msg, n, retry, size) ||
+                !sendFlight(fd, deadline, mut tx, false, retry, 0, size) { return unavailable() }
+            second = heap(65536)
+            count = readHello(fd, deadline, true, mut second)
+            if !helloread.accepts(second, count, "", scheme, mut share, mut session, mut peer, mut parsed) ||
+                !helloread.consistentRetry(msg, n, second, count) ||
+                !linuxsys.copy(mut msg, 0, second, 0, count) {
+                if count > 0 { alert(fd, 47, false, mut tx) }
+                return unavailable()
+            }
+            n = count
+        }
         alpn = ""
-        if !direct && helloread.accepts(msg, n, "h2", scheme, mut share, mut session, mut peer, mut parsed) {
+        if h2 && helloread.accepts(msg, n, "h2", scheme, mut share, mut session, mut peer, mut parsed) {
             alpn = "h2"
             selected[0] = 2
-        } else if helloread.accepts(msg, n, "http/1.1", scheme, mut share, mut session, mut peer, mut parsed) {
+        } else if h1 && helloread.accepts(msg, n, "http/1.1", scheme, mut share, mut session, mut peer, mut parsed) {
             alpn = "http/1.1"
             selected[0] = 1
-        } else if refusal(msg, n, "http/1.1", scheme) == 120 {
+        } else if (!h1 || helloread.carries(msg, n, 16)) &&
+            helloread.accepts(msg, n, "", scheme, mut share, mut session, mut peer, mut parsed) {
             alert(fd, 120, false, mut tx)
             return unavailable()
         }

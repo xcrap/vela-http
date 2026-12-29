@@ -1,4 +1,4 @@
-// X.509 nameConstraints for DNS names and IPv4/IPv6 address blocks.
+// X.509 nameConstraints for DNS names, URI hosts and IPv4/IPv6 blocks.
 // Apply every issuer's constraints to every subordinate certificate. Fail
 // closed on unsupported name forms, subtree distances and malformed SANs.
 import cert
@@ -34,7 +34,7 @@ fn checkList(ca: u8[], start: u64, end: u64, subject: u8[], first: u64, stop: u6
         kind = ca[tree.data]
         item = cert.field(ca, tree.data, tree.end, kind)
         if item.end != tree.end || item.data == item.end { return false }
-        if kind == 130 {
+        if kind == 130 || kind == 134 {
             suffix = item.data
             if ca[suffix] == '.' { suffix = suffix + 1 }
             if !certnames.dnsName(ca, suffix, item.end) { return false }
@@ -62,7 +62,12 @@ fn checkList(ca: u8[], start: u64, end: u64, subject: u8[], first: u64, stop: u6
         tag = subject[at]
         name = cert.field(subject, at, stop, tag)
         if name.data >= name.end || entries == 512 { return false }
-        if tag == 130 || tag == 135 {
+        if tag == 134 && (types & (1 << 6)) != 0 {
+            host = certnames.uriHost(subject, name.data, name.end)
+            if host.end == 0 || left[0] < count { return false }
+            left[0] = left[0] - count
+            if matches(ca, start, end, subject, host.data, host.end, tag, excluded) == excluded { return false }
+        } else if tag == 130 || tag == 135 {
             if tag == 130 {
                 dns = name.data
                 if name.end - dns > 2 && subject[dns] == '*' && subject[dns + 1] == '.' { dns = dns + 2 }
@@ -89,6 +94,12 @@ fn matches(ca: u8[], start: u64, end: u64, der: u8[], a: u64, b: u64, tag: u64, 
             item = cert.field(ca, tree.data, tree.end, tag)
             if tag == 130 {
                 if dnsMatch(der, a, b, ca, item.data, item.end, exclude) { return true }
+            } else if tag == 134 {
+                // URI bases with no leading dot name one host, unlike DNS bases.
+                length = item.end - item.data
+                if length == b - a && certnames.equal(der, a, ca, item.data, length, true) { return true }
+                if length < b - a && ca[item.data] == '.' &&
+                    certnames.equal(der, b - length, ca, item.data, length, true) { return true }
             } else if item.end - item.data == (b - a) * 2 {
                 difference = 0
                 for i in 0..b - a {

@@ -88,8 +88,8 @@ fn https(fd: u64, seed: u8[], der: u8[], dn: u64, limit: u64,
          handle: fn(serve.Request, u8[], u8[], mut u8[]) -> serve.Reply) -> bool {
     channel = tlsio.server(fd, "http/1.1", seed, der, dn)
     if channel.fd == ~0 { return false }
-    serve.connection(channel.fd, limit, handle)
-    return tlsio.finish(channel)
+    served = serve.connectionResult(channel.fd, limit, handle)
+    return tlsio.finishMessage(channel, served.complete)
 }
 
 fn http2(fd: u64, seed: u8[], der: u8[], dn: u64,
@@ -97,7 +97,7 @@ fn http2(fd: u64, seed: u8[], der: u8[], dn: u64,
     channel = tlsio.server(fd, "h2", seed, der, dn)
     if channel.fd == ~0 { return false }
     result = h2.serveFor(channel.fd, "https", handle)
-    ok = tlsio.finish(channel)
+    ok = tlsio.finishMessage(channel, result == 0)
     return ok && result == 0
 }
 
@@ -105,20 +105,21 @@ fn wss(fd: u64, seed: u8[], der: u8[], dn: u64,
        handle: fn(u64, u8[], u64, mut u8[]) -> u64) -> bool {
     channel = tlsio.server(fd, "http/1.1", seed, der, dn)
     if channel.fd == ~0 { return false }
-    ws.session(channel.fd, handle)
-    return tlsio.finish(channel)
+    complete = ws.sessionClosed(channel.fd, handle)
+    return tlsio.finishMessage(channel, complete)
 }
 
-// The caller owns the TCP fd and the returned channel. Call tlsio.finish
-// once after the closing handshake. Preserve the input buffer and pending
-// count across calls to wsclient.receive.
+// The caller owns the TCP fd and the returned channel. Call
+// tlsio.finishMessage(channel, true) once after a successful closing
+// handshake, or tlsio.finish(channel) otherwise. Preserve the input buffer
+// and pending count across calls to wsclient.receive.
 fn openWebSocket(fd: u64, host: string, port: u64, pin: u8[], path: string,
                  mut input: u8[], mut pending: u64[]) -> tlsio.Channel {
     bad = tlsio.Channel(~0, 0)
     if pending.len == 0 || !client.validHost(host) || pin.len != 32 { return bad }
     channel = tlsio.client(fd, host, "http/1.1", pin)
     if channel.fd == ~0 { return bad }
-    n = wsclient.upgrade(channel.fd, host, port, path, mut input)
+    n = wsclient.upgradeFor(channel.fd, host, port, path, mut input, 443)
     if n == ~0 {
         tlsio.closeBy(channel, ~0, false, 0)
         return bad

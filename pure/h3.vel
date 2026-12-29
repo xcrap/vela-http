@@ -47,6 +47,13 @@ fn reserved_type(frame_type: u64) -> bool {
     return frame_type == 2 || frame_type == 6 || frame_type == 8 || frame_type == 9
 }
 
+// Known frame types include the reserved HTTP/2 identifiers.
+fn knownFrame(kind: u64) -> bool { return kind <= 9 || kind == 13 }
+
+fn feedbackRoom(table: u8[], needed: u64) -> bool {
+    return qtable.pending(table) + needed <= qtable.feedbackBytes()
+}
+
 // A decoded integer and the bytes it used. Size zero means truncated.
 struct VarintField {
     value: u64
@@ -209,7 +216,7 @@ fn headers_read(input: u8[], n: u64, mut info: u64[], mut output: u8[]) -> u64 {
 // bit i corresponding to info[i]. Resumption must distinguish omissions.
 // Unknown and grease identifiers are ignored. Return 2 and leave info
 // unchanged for an HTTP/2-only identifier, a repeated known identifier,
-// ENABLE_CONNECT_PROTOCOL other than 0 or 1, or a pair crossing stop.
+// ENABLE_CONNECT_PROTOCOL other than 0 or 1. A truncated pair returns 3.
 fn settings_parse(input: u8[], start: u64, stop: u64, mut info: u64[]) -> u64 {
     if info.len < 4 || start > stop || stop > input.len { return 2 }
     capacity = 0
@@ -220,10 +227,10 @@ fn settings_parse(input: u8[], start: u64, stop: u64, mut info: u64[]) -> u64 {
     pos = start
     while pos < stop {
         key = varint_field(input, stop, pos)
-        if key.size == 0 { return 2 }
+        if key.size == 0 { return 3 }
         pos = pos + key.size
         setting = varint_field(input, stop, pos)
-        if setting.size == 0 { return 2 }
+        if setting.size == 0 { return 3 }
         pos = pos + setting.size
         id = key.value
         value = setting.value
@@ -360,7 +367,7 @@ fn skipUnknown(input: u8[], start: u64, stop: u64) -> u64 {
     while pos < stop {
         kind = varint_field(input, stop, pos)
         length = varint_field(input, stop, pos + kind.size)
-        if kind.size == 0 || length.size == 0 || kind.value <= 9 || kind.value == 13 { return pos }
+        if kind.size == 0 || length.size == 0 || knownFrame(kind.value) { return pos }
         pos = pos + kind.size + length.size + length.value
     }
     return pos

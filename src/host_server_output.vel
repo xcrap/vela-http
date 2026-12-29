@@ -125,7 +125,9 @@ fn hsReply(key: string, status: u64, fields: string, data: u8[], n: u64,
     if id == 0 { return failure(hsExpired()) }
     s = slotGet(id, 1)
     output = fields
-    if fields.len <= 8100 && hostIsTLS(s) && hostQuicFD(s) != sock.error() && slotText(id, 9) != "HTTP/3" {
+    // Only http.run services the QUIC endpoint. Direct accept loops never do.
+    if fields.len <= 8100 && slotGet(s, 23) != 0 && hostIsTLS(s) &&
+        hostQuicFD(s) != sock.error() && slotText(id, 9) != "HTTP/3" {
         advertised = findHeader(fields, "alt-svc")
         if !advertised.ok && advertised.error == "missing HTTP header" {
             output = addHeader(fields, "Alt-Svc", "h3=\":" + text(slotGet(s, 1)) + "\"; ma=300")?

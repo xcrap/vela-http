@@ -22,9 +22,14 @@ fn echo(req: string) -> Result {
 }
 
 fn main() {
+    if arg(1) == "check" {
+        server = http.listenTls("127.0.0.1", 0, arg(2), arg(3))?
+        http.shutdown(server)?
+        return
+    }
     if arg(1) == "serve" {
         s = http.listenTls("127.0.0.1", 0, arg(3), arg(4))?
-        if arg(2) == "mutual" { http.clientCA(s, "roots.pem")? }
+        if arg(2) == "mutual" { http.clientCA(s, arg(5))? }
         writeFile("port", http.port(s)?)?
         http.run(s, 1, 1, echo)?
         return
@@ -46,6 +51,16 @@ fn main() {
 CONFIG = """[req]
 distinguished_name=dn
 [dn]
+[expiry]
+database=expiry.db
+certificate=issuer.pem
+private_key=issuer.key
+default_md=sha256
+new_certs_dir=.
+policy=names
+serial=serial
+[names]
+commonName=supplied
 [root]
 basicConstraints=critical,CA:TRUE,pathlen:2
 keyUsage=critical,keyCertSign,cRLSign
@@ -65,6 +80,12 @@ keyUsage=critical,digitalSignature
 extendedKeyUsage=serverAuth
 subjectAltName=IP:127.0.0.1,DNS:localhost
 subjectKeyIdentifier=hash
+authorityKeyIdentifier=keyid
+[uri]
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=clientAuth
+subjectAltName=critical,URI:spiffe://test.example/service
 authorityKeyIdentifier=keyid
 [client]
 basicConstraints=critical,CA:FALSE
@@ -87,7 +108,8 @@ def certificates(folder):
             curve = "secp384r1" if name.startswith("wide") else "prime256v1"
             args = ["-pkeyopt", "rsa_keygen_bits:2048" if algorithm == "RSA" else "ec_paramgen_curve:" + curve]
             generate("genpkey", "-algorithm", algorithm, *args, "-out", name + ".key")
-        args = ["req", "-new", "-key", name + ".key", "-subj", "/CN=" + name]
+        subject = "/" if kind == "uri" else "/CN=" + name
+        args = ["req", "-new", "-key", name + ".key", "-subj", subject]
         validity = ["-days", "2", "-set_serial", str(serial), "-out", name + ".pem"]
         if not ca:
             generate(*args, "-x509", "-extensions", kind, *validity)
@@ -98,6 +120,9 @@ def certificates(folder):
 
     for label, names in (
         ("allow", "permitted;DNS:localhost,permitted;IP:127.0.0.0/255.0.0.0"),
+        ("uriallow", "permitted;URI:test.example"),
+        ("urideny", "excluded;URI:test.example"),
+        ("uriseparate", "permitted;URI:other.example"),
         ("exclude", "excluded;DNS:localhost"),
         ("other", "permitted;DNS:other.test"),
         ("excludeip", "excluded;IP:127.0.0.1/255.255.255.255"),
@@ -117,9 +142,19 @@ nameConstraints=critical,""" + names + "\n")
     issue("unrelated", "root", None, "EC")
     issue("issuer", "ca", "root", "RSA", 2, "-sha384")
     issue("server", "server", "issuer", "RSA", 3, "-sha256")
+    (folder / "expiry.db").touch()
+    (folder / "serial").write_text("0100\n")
+    subprocess.run(["openssl", "ca", "-batch", "-notext", "-name", "expiry", "-config", "test.cnf", "-in", "server.csr",
+                    "-extensions", "server", "-startdate", "20200101000000Z", "-enddate", "20200102000000Z",
+                    "-out", "old.pem"], cwd=folder, capture_output=True, check=True, timeout=30)
     issue("client", "client", "issuer", "RSA", 4, "-sha512")
     issue("ec", "server", "issuer", "EC", 5, "-sha256", "-sigopt", "rsa_padding_mode:pss",
           "-sigopt", "rsa_pss_saltlen:digest")
+
+    issue("narrow", "root", None, "EC")
+    issue("narrow384", "server", "narrow", "EC", 9, "-sha384")
+    issue("narrow512", "server", "narrow", "EC", 10, "-sha512")
+    issue("uri", "uri", "issuer", "EC", 11, "-sha256")
 
     issue("wideroot", "root", None, "EC")
     issue("wideissuer", "ca", "wideroot", "EC", 6, "-sha384")
@@ -132,7 +167,7 @@ nameConstraints=critical,""" + names + "\n")
     combine("wide.chain", "wide", "wideissuer")
     combine("mixed.chain", "mixed", "wideissuer")
     combine("roots.pem", "unrelated", "root")
-    for identity in ("server", "client", "ec"):
+    for identity in ("server", "client", "uri", "ec"):
         combine(identity + ".chain", identity, "issuer")
     combine("extra.chain", "server", "unrelated", "issuer", "root")
     combine("missing.chain", "server", "unrelated")
@@ -151,10 +186,10 @@ class Paths(unittest.TestCase):
         subprocess.run([ROOT / "vela", "build", folder / "peer.vel", "-o", cls.app], check=True)
 
     @contextmanager
-    def serve(self, name="server", mutual=False):
+    def serve(self, name="server", mutual=False, trust="roots.pem"):
         port = self.folder / "port"
         port.unlink(missing_ok=True)
-        args = [self.app, "serve", "mutual" if mutual else "server", name + ".chain", name + ".key"]
+        args = [self.app, "serve", "mutual" if mutual else "server", name + ".chain", name + ".key", trust]
         with subprocess.Popen(args, cwd=self.folder) as proc:
             try:
                 for _ in range(500):
@@ -207,6 +242,39 @@ class Paths(unittest.TestCase):
         self.client()
         self.client("extra.chain")
         self.client("ec.chain", key="ec")
+
+    def test_local_identity_chain(self):
+        for name, key, expected in (("server.chain", "server", b""), ("server.pem", "server", b""),
+                                    ("old.pem", "server", b"validity"),
+                                    ("missing.chain", "server", b"order")):
+            with self.subTest(name=name):
+                result = subprocess.run([self.app, "check", name, key + ".key"], cwd=self.folder,
+                                        timeout=10, capture_output=True)
+                self.assertEqual(result.returncode == 0, not expected, result.stderr)
+                if expected:
+                    self.assertIn(expected, result.stderr)
+
+    def test_p256_issuer_with_longer_digests(self):
+        for name in ("narrow384", "narrow512"):
+            with self.subTest(name=name):
+                self.client(name + ".pem", "narrow.pem", key=name)
+
+    def test_tls12_p256_sha384_client_proof(self):
+        # TLS 1.2 negotiates the digest independently of the EC group.
+        # The URI client uses P-256. Permit only SHA-384 for its ECDSA
+        # proof and retain RSA algorithms for the server and issuer.
+        with self.serve(mutual=True) as port:
+            peer = subprocess.run([
+                "openssl", "s_client", "-connect", f"127.0.0.1:{port}", "-tls1_2", "-quiet",
+                "-verify_return_error", "-verify_hostname", "localhost", "-CAfile", "root.pem",
+                "-cert", "uri.pem", "-key", "uri.key", "-cert_chain", "issuer.pem",
+                "-sigalgs", "RSA+SHA256:RSA+SHA384:ECDSA+SHA384", "-msg", "-msgfile", "proof.log",
+            ], input=b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+               cwd=self.folder, capture_output=True, timeout=10)
+            self.assertEqual(peer.returncode, 0, peer.stderr)
+            self.assertIn(b"accepted", peer.stdout)
+            proof = (self.folder / "proof.log").read_text()
+            self.assertRegex(proof, r"CertificateVerify\s+0f 00 00 [0-9a-f]{2} 05 03 ")
 
     def test_p384_issuers(self):
         for name in ("wide", "mixed"):
@@ -265,6 +333,25 @@ class Paths(unittest.TestCase):
                             self.assertIn(b"accepted", response)
                         else:
                             self.assertFalse(response, name)
+
+    def test_client_uri_identity(self):
+        for trust in ("roots", "uriallow", "urideny", "uriseparate"):
+            with self.subTest(trust=trust), self.serve(mutual=True, trust=trust + ".pem") as port:
+                identities = ["uri"] if trust in ("roots", "uriallow") else ["uri", "client"]
+                for key in identities:
+                    ctx = ssl.create_default_context(cafile=str(self.folder / "root.pem"))
+                    ctx.load_cert_chain(self.folder / (key + ".chain"), self.folder / (key + ".key"))
+                    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                        try:
+                            with ctx.wrap_socket(sock, server_hostname="localhost") as peer:
+                                peer.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                                response = peer.makefile("rb").read()
+                        except (ConnectionError, ssl.SSLError):
+                            response = b""
+                        if key == identities[-1]:
+                            self.assertIn(b"accepted", response)
+                        else:
+                            self.assertFalse(response)
 
     def test_mutual_all_protocols(self):
         for version in ("HTTP/1.1", "HTTP/2", "HTTP/3"):

@@ -32,7 +32,7 @@ fn hqBody(id: u64) -> Result<Blob> {
 // 3 DATA bytes accepted, 4 DATA bytes left in the current frame,
 // 5 bytes left to skip in an unknown frame, 6 bytes not yet written of the
 // current piece with its prefix, 7 size of that piece, 8 one after trailers,
-// 9 one after the end marker, 10 one when no more input is wanted.
+// 9 one after the end marker, 10 one for settled input and two when the handler stopped reading.
 fn hqFeedWords() -> u64 { return 11 }
 
 // Write as much of the current piece as the socket takes without waiting.
@@ -108,16 +108,17 @@ fn hqFeed(fd: u64, buf: u8[], end: u64, finished: bool, mut state: u64[], at: u6
                 if finished { return 262 }
                 return 0
             }
+            previous = 1
+            if state[at + 8] != 0 { previous = 3 }
+            if h3.request_next(previous, kind.value) == 99 || kind.value == h3.frame_push_promise() {
+                return 261 // H3_FRAME_UNEXPECTED
+            }
             if kind.value == 0 {
-                if state[at + 8] != 0 { return 261 } // H3_FRAME_UNEXPECTED
                 if length.value > state[at + 1] - state[at + 3] { return 413 }
                 if state[at] != ~0 && length.value > state[at] - state[at + 3] { return 400 }
                 state[at + 4] = length.value
             } else if kind.value == 1 {
-                if state[at + 8] != 0 { return 261 }
                 return 4
-            } else if kind.value <= 9 || kind.value == 13 {
-                return 261
             } else { state[at + 5] = length.value }
             state[at + 2] = pos + kind.size + length.size
         }

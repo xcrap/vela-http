@@ -423,8 +423,17 @@ fn signature(mut w: u64[], seed: u8[], digest: u8[], mut nonce: u8[], mut der: u
 }
 
 fn sign(seed: u8[], message: u8[], n: u64, mut out: u8[]) -> u64 {
+    return signFor(seed, message, n, 1283, mut out)
+}
+
+// TLS 1.2 negotiates the digest independently of the EC group. For
+// SHA-256, represent the digest as a zero-extended 384-bit integer.
+fn signFor(seed: u8[], message: u8[], n: u64, scheme: u64, mut out: u8[]) -> u64 {
     digest = bytes(48)
-    if !rsapad.hash384(message, n, mut digest) { return 0 }
+    if scheme == 1027 {
+        short = bytes(32)
+        if !sha256.hash(message, n, mut short) || !linuxsys.copy(mut digest, 16, short, 0, 32) { return 0 }
+    } else if scheme != 1283 || !rsapad.hash384(message, n, mut digest) { return 0 }
     w = array(1632)
     nonce = bytes(48)
     der = bytes(104)

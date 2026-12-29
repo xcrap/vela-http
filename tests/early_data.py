@@ -14,6 +14,13 @@ import http
 
 fn echo(req: string) -> Result {
     path = http.target(req)?
+    if path == "/handler" {
+        if http.quicEarlyAccepted(req) { return http.respond(req, 200, "", "GET /handler") }
+        return http.respond(req, 200, "", "missing early data flag")
+    }
+    if path == "/" && http.quicEarlyAccepted(req) && arg(2) == "handler" {
+        return http.respond(req, 200, "", "unexpected early data flag")
+    }
     if path == "/later" || path == "/pollLater" {
         done = readFile("seen" + path + ".txt")
         if !done.ok {
@@ -51,6 +58,7 @@ fn main() {
         port = arg(2)
         if i == 1 {
             if arg(1) == "later" || arg(1) == "pollLater" { target = "/" + arg(1) }
+            if arg(1) == "handler" { target = "/handler" }
             if arg(1) == "query" { target = "/?token=redacted" }
             if arg(1) == "post" { method = "POST" }
             if arg(1) == "clear" { http.clearCookies(jar)? }
@@ -116,6 +124,10 @@ basicConstraints=critical,CA:FALSE
                              text=True, timeout=14)
         self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
         self.assertEqual(got.stdout.splitlines(), ["regular", "early" if accepted else "regular"])
+
+    def test_handler_sees_admitted_early_request(self):
+        with self.server("handler") as port:
+            self.exchange(port, "handler", True)
 
     def test_direct_and_polled(self):
         with self.server() as port:

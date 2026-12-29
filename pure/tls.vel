@@ -21,7 +21,10 @@ import rsa
 
 // The first 129920 bytes contain the exact handshake transcript. The final
 // 1152 hold phase, transcript and transport parameter lengths, key slots and
-// the client's original ALPN. Keeping the transcript at zero permits hashing
+// the client's original ALPN. Offsets 6..14 hold the transport flag, SNI
+// flag, leaf algorithm, requested client signature mask, client certificate
+// step, ticket support, PSK selection, early acceptance and PSK availability.
+// Keeping the transcript at zero permits hashing
 // the used prefix directly without copying it between handshake steps.
 fn base() -> u64 { return 129920 }
 
@@ -542,7 +545,7 @@ fn serverTicket(mut state: u8[], ch: u8[], n: u64, cache: u8[], permitEarly: boo
     offer = helloread.offered(ch, n)
     if !offer.modes { return true }
     state[base() + 11] = 1
-    if !offer.early || offer.psk == 0 || cache.len != 512 { return true }
+    if offer.psk == 0 || cache.len != 512 { return true }
     psk = bytes(32)
     result = tickets.check(cache, ch, n, mut psk)
     if result == 0 { return true }
@@ -553,7 +556,7 @@ fn serverTicket(mut state: u8[], ch: u8[], n: u64, cache: u8[], permitEarly: boo
     if !ready || !sha256.hash(ch, n, mut digest) ||
         !linuxsys.copy(mut state, base() + 1096, digest, 0, 32) { return false }
     state[base() + 12] = 1
-    if permitEarly { state[base() + 13] = 1 }
+    if offer.early && permitEarly { state[base() + 13] = 1 }
     state[base()] = 0
     return true
 }
@@ -579,9 +582,41 @@ fn resumptionSecret(state: u8[], mut out: u8[]) -> bool {
         state[base() + 10] == 0 && state[base() + 9] == 0 && load(state, 2, mut out)
 }
 
+// RFC 8446 section 4.4.1 replaces ClientHello1 by a synthetic message_hash.
+// The server appends ClientHello2 in serverFlight, the client before sending.
+fn retryTranscript(mut state: u8[], first: u8[], n: u64, retry: u8[], size: u64) -> bool {
+    if state.len != 131072 || !messageType(first, n, 1) || !messageType(retry, size, 2) ||
+        size < 44 || !helloread.retryRandom(retry, 6) { return false }
+    digest = bytes(32)
+    synthetic = bytes(36)
+    synthetic[0] = 254
+    synthetic[3] = 32
+    if !sha256.hash(first, n, mut digest) || !linuxsys.copy(mut synthetic, 4, digest, 0, 32) { return false }
+    put24(mut state, base() + 1, 0)
+    return append(mut state, synthetic, 36) && append(mut state, retry, size)
+}
+
+fn clientRetry(mut state: u8[], retry: u8[], size: u64, mut out: u8[]) -> u64 {
+    if !begin(mut state, 1) || state[base() + 6] != 0 || state[0] != 1 { return 0 }
+    cookie = helloread.retryCookie(retry, size)
+    if cookie == 0 { return 0 }
+    n = length(state, base() + 1)
+    start = helloread.extensionsAt(state, n)
+    total = n + 4 + helloread.be16(retry, cookie + 2)
+    if start == 0 || total > out.len || total - start > 65535 ||
+        !linuxsys.copy(mut out, 0, state, 0, n) { return 0 }
+    if !retryTranscript(mut state, out, n, retry, size) ||
+        !linuxsys.copy(mut out, n, retry, cookie, total - n) { return 0 }
+    put24(mut out, 1, total - 4)
+    hello.put16(mut out, start - 2, total - start)
+    if !append(mut state, out, total) { return 0 }
+    state[base()] = 1
+    return total
+}
+
 // Client phases 1..5 expect ServerHello, EncryptedExtensions, Certificate,
-// CertificateVerify and Finished, in that exact order. No PSK, retry,
-// early data or client authentication is offered.
+// CertificateVerify and Finished. CertificateRequest may precede the peer's
+// Certificate. A selected QUIC PSK skips the certificate messages.
 fn clientHello(mut state: u8[], host: string, alpn: string, params: u8[], pn: u64, mut out: u8[]) -> u64 {
     if !begin(mut state, 0) || !configure(mut state, alpn, params, pn) { return 0 }
     random = bytes(32)
@@ -778,19 +813,22 @@ fn clientCredentials(mut state: u8[], seed: u8[], der: u8[], mask: u64, mut out:
     if !application(mut state) { return 0 }
     part = heap(16384 + 58)
     pos = 0
-    if der.len == 0 && seed.len == 0 {
-        empty = [11,0,0,4,0,0,0,0]
-        pos = emit(mut state, mut out, 0, empty, empty.len)
-    } else {
+    scheme = 0
+    if der.len != 0 || seed.len != 0 {
+        if !keyMatches(seed, der, der.len) { return 0 }
         scheme = identityScheme(seed, der, der.len)
         if scheme == 2052 && (mask & 8) == 0 {
             if (mask & 16) != 0 { scheme = 2053 }
             else if (mask & 32) != 0 { scheme = 2054 }
-            else { return 0 }
+            else { scheme = 0 }
         }
         if (scheme == 1027 && (mask & 4) == 0) || (scheme == 2055 && (mask & 2) == 0) ||
-            (scheme == 1283 && (mask & 64) == 0) ||
-            !keyMatches(seed, der, der.len) { return 0 }
+            (scheme == 1283 && (mask & 64) == 0) { scheme = 0 }
+    }
+    if scheme == 0 {
+        empty = [11,0,0,4,0,0,0,0]
+        pos = emit(mut state, mut out, 0, empty, empty.len)
+    } else {
         size = certificate(der, der.len, mut part)
         pos = emit(mut state, mut out, 0, part, size)
         if pos == 0 { return 0 }

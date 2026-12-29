@@ -136,6 +136,22 @@ fn hcTunnel(fd: u64, origin: HostURL, deadline: u64) -> Result {
     return success("")
 }
 
+fn hcTLSFailure(label: string, code: u64) -> string {
+    if code == 0 { return label }
+    number = code
+    side = "local"
+    if code >= 257 {
+        number = code - 257
+        side = "peer"
+    }
+    reason = ""
+    if number == 120 { reason = ", no matching application protocol" }
+    if number == 70 { reason = ", unsupported protocol version" }
+    if number == 42 { reason = ", certificate rejected" }
+    if number == 116 { reason = ", client certificate required" }
+    return label + " (" + side + " alert " + text(number) + reason + ")"
+}
+
 // near receives the exit watch of the returned channel, then the one of an
 // HTTPS proxy underneath it. Slots 27 and 28 hold that outer channel.
 fn hcDial(origin: HostURL, proxy: string, tunnel: bool, job: u64, alpn: string,
@@ -151,18 +167,19 @@ fn hcDial(origin: HostURL, proxy: string, tunnel: bool, job: u64, alpn: string,
     if connectMs < ms { ms = connectMs }
     fd = hcConnect(peer, ms)?
     transport = tlsio.Channel(fd, 0)
+    detail = array(1)
     if proxy != "" && peer.secure {
         // Authenticate the proxy against its own hostname. Only the
         // origin is allowed to receive a configured client certificate.
         empty = heap(0)
         trust = slotBlob(job, 5)
         guard = tlsio.watch()
-        transport = tlsio.clientAuth(fd, peer.host, "http/1.1", trust, empty, empty, deadline, guard.far)
+        transport = tlsio.clientAuthDetail(fd, peer.host, "http/1.1", trust, empty, empty, deadline, guard.far, mut detail)
         sock.close(guard.far)
         sock.close(fd)
         if transport.fd == ~0 {
             sock.close(guard.near)
-            return failure("HTTPS proxy TLS handshake failed")
+            return failure(hcTLSFailure("HTTPS proxy TLS handshake failed", detail[0]))
         }
         near[0] = guard.near
     }
@@ -177,18 +194,18 @@ fn hcDial(origin: HostURL, proxy: string, tunnel: bool, job: u64, alpn: string,
     guard = tlsio.watch()
     ch = tlsio.unavailable()
     if job == 0 {
-        ch = openTLSUntil(transport.fd, origin.host, alpn, "", deadline, guard.far)
+        ch = openTLSDetail(transport.fd, origin.host, alpn, "", deadline, guard.far, mut detail)
     } else {
         trust = slotBlob(job, 5)
         certificate = slotBlob(job, 6)
         seed = slotBlob(job, 7)
-        ch = tlsio.clientAuth(transport.fd, origin.host, alpn, trust, seed, certificate, deadline, guard.far)
+        ch = tlsio.clientAuthDetail(transport.fd, origin.host, alpn, trust, seed, certificate, deadline, guard.far, mut detail)
     }
     sock.close(guard.far)
     if ch.fd == ~0 {
         sock.close(guard.near)
         hcClose(transport, near[0], false, 0)
-        return failure("HTTP TLS handshake failed")
+        return failure(hcTLSFailure("HTTP TLS handshake failed", detail[0]))
     }
     if transport.pid == 0 { sock.close(transport.fd) }
     else {

@@ -1,5 +1,6 @@
 // QPACK dynamic table storage, per-direction and per-connection (RFC 9204).
-// The unidirectional stream window bounds all counters to 16 bits.
+// The receive window bounds the bytes held at once. Absolute insertion
+// counts and instruction offsets outlive that window.
 // A zeroed buffer starts at zero capacity. Entries are in insertion order,
 // encoded as a length byte, name, two-byte length, value. Their wire table
 // sizes charge 32 bytes of overhead instead of the three length bytes.
@@ -25,9 +26,18 @@ fn store(mut t: u8[], i: u64, n: u64) {
     t[i + 1] = n & 255
 }
 
+// Bytes 22..31 hold the upper words of count, oldest, known and sent.
+fn counter(t: u8[], low: u64, high: u64) -> u64 {
+    return word(t, high) * 65536 + word(t, low)
+}
+fn putCounter(mut t: u8[], low: u64, high: u64, n: u64) {
+    store(mut t, high, n >> 16)
+    store(mut t, low, n & 65535)
+}
+
 fn limit(t: u8[]) -> u64 { return word(t, 0) }
-fn count(t: u8[]) -> u64 { return word(t, 2) }
-fn oldest(t: u8[]) -> u64 { return word(t, 4) }
+fn count(t: u8[]) -> u64 { return counter(t, 2, 22) }
+fn oldest(t: u8[]) -> u64 { return counter(t, 4, 24) }
 fn length(t: u8[]) -> u64 { return word(t, 6) }
 fn cost(t: u8[]) -> u64 { return length(t) + (count(t) - oldest(t)) * 29 }
 
@@ -35,11 +45,15 @@ fn cost(t: u8[]) -> u64 { return length(t) + (count(t) - oldest(t)) * 29 }
 // advance the consumed prefix. Never reapply one on retransmission.
 fn consumed(t: u8[]) -> u64 { return word(t, 8) }
 fn consume(mut t: u8[], n: u64) { store(mut t, 8, n) }
-fn sent(t: u8[]) -> u64 { return 1 + word(t, 10) } // include stream type
-fn advance(mut t: u8[], n: u64) { store(mut t, 10, word(t, 10) + n) }
-fn known(t: u8[]) -> u64 { return word(t, 12) }
+fn sent(t: u8[]) -> u64 { return 1 + counter(t, 10, 28) + (word(t, 30) << 32) } // include stream type
+fn advance(mut t: u8[], n: u64) {
+    offset = sent(t) - 1 + n
+    store(mut t, 30, offset >> 32)
+    putCounter(mut t, 10, 28, offset & 4294967295)
+}
+fn known(t: u8[]) -> u64 { return counter(t, 12, 26) }
 fn confirm(mut t: u8[], n: u64) {
-    if n > known(t) { store(mut t, 12, n) }
+    if n > known(t) { putCounter(mut t, 12, 26, n) }
 }
 
 // The peer's SETTINGS limit (not the chosen capacity) determines the
@@ -130,14 +144,14 @@ fn resize(mut t: u8[], cap: u64, reserve: u64) -> bool {
         for j in 0..total - off { t[entriesAt() + j] = t[entriesAt() + off + j] }
     }
     store(mut t, 0, cap)
-    store(mut t, 4, dropped)
+    putCounter(mut t, 4, 24, dropped)
     store(mut t, 6, total - off)
     return true
 }
 
 fn insert(mut t: u8[], field: u8[], start: u64, n: u64) -> bool {
     if t.len < size() || start > field.len || n > field.len - start || n < 4 ||
-        n > capacity() || count(t) >= 65535 || field[start] == 0 { return false }
+        n > capacity() || count(t) >= 4294967295 || field[start] == 0 { return false }
     name = field[start]
     if name + 3 > n || name + 3 + word(field, start + name + 1) != n { return false }
     cap = limit(t)
@@ -145,7 +159,7 @@ fn insert(mut t: u8[], field: u8[], start: u64, n: u64) -> bool {
     used = length(t)
     for i in 0..n { t[entriesAt() + used + i] = field[start + i] }
     store(mut t, 6, used + n)
-    store(mut t, 2, count(t) + 1)
+    putCounter(mut t, 2, 22, count(t) + 1)
     return true
 }
 

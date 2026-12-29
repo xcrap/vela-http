@@ -102,7 +102,27 @@ crl_extensions=crl
 
 
 def pki(folder, origin):
-    (folder / "test.cnf").write_text(CONFIG.format(origin=origin))
+    scopes = {
+        "leaf": ("issuer", "onlyuser=TRUE"),
+        "all": ("issuer", ""),
+        "ca": ("root", "onlyCA=TRUE"),
+        "other": ("other", "onlyuser=TRUE"),
+        "wrong": ("issuer", "onlyCA=TRUE"),
+        "part": ("issuer", "onlysomereasons=keyCompromise"),
+        "weak": ("issuer", ""),
+    }
+    config = CONFIG.format(origin=origin)
+    for name, (path, flags) in scopes.items():
+        critical = "" if name == "weak" else "critical,"
+        config += f"""
+[shard_{name}]
+authorityKeyIdentifier=keyid:always
+issuingDistributionPoint={critical}@scope_{name}
+[scope_{name}]
+fullname=URI:{origin}/{path}.crl
+{flags}
+"""
+    (folder / "test.cnf").write_text(config)
 
     def sslcmd(*args, data=b""):
         proc = subprocess.run(["openssl", *args], input=data, capture_output=True, timeout=15,
@@ -158,13 +178,22 @@ def pki(folder, origin):
         current = sslcmd(*command, "-gencrl")
         pem += current
         files["/" + ca + ".crl"] = sslcmd("crl", "-outform", "DER", data=current)
+        for name in scopes:
+            if (ca == "root") == (name == "ca"):
+                sslcmd(*command, "-gencrl", "-crlexts", "shard_" + name, "-out", "shard.pem")
+                files["shard-" + name] = sslcmd("crl", "-in", "shard.pem", "-outform", "DER")
         old = sslcmd(*command, "-gencrl", "-crl_lastupdate", "20200101000000Z",
                      "-crl_nextupdate", "20200102000000Z")
         files["expired-" + ca] = sslcmd("crl", "-outform", "DER", data=old)
         sslcmd(*command, "-revoke", revoked + ".pem", "-crl_reason", "keyCompromise")
         invalid = sslcmd(*command, "-gencrl")
         files["revoked-" + ca] = sslcmd("crl", "-outform", "DER", data=invalid)
+        if ca == "issuer":
+            entry = sslcmd(*command, "-gencrl", "-crlexts", "shard_leaf")
+            files["shard-revoked"] = sslcmd("crl", "-outform", "DER", data=entry)
     (folder / "lists.pem").write_bytes(pem)
+    (folder / "lists-annotated.pem").write_bytes(
+        b"# CA bundle\r\n" + pem.replace(b"-----BEGIN", b"\n  # Issuer status\n-----BEGIN"))
     (folder / "lists.der").write_bytes(files["/issuer.crl"] + files["/root.crl"])
     (folder / "partial.der").write_bytes(files["/issuer.crl"])
     (folder / "revoked.der").write_bytes(files["/root.crl"] + files["revoked-issuer"])
@@ -366,8 +395,24 @@ class Fetch(unittest.TestCase):
         self.connect(True, mode="advertised")
         self.requested("/root.crl", "/issuer.crl")
 
+    def test_signed_distribution_point_scope(self):
+        self.http.files["/root.crl"] = self.files["shard-ca"]
+        for name in ("leaf", "all", "other", "wrong", "part", "weak", "revoked"):
+            with self.subTest(scope=name):
+                self.http.files["/issuer.crl"] = self.files["shard-" + name]
+                self.connect(name in ("leaf", "all"), mode="advertised")
+                self.assertIn("/issuer.crl", [u for _, u, _ in self.http.requests])
+
+    def test_offline_shard_requires_matching_certificate(self):
+        for name in ("leaf", "other", "revoked"):
+            with self.subTest(scope=name):
+                bundle = self.files["shard-ca"] + self.files["shard-" + name]
+                (self.folder / "shards.der").write_bytes(bundle)
+                self.connect(name == "leaf", mode="required", local="shards.der", fetch="")
+                self.requested()
+
     def test_local_bundles(self):
-        for name in ("lists.pem", "lists.der", "partial.der", "revoked.der"):
+        for name in ("lists.pem", "lists.der", "lists-annotated.pem", "partial.der", "revoked.der"):
             with self.subTest(bundle=name):
                 self.connect(name.startswith("lists"), mode="required", local=name, fetch="")
                 self.requested()

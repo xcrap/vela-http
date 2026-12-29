@@ -23,6 +23,7 @@ import h3
 // 3438 timeout wakeup for buffered requests on the last validated path.
 // 3440..3444 hosted client's resolved server address, 3445 last ACK progress
 // time, 3446 replacement descriptor plus one (zero keeps the original).
+// 3447 presence of the initial reset token, 3448 path frame error.
 fn pack(mut io: u64[], base: u64, addr: u8[], start: u64, length: u64) {
     for k in 0..length {
         slot = base + k / 8
@@ -38,6 +39,23 @@ fn unpack(io: u64[], base: u64, mut addr: u8[], start: u64, length: u64) {
 fn equal(io: u64[], a: u64, b: u64) -> bool {
     for j in 0..4 { if io[a + j] != io[b + j] { return false } }
     return true
+}
+
+// Frame bundle layout shared by Initial Retry, early data and 1-RTT.
+// The final four words hold send times alongside the four packet numbers.
+fn flightSlot(j: u64) -> u64 { return 32 + j * 150 }
+
+fn rememberFlight(mut io: u64[], at: u64, level: u64, number: u64, data: u8[], n: u64) {
+    io[at] = n
+    io[at + 1] = level
+    now = sock.now()
+    timeout = 300
+    if io[3467] != 0 { timeout = qupdate.probeInterval(io) }
+    io[at + 2] = now + timeout
+    io[at + 3] = 0
+    io[at + 4] = number
+    io[at + 146] = now
+    pack(mut io, at + 8, data, 0, n)
 }
 
 fn setup(mut io: u64[], mut ids: u8[], pool: u8[]) -> bool {
@@ -86,7 +104,7 @@ fn recover(mut io: u64[], key: u8[]) -> bool {
         return false
     }
     io[3446] = next + 1
-    if io[3243] + 700 > io[2] { io[3243] = io[2] - 700 }
+    if io[2] > 700 && io[3243] + 700 > io[2] { io[3243] = io[2] - 700 }
     return true
 }
 
@@ -162,9 +180,8 @@ fn local(io: u64[], packet: u8[]) -> u64 {
     return ~0
 }
 
-// An ID's sequence number and reset token are immutable. Repeated frames
-// must match, even after retirement. The bounded history prevents a late
-// duplicate from becoming eligible for use on another path.
+// Retain the original ID, the active set and recent retirements. Once the
+// peer raises Retire Prior To, that watermark also covers evicted IDs.
 fn first(mut io: u64[], ids: u8[]) {
     io[3274] = io[9]
     pack(mut io, 3275, ids, 40, io[9])
@@ -186,13 +203,55 @@ fn unused(io: u64[]) -> u64 {
     return ~0
 }
 
+fn recordSlot(io: u64[]) -> u64 {
+    if io[3433] < 20 { return io[3433] }
+    for j in 1..20 {
+        at = 3273 + 8 * j
+        if io[at] < io[3255] && io[at + 7] != 0 && (io[3256] & (1 << j)) == 0 &&
+            j != io[3234] && (io[3238] == 0 || j != io[3235]) { return j }
+    }
+    return ~0
+}
+
+// Only recognize reset tokens of IDs in use on this connection. The
+// original ID has no token unless the server supplied parameter 0x02.
+fn statelessReset(io: u64[], data: u8[], n: u64) -> bool {
+    if n < 21 || n > data.len || (data[0] & 192) != 64 { return false }
+    a = sock.unpack(data, n - 16)
+    b = sock.unpack(data, n - 8)
+    for j in 0..io[3433] {
+        at = 3273 + 8 * j
+        if io[at + 7] == 0 && (j != 0 || io[3447] != 0) &&
+            (j == io[3234] || (io[3238] != 0 && j == io[3235])) &&
+            ((io[at + 5] ^ a) | (io[at + 6] ^ b)) == 0 { return true }
+    }
+    return false
+}
+
+// A preferred address is a suggestion. Keep the connected socket and
+// retire sequence 1 when we decline the advertised alternate endpoint.
+fn preferred(mut io: u64[], data: u8[], pos: u64, size: u64) -> bool {
+    if io[10] != 0 || pos > data.len || size > data.len - pos || size < 42 ||
+        size > 61 || data[pos + 24] + 41 != size || io[3274] == 0 { return false }
+    fields = bytes(39)
+    fields[0] = 1
+    if !linuxsys.copy(mut fields, 2, data, pos + 24, size - 24) ||
+        accept(mut io, fields, size - 22, 0) != size - 22 { return false }
+    retire(mut io, 1)
+    return true
+}
+
 fn accept(mut io: u64[], data: u8[], n: u64, start: u64) -> u64 {
     seq = h3.varint_field(data, n, start)
     i = start + seq.size
     prior = h3.varint_field(data, n, i)
     i = i + prior.size
     if seq.size == 0 || prior.size == 0 || seq.value < prior.value || i >= n ||
-        data[i] == 0 || data[i] > 20 || data[i] + 17 > n - i || io[3274] == 0 { return 0 }
+        data[i] == 0 || data[i] > 20 || data[i] + 17 > n - i {
+        io[3448] = 7
+        return 0
+    }
+    if io[3274] == 0 { return 0 }
     length = data[i]
     i = i + 1
     record = array(7)
@@ -210,24 +269,33 @@ fn accept(mut io: u64[], data: u8[], n: u64, start: u64) -> u64 {
             duplicate = true
         } else if matching { return 0 }
     }
-    if !duplicate {
-        if io[3433] >= 20 { return 0 }
-        at = 3273 + 8 * io[3433]
-        for j in 0..7 { io[at + j] = record[j] }
-        io[3433] = io[3433] + 1
-    }
     if prior.value > io[3255] { io[3255] = prior.value }
+    if !duplicate {
+        index = recordSlot(io)
+        if index == ~0 {
+            io[3448] = 9
+            return 0
+        }
+        at = 3273 + 8 * index
+        for j in 0..7 { io[at + j] = record[j] }
+        io[at + 7] = 0
+        if index == io[3433] { io[3433] = io[3433] + 1 }
+    }
     active = 0
     for j in 0..io[3433] {
         at = 3273 + 8 * j
         if io[at] < io[3255] { retire(mut io, j) }
         if io[at + 7] == 0 { active = active + 1 }
     }
-    if active > 8 { return 0 }
+    if active > 8 {
+        io[3448] = 9
+        return 0
+    }
     return i + length + 16
 }
 
 fn frame(mut io: u64[], data: u8[], n: u64, i: u64, kind: u64) -> u64 {
+    io[3448] = 0
     if n > data.len || i >= n { return 0 }
     if kind == 24 { return accept(mut io, data, n, i) }
     if kind == 25 {
@@ -297,11 +365,24 @@ fn destination(io: u64[], index: u64, mut out: u8[], at: u64) -> u64 {
 // If anti-amplification limits preclude padding, validate the address
 // first, then repeat validation with a full-size datagram (RFC 9000 §8.2).
 fn probe(fd: u64, mut io: u64[], key: u8[], candidate: bool, respond: bool, challenge: bool) -> bool {
+    return probeOn(fd, mut io, key, candidate, respond, challenge, false)
+}
+
+// A third address can carry a challenge while the active and candidate
+// paths still matter. Reply on its own route with only this datagram's
+// credit. Do not disturb either existing validation timer.
+fn probeOn(fd: u64, mut io: u64[], key: u8[], candidate: bool, respond: bool, challenge: bool,
+    visiting: bool) -> bool {
     if !respond && !challenge { return true }
     path = 3217
     slot = io[3234]
     limit = 1200
-    if candidate {
+    if visiting {
+        path = 3221
+        if io[1] * 3 < limit { limit = io[1] * 3 }
+        if io[3230] != io[3229] && io[3274] != 0 { slot = unused(io) }
+        if slot == ~0 { return true }
+    } else if candidate {
         path = 3225
         slot = io[3235]
         // Wait for NEW_CONNECTION_ID instead of reusing an ID on a
@@ -323,7 +404,7 @@ fn probe(fd: u64, mut io: u64[], key: u8[], candidate: bool, respond: bool, chal
         frames[0] = 27
         sock.pack(mut frames, 1, io[3253], 8)
         pos = 9
-        if !candidate && !challenge { frames[9] = 1 }
+        if !candidate && !challenge && !visiting { frames[9] = 1 }
     }
     if challenge && limit >= hn + 16 + pos + 9 {
         token = bytes(8)
@@ -337,7 +418,7 @@ fn probe(fd: u64, mut io: u64[], key: u8[], candidate: bool, respond: bool, chal
             io[3248 + index] = 0
             if limit == 1200 { io[3248 + index] = 1 }
             io[3241] = index + 1
-            io[3242] = sock.now() + (1000 << index)
+            io[3242] = sock.now() + (qupdate.probeInterval(io) << index)
         }
     }
     packet = bytes(1200)
@@ -348,6 +429,7 @@ fn probe(fd: u64, mut io: u64[], key: u8[], candidate: bool, respond: bool, chal
     if candidate { io[3240] = io[3240] + n }
     // A UDP send error during probing must not tear down the old path.
     send(fd, io, packet, n, path)
+    if visiting && slot != io[3234] { retire(mut io, slot) }
     return true
 }
 
@@ -379,7 +461,7 @@ fn retry(fd: u64, mut io: u64[], key: u8[]) -> bool {
         }
         return io[10] != 0
     }
-    if io[3241] < 3 && sock.now() >= io[3242] {
+    if io[3244] < 2 && io[3241] < 3 && io[3242] != 0 && sock.now() >= io[3242] {
         io[3242] = 0
         return probe(fd, mut io, key, true, false, true)
     }
@@ -395,7 +477,7 @@ fn begin(fd: u64, mut io: u64[], key: u8[]) -> bool {
     if fresh == ~0 { return false }
     io[3235] = fresh
     io[3238] = 1
-    io[3243] = sock.now() + 4000
+    io[3243] = sock.now() + 4 * qupdate.probeInterval(io)
     io[3244] = 1
     return probe(fd, mut io, key, true, false, true)
 }
@@ -433,18 +515,32 @@ fn observe(fd: u64, mut io: u64[], key: u8[]) -> bool {
     if newest { io[3237] = io[19] + 1 }
     active = equal(io, 3217, 3221)
     if !active && (io[3238] == 0 || !equal(io, 3225, 3221)) {
-        if io[3238] != 0 && !newest { return true }
+        if io[3252] != 0 && (io[3238] != 0 && io[3251] != 0 ||
+            (!newest && (io[3238] != 0 || io[3254] != 0))) {
+            if !probeOn(fd, mut io, key, false, true, false, true) { return false }
+        }
+        if io[3238] != 0 && io[3251] != 0 {
+            // Validate the address to which we sent the challenge, even
+            // if its response came back through an unrelated address.
+            if io[3251] > io[3244] { io[3244] = io[3251] }
+            if io[3244] == 2 {
+                io[3242] = 0
+                if io[3238] == 2 && io[3235] != ~0 { commit(mut io) }
+            }
+            return true
+        }
+        if !newest && (io[3238] != 0 || io[3254] != 0) { return true }
         abandon(mut io)
         io[3251] = 0
         slot = io[3234]
-        if io[3230] != io[3229] { slot = unused(io) }
+        if io[3230] != io[3229] && io[3274] != 0 { slot = unused(io) }
         io[3235] = slot
         io[3236] = io[3230]
         for j in 0..4 { io[3225 + j] = io[3221 + j] }
         io[3238] = 1
         io[3239] = 0
         io[3240] = 0
-        io[3243] = sock.now() + 4000
+        io[3243] = sock.now() + 4 * qupdate.probeInterval(io)
     }
     if io[3238] != 0 && io[3235] == ~0 { io[3235] = unused(io) }
     if newest {
@@ -454,7 +550,7 @@ fn observe(fd: u64, mut io: u64[], key: u8[]) -> bool {
         } else if io[3238] != 2 {
             io[3238] = 2
             // Probe the last validated path as well (§9.3.3).
-            if !probe(fd, mut io, key, false, false, true) { return false }
+            if io[3244] != 2 && !probe(fd, mut io, key, false, false, true) { return false }
         }
     }
     if !active { io[3239] = io[3239] + io[1] }
@@ -470,6 +566,7 @@ fn observe(fd: u64, mut io: u64[], key: u8[]) -> bool {
     if active && ask && !probe(fd, mut io, key, true, false, true) { return false }
     if io[3244] == 2 {
         io[3242] = 0
+        io[3243] = io[2]
         if io[3238] == 2 && io[3235] != ~0 { commit(mut io) }
     }
     return true

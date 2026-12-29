@@ -589,11 +589,9 @@ fn poll(handle: string, timeout: u64) -> Result {
             if !received.ok { hcReject(id, received.error) }
             if slotGet(id, 10) >= 3 || slotGet(id, 15) > 0 { return success("1") }
             if !received.ok || !received.value || sock.now() >= until { return success("0") }
-            continue
-        }
-        if phase == 2 && !hcStreaming(id) { return hcPollPiece(id, until) }
-        if phase == 2 && slotGet(id, 15) > 0 { return success("1") }
-        if phase != 0 && hcStreaming(id) {
+        } else if phase == 2 && !hcStreaming(id) { return hcPollPiece(id, until) }
+        else if phase == 2 && slotGet(id, 15) > 0 { return success("1") }
+        else if phase != 0 && hcStreaming(id) {
             received = hcFlowRead(id, until)
             if !received.ok {
                 hcReject(id, received.error)

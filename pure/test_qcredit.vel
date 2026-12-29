@@ -4,6 +4,8 @@ import sock
 import quic
 import qpath
 import qupdate
+import qtable
+import h3
 
 fn receiver(mut port: u64[]) -> u64 {
     fd = sock.socketDescriptor(linuxsys.osSocket(2, 2 + 2048 + 524288, 0))
@@ -48,7 +50,7 @@ fn growth() {
     io[31] = 2
     qpath.first(mut io, ids)
     key = bytes(44)
-    progress = array(16)
+    progress = array(quic.progressWords(2))
     updates = 0
     for i in 0..io[27] / 1024 {
         progress[14] = (i + 1) * 1024
@@ -68,6 +70,44 @@ fn growth() {
         if limit != io[27] && (limit - progress[14]) * 2 <= progress[14] { fail("too little credit") }
     }
     if quic.streamCredit(io, 1) != io[27] || quic.streamCredit(io, 0) != 262144 || updates > 24 { fail("final credit") }
+    // Replacing a lane with a small final size cannot reduce the
+    // connection limit. Inspect the queued retransmittable frame bytes.
+    high = io[4312]
+    progress[13] = 1_048_578
+    seen = heap(quic.rangeBytes(2))
+    if !quic.recycleRequest(local, mut io, ids, key, 1, mut seen, mut progress) ||
+        quic.requestLane(io, 2) != 1 || quic.requestLane(io, 1) != ~0 ||
+        quic.requestLane(io, 3) != 2 { fail("recycled lane") }
+    wire = bytes(64)
+    qpath.unpack(io, 40, mut wire, 0, wire.len)
+    limit = h3.varint_field(wire, io[32], 3)
+    if wire[0] != 18 || wire[1] != 3 || wire[2] != 16 || limit.value != high {
+        fail("recycled MAX_DATA")
+    }
+    quic.acknowledge(mut io, 2, 0, ~0)
+    io[14] = 0
+    io[30] = 48
+    io[quic.sendWord(1)] = 32
+    quic.requestBlocked(local, mut io, ids, key, 1, 32)
+    quic.requestBlocked(local, mut io, ids, key, 1, 32)
+    qpath.unpack(io, 40, mut wire, 0, wire.len)
+    if quic.clientFlight(io) != 1 || wire[0] != 20 || wire[1] != 48 ||
+        wire[2] != 21 || wire[3] != 8 || wire[4] != 32 { fail("blocked notification") }
+    quic.acknowledge(mut io, 2, 0, ~0)
+    // Decoder acknowledgments may span more than one 16 KiB stream
+    // window. No stale absolute stream offset can truncate the next ACK.
+    io[14] = 4000
+    io[25] = 100000
+    table = heap(qtable.size())
+    qtable.advance(mut table, 65535)
+    qtable.cancel(mut table, 1)
+    if !quic.flushDecoder(local, mut io, ids, key, mut table) || qtable.pending(table) != 0 ||
+        qtable.sent(table) != 65537 { fail("long decoder stream") }
+    qpath.unpack(io, 40, mut wire, 0, wire.len)
+    offset = h3.varint_field(wire, io[32], 2)
+    if wire[0] != 14 || wire[1] != 11 || offset.value != 65536 || wire[7] != 68 {
+        fail("decoder absolute offset")
+    }
     sock.close(peer)
     sock.close(local)
 }

@@ -223,32 +223,131 @@ fn unique(der: u8[], at: u64, value: cert.Field, mut offsets: u64[], count: u64)
     return true
 }
 
-fn names(der: u8[], start: u64, end: u64, host: string) -> bool {
+// GeneralName tags: otherName, rfc822Name, dNSName, x400Address,
+// directoryName, ediPartyName, URI, iPAddress and registeredID.
+fn generalNameTag(tag: u64) -> bool {
+    return tag == 160 || tag == 129 || tag == 130 || tag == 163 || tag == 164 ||
+        tag == 165 || tag == 134 || tag == 135 || tag == 136
+}
+
+// subjectAltName for the reference identity. A DNS host matches a dNSName
+// ignoring ASCII case, or a wildcard that is exactly the leftmost label of a
+// name with at least three labels. IP addresses match only iPAddress entries
+// of their own family. Malformed or duplicate entries reject the leaf.
+fn names(der: u8[], first: u64, stop: u64, host: string) -> bool {
     referenceBytes = bytes(253)
     kind = reference(host, mut referenceBytes)
     if kind == 0 { return false }
-    n = referenceSize(host, kind)
-    names = cert.field(der, start, end, 48)
-    if names.end != end { return false }
-    seen = array(128)
+    size = referenceSize(host, kind)
+    list = cert.field(der, first, stop, 48)
+    if list.end != stop || list.data == stop { return false }
+    seen = array(512)
     count = 0
-    at = names.data
+    at = list.data
     matched = false
-    while at < end {
+    while at < stop {
+        if !generalNameTag(der[at]) { return false }
         tag = der[at]
-        value = cert.field(der, at, end, tag)
-        if !unique(der, at, value, mut seen, count) { return false }
-        size = value.end - value.data
+        entry = cert.field(der, at, stop, tag)
+        if entry.end == 0 || !unique(der, at, entry, mut seen, count) { return false }
+        width = entry.end - entry.data
         if tag == 130 {
-            if !dnsName(der, value.data, value.end) { return false }
-        } else if tag != 135 || (size != 4 && size != 16) { return false }
-        if tag == kind && n == size && equal(der, value.data, referenceBytes, 0, n, tag == 130) {
-            matched = true
+            wild = width > 2 && der[entry.data] == '*' && der[entry.data + 1] == '.'
+            if wild {
+                if !dnsName(der, entry.data + 2, entry.end) { return false }
+                if kind == 130 && wildcard(der, entry.data + 2, entry.end, referenceBytes, size) {
+                    matched = true
+                }
+            } else {
+                if !dnsName(der, entry.data, entry.end) { return false }
+                if kind == 130 && width == size && equal(der, entry.data, referenceBytes, 0, size, true) {
+                    matched = true
+                }
+            }
+        } else if tag == 135 {
+            if width != 4 && width != 16 { return false }
+            if kind == 135 && width == size && equal(der, entry.data, referenceBytes, 0, size, false) {
+                matched = true
+            }
         }
         count = count + 1
-        at = value.end
+        at = entry.end
     }
     return matched
+}
+
+// der[first..stop] is the valid DNS suffix after "*.". It needs two labels.
+// The wildcard stands for the host's whole first label, which is nonempty.
+fn wildcard(der: u8[], first: u64, stop: u64, reference: u8[], n: u64) -> bool {
+    if first >= stop || n > reference.len { return false }
+    dotted = false
+    for i in first..stop {
+        if der[i] == '.' { dotted = true }
+    }
+    if !dotted { return false }
+    label = 0
+    while label < n && reference[label] != '.' { label = label + 1 }
+    if label == 0 || label >= n { return false }
+    rest = n - label - 1
+    return rest == stop - first && equal(der, first, reference, label + 1, rest, true)
+}
+
+// GeneralName URI hosts used for mTLS identities and URI constraints.
+// Accept an absolute hierarchical URI with an unambiguous DNS authority.
+// Userinfo, IP literals, escaped hosts and relative names are unsupported.
+fn uriHost(der: u8[], first: u64, end: u64) -> cert.Field {
+    none = cert.Field(0, 0)
+    if first >= end || end > der.len { return none }
+    pos = first
+    while pos < end && der[pos] != ':' {
+        c = dns.foldByte(der[pos])
+        if c < 'a' || c > 'z' {
+            if pos == first || ((c < '0' || c > '9') && c != '+' && c != '-' && c != '.') { return none }
+        }
+        pos = pos + 1
+    }
+    if pos == first || pos + 3 >= end || der[pos + 1] != '/' || der[pos + 2] != '/' { return none }
+    host = pos + 3
+    pos = host
+    dotted = false
+    alpha = false
+    while pos < end && der[pos] != '/' && der[pos] != '?' && der[pos] != '#' && der[pos] != ':' {
+        c = dns.foldByte(der[pos])
+        if c == '.' {
+            dotted = true
+            alpha = false
+        }
+        if c >= 'a' && c <= 'z' { alpha = true }
+        pos = pos + 1
+    }
+    if !dotted || !alpha || !dnsName(der, host, pos) { return none }
+    stop = pos
+    if pos < end && der[pos] == ':' {
+        pos = pos + 1
+        port = 0
+        while pos < end && der[pos] >= '0' && der[pos] <= '9' {
+            port = port * 10 + der[pos] - '0'
+            if port > 65535 { return none }
+            pos = pos + 1
+        }
+        if port == 0 { return none }
+    }
+    if pos < end && der[pos] != '/' && der[pos] != '?' && der[pos] != '#' { return none }
+    for i in pos..end {
+        if der[i] <= 32 || der[i] >= 127 || der[i] == 92 { return none }
+    }
+    return cert.Field(host, stop)
+}
+
+// An identity with an empty subject needs a critical SAN. Support exactly
+// one URI there. The application still authorizes the verified certificate.
+fn clientURI(der: u8[], first: u64, end: u64) -> bool {
+    list = cert.field(der, first, end, 48)
+    if list.end != end || list.data == end { return false }
+    uri = cert.field(der, list.data, end, 134)
+    if uri.end != end { return false }
+    host = uriHost(der, uri.data, uri.end)
+    return host.end != 0
 }
 
 fn oid(der: u8[], item: cert.Field) -> bool {
@@ -259,6 +358,39 @@ fn oid(der: u8[], item: cert.Field) -> bool {
         first = der[i] < 128
     }
     return first
+}
+
+// Extension values in a certificate already checked by hChainExtensions.
+// Code 0 requests Authority Information Access, all others are 2.5.29.N.
+fn extensionValue(der: u8[], pos: u64[], code: u64) -> cert.Field {
+    none = cert.Field(0, 0)
+    if pos.len < 19 { return none }
+    wrapper = cert.field(der, pos[14], pos[1], 163)
+    list = cert.field(der, wrapper.data, wrapper.end, 48)
+    if wrapper.end == 0 || list.end != wrapper.end { return none }
+    aia = [43,6,1,5,5,7,1,1]
+    requested = [85,29,code]
+    at = list.data
+    while at < list.end {
+        entry = cert.field(der, at, list.end, 48)
+        oid = cert.field(der, entry.data, entry.end, 6)
+        if entry.end == 0 || oid.end == 0 { return none }
+        n = oid.end - oid.data
+        if (code == 0 && n == 8 && equal(der, oid.data, aia, 0, n, false)) ||
+            (code != 0 && n == 3 && equal(der, oid.data, requested, 0, n, false)) {
+            start = oid.end
+            if start < entry.end && der[start] == 1 {
+                flag = cert.field(der, start, entry.end, 1)
+                if flag.end - flag.data != 1 || der[flag.data] != 255 { return none }
+                start = flag.end
+            }
+            value = cert.field(der, start, entry.end, 4)
+            if value.end != entry.end { return none }
+            return value
+        }
+        at = entry.end
+    }
+    return none
 }
 
 fn serverAuth(der: u8[], start: u64, end: u64) -> bool {
@@ -321,7 +453,8 @@ fn extensions(der: u8[], start: u64, end: u64, host: string, emptySubject: bool)
         } else if code == 15 {
             if size != 4 || der[first] != 3 || der[first + 1] != 2 { return false }
             bits = der[first + 3]
-            if !((bits == 128 && der[first + 2] == 7) || (bits == 192 && der[first + 2] == 6)) { return false }
+            if !((bits == 128 && der[first + 2] == 7) || (bits == 192 && der[first + 2] == 6) ||
+                ((bits == 160 || bits == 224) && der[first + 2] == 5)) { return false }
         } else if code == 37 {
             if !serverAuth(der, first, field.end) { return false }
         } else if critical { return false }

@@ -20,26 +20,8 @@ import resolve
 import sock
 
 fn extension(der: u8[], pos: u64[], issuer: bool) -> cert.Field {
-    none = cert.Field(0, 0)
-    if pos.len < 19 { return none }
-    wrapper = cert.field(der, pos[14], pos[1], 163)
-    list = cert.field(der, wrapper.data, wrapper.end, 48)
-    if wrapper.end == 0 || list.end != wrapper.end { return none }
-    aia = [43,6,1,5,5,7,1,1]
-    cdp = [85,29,31]
-    at = list.data
-    while at < list.end {
-        entry = cert.field(der, at, list.end, 48)
-        oid = cert.field(der, entry.data, entry.end, 6)
-        if entry.end == 0 || oid.end == 0 { return none }
-        n = oid.end - oid.data
-        if (issuer && n == 8 && certnames.equal(der, oid.data, aia, 0, n, false)) ||
-            (!issuer && n == 3 && certnames.equal(der, oid.data, cdp, 0, n, false)) {
-            return cert.field(der, oid.end, entry.end, 4)
-        }
-        at = entry.end
-    }
-    return none
+    if issuer { return certnames.extensionValue(der, pos, 0) }
+    return certnames.extensionValue(der, pos, 31)
 }
 
 // Advertising an unsupported OCSP location still requires evidence in
@@ -61,7 +43,7 @@ fn advertisesOCSP(der: u8[], aia: cert.Field) -> bool {
 }
 
 // Select a fullName distribution point (0), OCSP responder (1) or
-// caIssuers (2). A CRL must cover the entire issuer and all reasons.
+// caIssuers (2). Select only direct points covering all reasons.
 fn location(der: u8[], ext: cert.Field, kind: u64, index: u64) -> cert.Field {
     issuer = kind != 0
     none = cert.Field(0, 0)

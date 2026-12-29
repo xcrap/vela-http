@@ -61,17 +61,50 @@ fn list(issuer: u8[], extensions: u8[]) -> u8[] {
     return signed(full)
 }
 
-// The kind of a list with one critical 2.5.29 extension.
-fn extended(id: u64, value: string) -> u64 {
+// A critical 2.5.29 extension.
+fn extension(id: u64, value: string) -> u8[] {
     head = hex("0603551d000101ff")
     head[4] = id
     raw = hex(value)
     octets = wrap(4, raw)
     both = join(head, octets)
-    item = wrap(48, both)
+    return wrap(48, both)
+}
+
+fn extended(id: u64, value: string) -> u64 {
+    item = extension(id, value)
     ca = named(12, "4341")
     data = list(ca, item)
     return crl.kind(data)
+}
+
+// Isolate the signed scope parser. Host tests use independently signed
+// OpenSSL CRLs. The mock certificate contains its issuer and extension list.
+fn scoped(point: string, scope: string) -> u64 {
+    ca = named(12, "4341")
+    cdp = hex(point)
+    leaf = join(ca, cdp)
+    lp = array(19)
+    lp[1] = leaf.len
+    lp[7] = ca.len
+    lp[14] = ca.len
+    idp = extension(28, scope)
+    data = list(ca, idp)
+    layout = array(19)
+    facts = array(21)
+    return crl.inspect(data, leaf, lp, 1768000000, mut layout, mut facts)
+}
+
+fn shards() {
+    // http://a.b/1 in a complete direct distribution point and a critical
+    // issuingDistributionPoint with onlyContainsUserCerts.
+    point = "a321301f301d0603551d1f041630143012a010a00e860c687474703a2f2f612e622f31"
+    user = "3015a010a00e860c687474703a2f2f612e622f318101ff"
+    if scoped(point, user) != 1 { fail("missing direct URI shard") }
+    if scoped(point, "3015a010a00e860c687474703a2f2f612e622f328101ff") != 0 ||
+        scoped(point, "3015a010a00e860c687474703a2f2f612e622f318201ff") != 0 ||
+        scoped(point, "300483020640") != 0 || scoped(point, "30038401ff") != 0 ||
+        scoped("", user) != 0 { fail("inapplicable CRL shard") }
 }
 
 fn kinds() {
@@ -139,6 +172,7 @@ fn allowance() {
 
 fn main() {
     kinds()
+    shards()
     issuers()
     allowance()
 }

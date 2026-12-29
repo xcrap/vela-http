@@ -24,8 +24,12 @@ fn quicEarlyData(handle: string, enabled: bool) -> Result {
     return hqResetTickets(s)
 }
 
-fn quicEarlyAccepted(session: string) -> bool {
-    jar = slotID(session, "", 4)
+// A session reports handshake acceptance. A handler sees true only for
+// the request actually delivered from a validated early packet.
+fn quicEarlyAccepted(handle: string) -> bool {
+    request = hsRequest(handle)
+    if request != 0 { return slotGet(request, 47) == 1 }
+    jar = slotID(handle, "", 4)
     return jar != 0 && slotGet(jar, 3) != 0
 }
 

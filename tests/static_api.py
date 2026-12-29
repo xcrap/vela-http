@@ -109,9 +109,9 @@ def full_suite():
               "host_server", "https_proxy", "certificate_paths", "p384_sign", "cert_fetch", "ocsp", "early_data",
               "session_reuse", "h1_increment", "h2_increment", "h3_increment")
     if find_spec("aioquic") is not None:
-        suites += ("h3_reuse", "quic_limits")
+        suites += ("h3_reuse", "quic_limits", "quic_migration", "qpack_interop", "early_interop")
     else:
-        print("Skipping h3_reuse and quic_limits because aioquic is unavailable", flush=True)
+        print("Skipping HTTP/3 peer interoperability suites because aioquic is unavailable", flush=True)
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
         isolated = root / "packages" / "vela-http"

@@ -27,8 +27,8 @@ fn hostReleaseFD(id: u64) {
 // Let a relay deliver its last bytes and close_notify without waiting for
 // it. The half-close ends its input. Closing the local socket now would
 // make it stop early, and EOF there only means that the peer has finished
-// sending. hsPoll releases the slot when the exit descriptor closes or at
-// this absolute deadline. Until then it still counts as a connection.
+// sending. The relay owns its progress deadline because only it sees the
+// TCP writes. The supervisor still enforces the listener shutdown deadline.
 //
 // A plaintext connection stays for a moment as well if it was answered before
 // its request had arrived. Closing a socket with unread input resets the
@@ -45,9 +45,9 @@ fn hostLinger(id: u64, mode: u64) -> bool {
     slotSet(id, 38, 0)
     slotSet(id, 39, now + 5000)
     if relay {
-        delay = slotGet(slotGet(id, 1), 8)
-        if delay < 10000 { delay = 10000 }
-        slotSet(id, 3, now + delay)
+        // A fixed timeout here could discard the tail of a response that
+        // is still making progress. Keep only a last-resort watchdog.
+        slotSet(id, 3, now + 2147483647)
     }
     return true
 }
@@ -150,7 +150,7 @@ fn hostAcceptFD(s: u64, fd: u64, id: u64) -> u64 {
                 issuer = slotBlob(s, 12)
                 protocols = "http"
                 if slotGet(s, 23) == 0 { protocols = "http1" }
-                tlsio.serveChild(fd, remote, alive, protocols, seed, der, issuer)
+                tlsio.serveChildFor(fd, remote, alive, protocols, seed, der, issuer, hsPatience(s))
             }
             sock.quit(1)
         }
@@ -184,6 +184,7 @@ fn hostReport(id: u64) -> u64 {
                 if (issuer.len != 0) != (size != 0) { return 2 }
                 if size != 0 && !slotAppend(id, 8, head, 8, size) { return 2 }
                 if head[1] == 2 { slotPut(id, 9, "h2") }
+                else { slotPut(id, 9, "http/1") }
                 slotPut(id, 0, "")
                 return 1
             }
@@ -201,11 +202,17 @@ fn openTLS(fd: u64, host: string, alpn: string, ca: string) -> tlsio.Channel {
 }
 
 fn openTLSUntil(fd: u64, host: string, alpn: string, ca: string, deadline: u64, alive: u64) -> tlsio.Channel {
+    detail = array(1)
+    return openTLSDetail(fd, host, alpn, ca, deadline, alive, mut detail)
+}
+
+fn openTLSDetail(fd: u64, host: string, alpn: string, ca: string, deadline: u64, alive: u64,
+                 mut detail: u64[]) -> tlsio.Channel {
     pin = hostPin(ca)
     if !pin.ok { return tlsio.unavailable() }
     empty = heap(0)
     timed = trustUntil(pin.value, deadline)
-    return tlsio.clientAuth(fd, host, alpn, timed, empty, empty, deadline, alive)
+    return tlsio.clientAuthDetail(fd, host, alpn, timed, empty, empty, deadline, alive, mut detail)
 }
 
 fn hostRemainder(key: string) -> Result<Blob> {
@@ -214,10 +221,17 @@ fn hostRemainder(key: string) -> Result<Blob> {
     return success(slotBlob(id, 0))
 }
 
-fn hostDetach(key: string) -> Result<u64> {
+fn hostDetach(key: string, websocket: u64) -> Result<u64> {
     id = hsRequest(key)
     if id == 0 || slotGet(id, 9) != 0 { return failure(hsExpired()) }
     fd = slotGet(id, 0)
+    // A direct TLS accept owns the child and its exit watch. A worker
+    // inherits neither, since both stay in its supervisor.
+    relay = hostNumber(id, 13)
+    if relay != sock.error() {
+        slotSet(websocket, 4, relay)
+        slotSet(websocket, 12, hostNumber(id, 14) + 1)
+    }
     hsDrop(id, false)
     return success(fd)
 }

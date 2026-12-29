@@ -36,6 +36,18 @@ fn addressNames() {
     if certnames.names(v4, 0, v4.len, "7f00:1::") { fail("IP SAN prefix") }
 }
 
+fn wildcardNames() {
+    // One wildcard and a URI SAN. Only the DNS name can match the host.
+    san = [48,27,130,13,'*','.','e','x','a','m','p','l','e','.','c','o','m',
+        134,10,'h','t','t','p',':','/','/','a','.','b']
+    if !certnames.names(san, 0, san.len, "W.EXAMPLE.COM") ||
+        certnames.names(san, 0, san.len, "example.com") ||
+        certnames.names(san, 0, san.len, "nested.w.example.com") ||
+        certnames.names(san, 0, san.len, "a.b") { fail("wildcard identity") }
+    top = [48,7,130,5,'*','.','c','o','m']
+    if certnames.names(top, 0, top.len, "a.com") { fail("wildcard top-level domain") }
+}
+
 fn dates() {
     times = bytes(34)
     text = "20520229000000Z"
@@ -99,6 +111,10 @@ fn fixture() {
     der[202] = 1
     if certnames.valid(der, der.len, "localhost", now) { fail("non-DER BOOLEAN") }
     der[202] = 255
+    der[221] = 5
+    der[222] = 160
+    if !certnames.valid(der, der.len, "localhost", now) { fail("digitalSignature with keyEncipherment") }
+    der[221] = 7
     der[222] = 64
     if certnames.valid(der, der.len, "localhost", now) { fail("wrong signing usage") }
     der[222] = 128
@@ -112,6 +128,7 @@ fn fixture() {
 fn main() {
     fixture()
     addressNames()
+    wildcardNames()
     dates()
     now = sock.argNumber(1, ~0)
     if now != ~0 {

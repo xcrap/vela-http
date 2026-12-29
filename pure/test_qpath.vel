@@ -2,6 +2,7 @@ import qpath
 import sock
 
 fn main() {
+    rotation()
     io = array(3456)
     ids = bytes(60)
     pool = bytes(128)
@@ -71,5 +72,34 @@ fn main() {
     qpath.abandon(mut io)
     if qpath.blocked(io) || io[3234] != 1 || io[3241] != 0 || qpath.unused(io) != ~0 {
         fail("fallback reused a path ID")
+    }
+}
+
+// Each new sequence supersedes its predecessor. The limit applies to
+// outstanding IDs, not the number of rotations in a connection.
+fn rotation() {
+    io = array(4608)
+    ids = bytes(60)
+    io[9] = 8
+    qpath.first(mut io, ids)
+    peer = bytes(27)
+    wire = bytes(512)
+    peer[2] = 8
+    for i in 1..50 {
+        peer[0] = i
+        peer[1] = i
+        peer[3] = i
+        peer[26] = i
+        if qpath.accept(mut io, peer, 27, 0) != 27 { fail("rotation " + text(i)) }
+        io[3234] = qpath.unused(io)
+        if io[3234] == ~0 || qpath.advertise(mut io, mut wire, 0) != 2 ||
+            wire[0] != 25 || wire[1] != i - 1 { fail("retirement") }
+    }
+    peer[0] = 1
+    peer[1] = 1
+    peer[3] = 1
+    peer[26] = 1
+    if qpath.accept(mut io, peer, 27, 0) != 27 || qpath.unused(io) != ~0 {
+        fail("retired ID reactivated")
     }
 }

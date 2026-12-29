@@ -69,7 +69,10 @@ TCP and UDP share a port on either address family. A failed bind releases
 both sockets. Allow UDP for HTTP/3.
 
 TCP uses ALPN for HTTP/2 and accepts HTTP/1.1 with or without ALPN.
-A client that offers only other protocols is refused.
+A client that offers only other protocols is refused. Direct `http.accept`
+serves HTTP/1.1 and does not advertise an HTTP/3 port. On TCP, a TLS 1.3
+server can request an X25519 key share if the client advertised the group
+but omitted the share.
 TLS 1.3 uses X25519, AES-128-GCM and SHA-256 with Ed25519, P-256, P-384 or
 RSA-PSS signatures. TLS 1.2 requires X25519, extended master secret and
 `ECDHE-ECDSA-AES128-GCM-SHA256` or `ECDHE-RSA-AES128-GCM-SHA256`.
@@ -91,22 +94,29 @@ for a token, call `http.quicRetry(server, true)?` before `http.run`.
 Clients handle Retry automatically. Server tokens expire after ten seconds. Clients accept
 tokens up to 1,024 bytes. QUIC updates traffic keys automatically after
 1,024 packets once the current phase has been acknowledged and the
-three-second interval between local updates has elapsed. The receiver
-keeps the previous keys for three seconds for reordered packets.
+interval of three probe timeouts between local updates has elapsed.
+The receiver retains the previous keys for three probe timeouts to handle
+reordered packets. Each timeout starts at one second and adjusts to the
+measured round-trip time.
 
 HTTP/3 early data (0-RTT) is opt-in. Call `http.quicEarlyData(server, true)?`
 before starting the listener. On the client, create a session with
 `jar = http.session()?`, call `http.quicEarlyData(jar, true)?` and set
 `q.session = jar` on each HTTP/3 request. The first handshake authenticates
 the server. A later request to the same origin can use a single-use ticket.
-Check `http.quicEarlyAccepted(jar)` after the transfer. Clearing the
-session cookies discards the ticket. Rotating the listener identity
+After the transfer, `http.quicEarlyAccepted(jar)` reports whether the
+peer accepted early data during the handshake. In a server handler,
+`http.quicEarlyAccepted(req)` is true only for the request delivered
+from early data. A peer can also resume without sending early data.
+Clearing the session cookies discards the ticket. Rotating the listener identity
 invalidates outstanding tickets.
 
 Only enable early data where repeating a read is safe. The client can send
 one GET or HEAD with no query, extra fields or body and at most 1,024
 encoded bytes. The listener keeps up to 64 tickets in memory, consumes
 each once and waits for the client Finished message before dispatch.
+If a peer sends an early request in fragments or adds ordinary headers,
+the listener waits for retransmission at 1-RTT.
 A full handshake is required at least once every 60 seconds across resumed connections. Mutual TLS and client revocation checks
 always use full handshakes. If early data is declined, the client sends the
 request at 1-RTT. Enabling Retry on every new connection also defers
@@ -368,7 +378,8 @@ a running request to leave once it is idle. The server sends GOAWAY when
 an idle connection reaches `idleTimeout` or the listener shuts down.
 
 The QUIC handshake has a 10-second deadline. After that, `idleTimeout`
-applies before the first request and between requests. New request data
+applies before the first request and between requests. A shorter peer
+idle timeout takes precedence. New request data
 and response writes extend the connection deadline. Vela uses
 `readTimeout` for uploads and `writeTimeout` for responses, taking the
 longer interval when both are active. Pings and duplicate data alone
@@ -380,6 +391,8 @@ validation succeeds. Each connection tracks one candidate path at a time.
 If an acknowledged handshake is followed by a stalled request, the client can
 try one new local socket with a spare connection ID when the peer permits
 migration. It retransmits pending stream bytes on the same connection.
+Vela validates a server’s preferred address parameter but keeps the
+original destination. It tracks up to eight active connection IDs.
 QUIC v1 uses datagrams of up to 1350 bytes. A hosted connection accepts
 up to 4,194,304 packets.
 
@@ -387,8 +400,11 @@ HTTP/3 negotiates dynamic QPACK with up to 4096 bytes per table and
 16 blocked request streams. A peer can select zero capacity for static
 encoding. A client making a single request sends its initial fields before
 receiving peer settings and can still decode a dynamic response. The encoder
-indexes selected reusable response fields. Each control stream has a
-16,383-byte window. Field sections use an 8192-byte header buffer.
+indexes selected reusable response fields. Each incoming control stream
+has a sliding 16,383-byte window. A SETTINGS frame must fit in that
+window. The connection allows three simultaneous peer unidirectional
+streams, each with a maximum offset of 4,294,967,295 bytes. Field
+sections use an 8192-byte header buffer.
 
 Buffered HTTP/3 requests start with a receive window of up to 256 KiB.
 It grows as data arrives, up to `maxBody` plus 32 KiB for framing.
@@ -439,6 +455,8 @@ The compiler includes the Vela HTTP, TLS and QUIC modules with the
 program. No separate transport archive or package manager is required.
 For local interoperability checks, use OpenSSL to generate temporary
 credentials and a curl executable with HTTP/2 and HTTP/3 support.
+Use a recent curl for multiplexing tests. Debian curl 8.14.1 can omit
+the QPACK encoder stream and stall a request. See [curl issue 21463](https://github.com/curl/curl/issues/21463).
 
 ```sh
 python3 packages/vela-http/tests/modern.py

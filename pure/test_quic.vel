@@ -159,7 +159,7 @@ fn credit() {
     io[27] = capacity
     buf = heap(capacity * streams + quic.controlBytes())
     seen = heap(quic.mapBytes())
-    progress = array(16)
+    progress = array(quic.progressWords(streams))
     frame = bytes(16)
     // STREAM 4 with an offset and a length: the last byte inside the window.
     frame[0] = 14
@@ -250,7 +250,135 @@ fn negotiation() {
     if !quic.unsupported(packet, 27, io, ids) { fail("restored packet") }
 }
 
+// The instruction stream consumes more than one 16 KiB receive window.
+// Transport offsets and QPACK insert counts must survive window slides.
+fn longControls() {
+    io = array(4608)
+    io[10] = 1
+    io[14] = 1_000_000
+    io[25] = 1_000_000
+    encoder = heap(qtable.size())
+    decoder = heap(qtable.size())
+    qtable.advance(mut decoder, 16382)
+    if quic.instructionBudget(io, decoder, false) != 1_000_000 - 16383 { fail("decoder lifetime cap") }
+    qtable.advance(mut decoder, 65536)
+    if qtable.sent(decoder) != 81919 { fail("decoder offset wrap") }
+    progress = array(quic.progressWords(0))
+    data = heap(32768 + quic.controlBytes())
+    seen = heap(quic.mapBytes())
+    first = [10,2,7, 2,63,33,65,'x',1,'v', 10,6,3, 0,4,0]
+    if !quic.frames(first, first.len, 2, mut io, mut data, mut seen, mut progress) ||
+        quic.controls(data, progress, true, mut decoder, mut encoder, mut io) != 1 ||
+        qtable.count(decoder) != 1 { fail("initial encoder stream") }
+    // A prior SETTINGS frame must not be re-parsed every time.
+    data[32768 + qtable.streamWindow() + 1] = 1
+    if quic.controls(data, progress, true, mut decoder, mut encoder, mut io) != 1 ||
+        qtable.count(decoder) != 1 { fail("repeated controls") }
+}
+
+fn controlCases() {
+    incoming = array(4608)
+    encoder = heap(qtable.size())
+    settings = [4,0]
+    short = [4,1,1]
+    increasing = [13,1,8]
+    decreasing = [13,1,4]
+    if quic.controlStream(short, 0, 3, true, mut encoder, mut incoming) != 262 ||
+        quic.controlStream(settings, 0, 2, true, mut encoder, mut incoming) != 1 ||
+        quic.controlStream(increasing, 0, 3, true, mut encoder, mut incoming) != 1 ||
+        quic.controlStream(decreasing, 0, 3, true, mut encoder, mut incoming) != 264 {
+        fail("MAX_PUSH_ID order")
+    }
+    receiving = array(4608)
+    initial = [4,0,7,1,8]
+    higher = [7,1,12]
+    cancel = [3,1,1]
+    wrong = [7,1,6]
+    if quic.controlStream(initial, 0, 5, false, mut encoder, mut receiving) != 1 ||
+        quic.controlStream(higher, 0, 3, false, mut encoder, mut receiving) != 264 ||
+        quic.controlStream(cancel, 0, 3, false, mut encoder, mut receiving) != 264 ||
+        quic.controlStream(wrong, 0, 3, false, mut encoder, mut receiving) != 264 {
+        fail("GOAWAY cutoff")
+    }
+    for i in 0..5 {
+        io = array(4608)
+        decoder = heap(qtable.size())
+        data = heap(32768 + quic.controlBytes())
+        progress = array(quic.progressWords(0))
+        data[32768] = 0
+        data[32769] = 4
+        progress[2] = 3
+        data[32768 + qtable.streamWindow()] = i
+        progress[3] = 1
+        expected = 259
+        if i == 2 || i == 3 {
+            progress[progress.len - 2] = 2
+            expected = 260
+        }
+        if i == 4 { expected = 1 }
+        if quic.controls(data, progress, true, mut decoder, mut encoder, mut io) != expected {
+            fail("uni stream type " + text(i))
+        }
+    }
+}
+
+fn flowCases() {
+    io = array(4608)
+    io[10] = 1
+    io[27] = 32768
+    io[31] = 2
+    data = heap(65536 + quic.controlBytes())
+    seen = heap(quic.mapBytes())
+    progress = array(quic.progressWords(2))
+    small = array(16)
+    fin = [11,0,1,'a']
+    more = [15,0,1,1,'b']
+    extra = [10,14,1,3]
+    if quic.frames(fin, fin.len, 2, mut io, mut data, mut seen, mut small) ||
+        !quic.frames(fin, fin.len, 2, mut io, mut data, mut seen, mut progress) ||
+        quic.frames(more, more.len, 2, mut io, mut data, mut seen, mut progress) ||
+        io[4304] != 7 { fail("FIN final size") }
+    if quic.frames(extra, extra.len, 2, mut io, mut data, mut seen, mut progress) ||
+        io[4304] != 5 { fail("uni stream limit") }
+    io[4304] = 0
+    updates = [16,30, 17,3,44, 17,7,45, 17,11,46, 17,0,42, 17,3,3, 17,0,4]
+    io[30] = 10
+    if !quic.frames(updates, updates.len, 2, mut io, mut data, mut seen, mut progress) ||
+        io[14] != 20 || io[16] != 44 || io[24] != 45 || io[25] != 46 ||
+        io[quic.sendWord(0)] != 42 { fail("monotonic credit") }
+    reset = [4,0,1,1]
+    stop = [5,3,1]
+    if !quic.frames(reset, reset.len, 2, mut io, mut data, mut seen, mut progress) ||
+        progress[quic.resetWord(2, 0)] != 0 { fail("late reset") }
+    if quic.frames(stop, stop.len, 2, mut io, mut data, mut seen, mut progress) ||
+        progress[progress.len - 4] != 260 { fail("critical stream stop") }
+    reset[3] = 0
+    if quic.frames(reset, reset.len, 2, mut io, mut data, mut seen, mut progress) ||
+        progress[progress.len - 4] != 6 { fail("short reset") }
+}
+
+fn sectionErrors() {
+    decoder = heap(qtable.size())
+    fields = bytes(512)
+    info = array(7)
+    push = [5,1,0]
+    large = [1,99,40]
+    if quic.readSections(false, 0, 0, push, 3, true, mut decoder, mut fields, mut info) != ~0 - 264 ||
+        quic.readSections(false, 0, 0, large, 3, true, mut decoder, mut fields, mut info) != ~0 - 263 {
+        fail("field section status")
+    }
+    // A DATA header alone announces a 16 MiB + 1 byte response.
+    huge = [1,3,0,0,217, 0,129,0,0,1]
+    if quic.readSections(false, 0, 0, huge, huge.len, false, mut decoder, mut fields, mut info) != ~0 - 4096 {
+        fail("oversized buffered DATA without a declared length")
+    }
+}
+
 fn main() {
+    controlCases()
+    flowCases()
+    sectionErrors()
+    longControls()
     differential()
     gaps()
     conflicts()
