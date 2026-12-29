@@ -26,11 +26,11 @@ mkdir -p .build/http
 ./vela build packages/vela-http/examples/secure.vel -o .build/http/secure
 ```
 
-With a prepared compiler, the hosted HTTP examples use GNU binutils by
-default. Run `./vela bootstrap-link` once to prepare the Vela assembler
-and linker. Then build with
-`VELA_LINKER="$PWD/.build/vela-link" ./vela build packages/vela-http/examples/secure.vel --no-foreign -o .build/http/secure`
-to refuse native services and assemble directly in Vela.
+On Linux, run `./vela bootstrap-link` once to install the Vela assembler
+and linker. The launcher then uses it automatically for the hosted HTTP
+examples. Without an installed linker the launcher uses GNU binutils.
+Pass `--no-foreign` immediately after the source to refuse native services
+and automatic seed rebuilds. On x86-64 the Vela linker runs under QEMU.
 
 Both paths produce static position-independent executables
 with Vela code and ARM64 startup, memory and system call adapters. They
