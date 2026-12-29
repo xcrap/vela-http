@@ -3,19 +3,28 @@
 // Streams hold only unread wire bytes plus the current payload slice.
 // Keep a separate offset for a partial readInto so subsequent readChunk
 // consumes exactly the outstanding bytes. Scalar fields 15..19 track
-// staged bytes, framing, payload remaining, chunk suffix and overhead.
+// staged bytes, framing, payload remaining, chunk line state and overhead.
 fn hcStreamEnd(id: u64) -> Result {
-    if !hcDetachResponse(id, slotGet(id, 16) != 0) { return failure("HTTP TLS transfer failed") }
+    saved = false
+    if slotGet(id, 43) != 0 {
+        origin = hostURL(slotText(id, 1))?
+        saved = hcStashChannel(id, origin)
+    }
+    if !saved && !hcDetachResponse(id, slotGet(id, 16) != 0) { return failure("HTTP TLS transfer failed") }
     slotSet(id, 10, 3)
     return success("")
 }
 
 fn hcStreamStart(id: u64, head: HcHead, input: u8[]) -> Result {
+    if hcKeepResponse(id, head) && (head.framing != 2 || head.last - head.first <= head.length) {
+        slotSet(id, 43, 1)
+    }
     if head.status == 204 || head.status == 304 || slotText(id, 0) == "HEAD" ||
         (head.framing == 2 && head.length == 0) {
         slotSet(id, 16, 2)
         return hcStreamEnd(id)
     }
+    if head.framing == 2 && head.length > 1_073_741_824 { return failure("HTTP stream exceeds 1 GiB") }
     pending = snapshot(input, head.first, head.last - head.first)?
     slotSave(id, 14, pending)
     slotSet(id, 10, 2)
@@ -25,46 +34,119 @@ fn hcStreamStart(id: u64, head: HcHead, input: u8[]) -> Result {
     return success("")
 }
 
+// Word 18 records the next expected line: size (0), payload CRLF (1),
+// trailer (2), or finished (3). Commit one complete line at a time. A
+// zero-deadline probe returns the start of the first incomplete line, so
+// the next poll or blocking read resumes from exactly the same state.
 fn hcChunkLine(id: u64, reader: client.Cursor, mut input: u8[]) -> Result<client.Cursor> {
     line = bytes(8192)
     cursor = reader
     invalid = "invalid HTTP chunk metadata"
-    overhead = slotGet(id, 19)
-    if slotGet(id, 18) != 0 {
-        cursor = client.readLine(cursor, mut input, mut line, 0)
-        if cursor.error != 0 || cursor.end != 2 { return failure(invalid) }
-        overhead = overhead + 2
+    while slotGet(id, 18) != 3 {
+        next = client.readLine(cursor, mut input, mut line, 0)
+        if next.error == 4 && reader.deadline == 0 { return success(cursor) }
+        if next.error != 0 { return failure(invalid) }
+        cursor = next
+        state = slotGet(id, 18)
+        overhead = slotGet(id, 19) + cursor.end
+        // Allow ordinary framing to scale with payload progress. Keep
+        // trailers independently bounded even for a very large body.
+        limit = 65536
+        if state != 2 { limit = limit + slotGet(id, 42) / 16 }
+        if overhead > limit { return failure(invalid) }
+        slotSet(id, 19, overhead)
+        if state == 1 {
+            if cursor.end != 2 { return failure(invalid) }
+            slotSet(id, 18, 0)
+        } else if state == 2 {
+            if cursor.end == 2 { slotSet(id, 18, 3) }
+            else {
+                field = client.parseField(line, 0, cursor.end - 2, true)
+                if field.kind != 1 { return failure(invalid) }
+            }
+        } else {
+            end = cursor.end - 2
+            size = 0
+            i = 0
+            while i < end && client.hexDigit(line[i]) < 16 {
+                if size > 1_152_921_504_606_846_975 { return failure(invalid) }
+                size = size * 16 + client.hexDigit(line[i])
+                i = i + 1
+            }
+            if i == 0 || !client.extensions(line, i, end) { return failure(invalid) }
+            if size != 0 {
+                slotSet(id, 17, size)
+                slotSet(id, 18, 1)
+                return success(cursor)
+            }
+            slotSet(id, 18, 2)
+            slotSet(id, 19, 0)
+        }
     }
-    cursor = client.readLine(cursor, mut input, mut line, 0)
-    if cursor.error != 0 || overhead + cursor.end > 65536 { return failure(invalid) }
-    overhead = overhead + cursor.end
-    end = cursor.end - 2
-    size = 0
-    i = 0
-    while i < end && client.hexDigit(line[i]) < 16 {
-        if size > 1_152_921_504_606_846_975 { return failure(invalid) }
-        size = size * 16 + client.hexDigit(line[i])
-        i = i + 1
+    return success(cursor)
+}
+
+// The HTTP/1 stream stays in the caller. A readable socket or pending
+// wire bytes may be only a chunk header, suffix or partial trailer. Leave
+// the actual payload and final connection close for hcPiece.
+fn hcStreamPoll(id: u64, until: u64) -> Result<bool> {
+    current = slotBlob(id, 12)
+    if slotGet(id, 13) < current.len || slotGet(id, 18) == 3 { return success(true) }
+    framing = slotGet(id, 16)
+    pending = slotBlob(id, 14)
+    if pending.len != 0 && (framing != 3 || slotGet(id, 17) != 0) { return success(true) }
+    fd = slotGet(id, 11)
+    input = bytes(16384)
+    invalid = "incomplete HTTP stream"
+    if !copyBytes(mut input, 0, pending, 0, pending.len) { return failure(invalid) }
+    cursor = client.Cursor(fd, 0, 0, pending.len, 0, 0)
+    ready = false
+    tried = false
+    checking = true
+    while checking {
+        if framing == 3 && slotGet(id, 17) == 0 {
+            cursor = hcChunkLine(id, cursor, mut input)?
+        }
+        if slotGet(id, 18) == 3 || (cursor.first < cursor.last &&
+            (framing != 3 || slotGet(id, 17) != 0)) {
+            ready = true
+            checking = false
+        } else if tried && client.remaining(until) == 0 { checking = false }
+        else {
+            if cursor.first != 0 {
+                cursor.last = cursor.last - cursor.first
+                if !linuxsys.moveWithin(mut input, 0, cursor.first, cursor.last) { return failure(invalid) }
+                cursor.first = 0
+            }
+            tried = true
+            n = sock.kRead(fd, mut input, cursor.last, input.len - cursor.last)
+            if n == 0 {
+                if framing != 0 { return failure(invalid) }
+                ready = true
+                checking = false
+            } else if n == ~0 { return failure(invalid) }
+            else if n == ~0 - 1 { checking = sock.waitUntil(fd, 0, until) }
+            else { cursor.last = cursor.last + n }
+        }
     }
-    if i == 0 || !client.extensions(line, i, end) { return failure(invalid) }
-    slotSet(id, 17, size)
-    slotSet(id, 18, 1)
-    slotSet(id, 19, overhead)
-    if size != 0 { return success(cursor) }
-    while overhead < 65536 {
-        cursor = client.readLine(cursor, mut input, mut line, 0)
-        if cursor.error != 0 || overhead + cursor.end > 65536 { return failure(invalid) }
-        if cursor.end == 2 { return success(cursor) }
-        field = client.parseField(line, 0, cursor.end - 2, true)
-        if field.kind != 1 { return failure(invalid) }
-        overhead = overhead + cursor.end
-    }
-    return failure(invalid)
+    if !ready && client.remaining(slotGet(id, 4)) == 0 { return failure("HTTP transfer timed out") }
+    rest = snapshot(input, cursor.first, cursor.last - cursor.first)?
+    slotShare(id, 14, rest)
+    slotSet(id, 15, rest.len)
+    return success(ready)
 }
 
 fn hcPiece(id: u64) -> Result {
     current = slotBlob(id, 12)
     if slotGet(id, 13) < current.len || slotGet(id, 10) != 2 { return success("") }
+    if slotGet(id, 40) == 2 {
+        while slotGet(id, 10) == 2 && slotGet(id, 15) == 0 { hcMuxRead(id, slotGet(id, 4))? }
+        return success("")
+    }
+    if slotGet(id, 24) != 0 {
+        hcFlowRead(id, slotGet(id, 4))?
+        return success("")
+    }
     pending = slotBlob(id, 14)
     input = bytes(16384)
     copyBytes(mut input, 0, pending, 0, pending.len)
@@ -72,7 +154,10 @@ fn hcPiece(id: u64) -> Result {
     cursor = client.Cursor(slotGet(id, 11), slotGet(id, 4), 0, pending.len, 0, 0)
     if framing == 3 && slotGet(id, 17) == 0 {
         cursor = hcChunkLine(id, cursor, mut input)?
-        if slotGet(id, 17) == 0 { return hcStreamEnd(id) }
+        if slotGet(id, 17) == 0 {
+            if cursor.first != cursor.last { slotSet(id, 43, 0) }
+            return hcStreamEnd(id)
+        }
     }
     if cursor.first == cursor.last { cursor = client.refill(cursor, mut input) }
     if cursor.error == 5 && framing == 0 { return hcStreamEnd(id) }
@@ -83,6 +168,12 @@ fn hcPiece(id: u64) -> Result {
         if count > remaining { count = remaining }
         slotSet(id, 17, remaining - count)
     }
+    // A file worker counts bytes when forwarding them to the parent.
+    if slotGet(id, 25) == 0 {
+        total = slotGet(id, 42)
+        if count > 1_073_741_824 - total { return failure("HTTP stream exceeds 1 GiB") }
+        slotSet(id, 42, total + count)
+    }
     piece = snapshot(input, cursor.first, count)?
     first = cursor.first + count
     rest = snapshot(input, first, cursor.last - first)?
@@ -90,7 +181,10 @@ fn hcPiece(id: u64) -> Result {
     slotSave(id, 12, piece)
     slotSet(id, 13, 0)
     slotSet(id, 15, rest.len + count)
-    if framing == 2 && slotGet(id, 17) == 0 { return hcStreamEnd(id) }
+    if framing == 2 && slotGet(id, 17) == 0 {
+        if rest.len != 0 { slotSet(id, 43, 0) }
+        return hcStreamEnd(id)
+    }
     return success("")
 }
 
@@ -150,4 +244,340 @@ fn hcDrain(id: u64) -> Result {
         hcAdvance(id, piece.len - slotGet(id, 13))
     }
     return success("")
+}
+
+// A partial local record belongs to this job. A short poll must return
+// without waiting for the producer to complete either the prefix or body.
+// No peer-controlled length is used before checking the record bound.
+fn hcFlowRead(id: u64, until: u64) -> Result<bool> {
+    pending = slotBlob(id, 14)
+    wire = heap(65544)
+    used = pending.len
+    invalid = "incomplete HTTP stream"
+    if used > wire.len { return failure(invalid) }
+    copyBytes(mut wire, 0, pending, 0, used)
+    fd = slotGet(id, 11)
+    want = 8
+    while true {
+        if used >= 8 { want = 8 + (sock.unpack(wire, 0) >> 32) }
+        if want > wire.len || used > want { return failure(invalid) }
+        if used == want {
+            if pending.len != 0 { slotPut(id, 14, "") }
+            code = sock.unpack(wire, 0) & 4294967295
+            payload = snapshot(wire, 8, used - 8)?
+            hcFlowAccept(id, code, payload)?
+            return success(true)
+        }
+        n = sock.kRead(fd, mut wire, used, want - used)
+        if n == 0 || n == ~0 { return failure(invalid) }
+        if n == ~0 - 1 {
+            if !sock.waitUntil(fd, 0, until) {
+                if client.remaining(slotGet(id, 4)) == 0 { return failure("HTTP transfer timed out") }
+                if used != pending.len {
+                    saved = snapshot(wire, 0, used)?
+                    slotShare(id, 14, saved)
+                }
+                return success(false)
+            }
+        } else { used = used + n }
+    }
+    return failure(invalid)
+}
+
+fn hcFlowAccept(id: u64, code: u64, data: Blob) -> Result {
+    invalid = "invalid HTTP stream report"
+    if code == 3 { return failure(bytesText(data)?) }
+    if slotGet(id, 10) == 1 {
+        status = code & 1023
+        early = (code >> 10) & 63
+        version = slotGet(id, 1)
+        if version < 20 {
+            version = code >> 16
+            if version != 10 && version != 11 { return failure(invalid) }
+        } else if data.len > 16384 || code >> 16 != 0 { return failure(invalid) }
+        if status < 200 || status > 599 || early > 1 { return failure(invalid) }
+        origin = hostURL(slotText(id, 1))?
+        slotSet(id, 29, early)
+        if status == 425 && early != 0 && slotGet(id, 30) == 0 {
+            // Retry before exposing any response bytes to the caller.
+            hcReap(id, false)
+            slotSet(id, 30, 1)
+            slotSet(id, 29, 0)
+            hcForgetTicket(slotGet(id, 9))
+            return success("")
+        }
+        head = HcHead(status, version, bytesText(data)?, 2, 0, 0, 0)
+        hcValidate(id, head, origin)?
+        if slotText(id, 9) != "" { hcDownloadStart(id, head)? }
+        if hcMayResume(id, slotGet(id, 9)) { slotSet(slotGet(id, 9), 3, early) }
+        slotSet(id, 10, 2)
+        return success("")
+    }
+    if code == 1 {
+        total = slotGet(id, 42)
+        if data.len == 0 || data.len > 1_073_741_824 - total { return failure(invalid) }
+        slotSet(id, 42, total + data.len)
+        if slotText(id, 9) != "" {
+            if slotGet(id, 44) == 0 { return success("") }
+            return hcAppendFile(slotGet(id, 44) - 1, data, data.len)
+        }
+        slotShare(id, 12, data)
+        slotSet(id, 13, 0)
+        slotSet(id, 15, data.len)
+        return success("")
+    }
+    if code != 2 || (data.len != 0 && data.len != 512) || !hcReap(id, true) { return failure(invalid) }
+    origin = hostURL(slotText(id, 1))?
+    hcRememberTicket(id, origin, data, slotGet(id, 29))
+    if slotText(id, 9) != "" { return hcDownloadEnd(id, origin) }
+    slotSet(id, 10, 3)
+    return success("")
+}
+
+// Unread data for a sibling belongs to that job. Fill 64 KiB pieces in
+// pages of sixteen, so waiting out of order doesn't require quadratic
+// copies. Ordinary reads release each piece as it reaches the caller.
+fn hcMuxClear(id: u64) {
+    page = slotGet(id, 34)
+    while page != 0 {
+        next = slotGet(page, 0)
+        slotFree(page)
+        page = next
+    }
+    for k in 34..39 { slotSet(id, k, 0) }
+    slotSet(id, 40, 0)
+}
+
+fn hcMuxPush(id: u64, data: Blob) -> Result {
+    total = slotGet(id, 36)
+    if data.len == 0 || data.len > 16_777_216 - total { return failure("HTTP unread response too large") }
+    page = slotGet(id, 35)
+    used = slotGet(page, 2)
+    if used != 0 {
+        old = slotBlob(page, used - 1)
+        if old.len + data.len <= 65536 && slotGet(page, 1) < used {
+            if !slotAppend(page, used - 1, data, 0, data.len) { return failure("HTTP stream buffer full") }
+            slotSet(id, 36, total + data.len)
+            return success("")
+        }
+    }
+    if page == 0 || used == 16 {
+        next = slotNew(12)
+        if next == 0 { return failure("HTTP stream buffer full") }
+        if page == 0 { slotSet(id, 34, next) }
+        else { slotSet(page, 0, next) }
+        slotSet(id, 35, next)
+        page = next
+        used = 0
+    }
+    slotShare(page, used, data)
+    slotSet(page, 2, used + 1)
+    slotSet(id, 36, total + data.len)
+    return success("")
+}
+
+fn hcMuxTake(id: u64) -> Blob {
+    page = slotGet(id, 34)
+    first = slotGet(page, 1)
+    piece = slotBlob(page, first)
+    slotSet(id, 36, slotGet(id, 36) - piece.len)
+    if first + 1 == slotGet(page, 2) {
+        next = slotGet(page, 0)
+        slotFree(page)
+        slotSet(id, 34, next)
+        if next == 0 { slotSet(id, 35, 0) }
+    } else {
+        slotSet(page, 1, first + 1)
+        slotPut(page, first, "")
+    }
+    return piece
+}
+
+fn hcMuxPiece(id: u64) -> bool {
+    if slotGet(id, 10) != 2 || slotText(id, 9) != "" { return false }
+    if slotGet(id, 15) > 0 { return true }
+    if slotGet(id, 34) != 0 {
+        piece = hcMuxTake(id)
+        slotShare(id, 12, piece)
+        slotSet(id, 13, 0)
+        slotSet(id, 15, piece.len)
+        return true
+    }
+    if slotGet(id, 37) == 0 { return false }
+    hcMuxClear(id)
+    slotSet(id, 10, 3)
+    return true
+}
+
+fn hcMuxAccept(id: u64, code: u64, data: Blob) -> Result {
+    invalid = "invalid HTTP session response"
+    if code == 3 {
+        hcMuxRelease(id, true)
+        if sock.now() >= slotGet(id, 4) { return failure("HTTP transfer timed out") }
+        return failure("HTTP stream failed")
+    }
+    if code >= 200 && code <= 599 {
+        if data.len > 16384 || slotGet(id, 38) != 0 { return failure(invalid) }
+        slotSet(id, 38, code)
+        if hcStreaming(id) { return hcFlowAccept(id, code, data) }
+        slotShare(id, 11, data)
+        return success("")
+    }
+    status = slotGet(id, 38)
+    if status == 0 { return failure(invalid) }
+    if code == 1 {
+        if slotText(id, 9) != "" { return hcFlowAccept(id, code, data) }
+        if hcStreaming(id) {
+            total = slotGet(id, 42)
+            if data.len > 1_073_741_824 - total { return failure("HTTP stream too large") }
+            slotSet(id, 42, total + data.len)
+        }
+        return hcMuxPush(id, data)
+    }
+    if code != 2 { return failure(invalid) }
+    hcMuxRelease(id, true)
+    origin = hostURL(slotText(id, 1))?
+    if hcStreaming(id) && slotText(id, 9) == "" {
+        slotSet(id, 37, 1)
+        hcMuxPiece(id)
+        return success("")
+    }
+    slotSet(id, 10, 0)
+    if slotText(id, 9) != "" {
+        hcMuxClear(id)
+        return hcDownloadEnd(id, origin)
+    }
+    size = slotGet(id, 36)
+    body = heap(size)
+    at = 0
+    while slotGet(id, 34) != 0 {
+        part = hcMuxTake(id)
+        copyBytes(mut body, at, part, 0, part.len)
+        at = at + part.len
+    }
+    hcMuxClear(id)
+    head = HcHead(status, slotGet(id, 1), slotText(id, 11), 2, size, 0, 0)
+    return hcModern(id, origin, head, body, size)
+}
+
+// An owner can retire before answering an idle probe. Only jobs whose
+// request bytes are known never to have been sent can be started again.
+fn hcMuxLost(group: u64, message: string) {
+    cmd = slotGet(group, 7)
+    probe = slotGet(group, 10) != 0 || (cmd != 0 && slotGet(cmd, 1) == 0)
+    for i in 0..4096 {
+        id = slotAt(i, 3)
+        if id != 0 && slotGet(id, 39) == group {
+            slotSet(id, 39, 0)
+            hcMuxClear(id)
+            slotSet(id, 10, 0)
+            if !probe || slotGet(id, 4) <= sock.now() {
+                hcReject(id, message)
+            }
+        }
+    }
+    hcMuxClose(group, false)
+}
+
+// Consume at most one record. When the request pipe is full we wait for
+// either direction so large POSTs and early responses cannot deadlock.
+fn hcMuxRecord(group: u64, until: u64) -> Result<bool> {
+    pending = slotBlob(group, 1)
+    wire = heap(65552)
+    used = pending.len
+    copyBytes(mut wire, 0, pending, 0, used)
+    fd = slotGet(group, 4) - 1
+    want = 16
+    invalid = "HTTP session ended before response completed"
+    while true {
+        if used >= 16 { want = 16 + (sock.unpack(wire, 8) >> 32) }
+        if want > wire.len || used > want { return failure(invalid) }
+        if used == want {
+            if pending.len != 0 { slotPut(group, 1, "") }
+            id = sock.unpack(wire, 0)
+            code = sock.unpack(wire, 8) & 4294967295
+            if id == 0 {
+                if code == 5 && used > 16 {
+                    reason = snapshot(wire, 16, used - 16)?
+                    return failure(bytesText(reason)?)
+                }
+                if code != 4 || slotGet(group, 10) == 0 { return failure(invalid) }
+                slotSet(group, 10, 0)
+                hcMuxFlush(group)
+            } else if slotKind(id) == 3 && slotGet(id, 39) == group {
+                payload = snapshot(wire, 16, used - 16)?
+                result = hcMuxAccept(id, code, payload)
+                if !result.ok { hcReject(id, result.error) }
+                if slotGet(id, 10) == 0 { hcMuxWake(id) }
+            }
+            return success(true)
+        }
+        n = sock.kRead(fd, mut wire, used, want - used)
+        if n == 0 || n == ~0 { return failure(invalid) }
+        if n == ~0 - 1 {
+            writing = hcMuxFlush(group)
+            if writing == ~0 { return failure(invalid) }
+            if sock.now() >= until {
+                if used != pending.len {
+                    saved = snapshot(wire, 0, used)?
+                    slotShare(group, 1, saved)
+                }
+                return success(false)
+            }
+            descriptor = bytes(8)
+            hsPollEntry(mut descriptor, 0, fd)
+            if writing != 0 { descriptor[4] = 5 }
+            timeout = bytes(16)
+            ms = client.remaining(until)
+            sock.pack(mut timeout, 0, ms / 1000, 8)
+            sock.pack(mut timeout, 8, ms % 1000 * 1000000, 8)
+            ready = linuxsys.osPollMany(mut descriptor, 1, mut timeout)
+            if ready > 1 && ready != 0 - 4 { return failure(invalid) }
+        } else { used = used + n }
+    }
+    return failure(invalid)
+}
+
+// A sibling may schedule another attempt while the caller waits on its
+// own job. Keep the earliest retry time in the session so the owner can
+// receive redirects and retries without another API call for that sibling.
+fn hcMuxWake(id: u64) {
+    jar = slotGet(id, 9)
+    wake = slotGet(id, 23)
+    if wake == 0 { wake = 1 }
+    if slotGet(jar, 17) == 0 || wake < slotGet(jar, 17) { slotSet(jar, 17, wake) }
+}
+
+fn hcMuxWakeAt(jar: u64) -> u64 {
+    wake = slotGet(jar, 17)
+    if wake != 0 && wake <= sock.now() {
+        slotSet(jar, 17, 0)
+        hcDispatch(0)
+        for i in 0..4096 {
+            job = slotAt(i, 3)
+            if job != 0 && slotGet(job, 9) == jar && slotGet(job, 10) == 0 { hcMuxWake(job) }
+        }
+        wake = slotGet(jar, 17)
+    }
+    return wake
+}
+
+fn hcMuxRead(id: u64, until: u64) -> Result<bool> {
+    if hcMuxPiece(id) { return success(true) }
+    group = slotGet(id, 39)
+    if group == 0 { return failure("HTTP stream owner missing") }
+    wake = hcMuxWakeAt(slotGet(id, 9))
+    stop = until
+    if wake != 0 && wake < stop { stop = wake }
+    next = hcMuxRecord(group, stop)
+    if !next.ok {
+        hcMuxLost(group, next.error)
+        if slotGet(id, 10) == 4 { return failure(slotText(id, 10)) }
+        return success(true)
+    }
+    if !next.value && stop < until { return success(true) }
+    if !next.value && sock.now() >= slotGet(id, 4) { return failure("HTTP transfer timed out") }
+    if slotGet(id, 10) == 4 { return failure(slotText(id, 10)) }
+    hcMuxPiece(id)
+    return next
 }

@@ -112,9 +112,9 @@ fn main() {
     invalid = http.maxBody(server, 16777217)
     if small.ok || timeout.ok || tooMany.ok || invalid.ok { fail("ignored invalid limits") }
     if arg(2) == "streams" { http.maxStreams(server, 1)? }
-    if arg(2) == "decimal" { http.configure(server, "maxStreams", "00016")? }
+    if arg(2) == "decimal" { http.configure(server, "maxStreams", "00032")? }
     noStreams = http.maxStreams(server, 0)
-    tooManyStreams = http.maxStreams(server, 17)
+    tooManyStreams = http.maxStreams(server, 33)
     malformed = http.configure(server, "maxStreams", "+1")
     overflow = http.configure(server, "readTimeout", "18446744073709551617")
     if noStreams.ok || tooManyStreams.ok || malformed.ok || overflow.ok { fail("listener settings") }
@@ -501,7 +501,7 @@ class ServerOps(unittest.TestCase):
         # The first SETTINGS frame on the network must advertise the actual
         # per-connection limit, including after rejected configuration calls.
         preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + b"\x00\x00\x00\x04" + bytes(5)
-        for mode, expected in (("stream", 32), ("streams", 1), ("decimal", 16)):
+        for mode, expected in (("stream", 32), ("streams", 1), ("decimal", 32)):
             with self.subTest(mode=mode), self.server(mode), self.raw(preface) as sock:
                 with sock.makefile("rb") as reader:
                     header = reader.read(9)

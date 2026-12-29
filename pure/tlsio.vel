@@ -735,18 +735,21 @@ fn serverOpen(fd: u64, protocol: string, seed: u8[], der: u8[], dn: u64, mut sel
     alpn = protocol
     // The freestanding entry points also use this path. Compare the
     // literal bytes without pulling in the hosted text runtime.
-    if protocol.len == 4 && protocol[0] == 104 && protocol[1] == 116 &&
+    // A direct accept loop only parses HTTP/1.x. Keep its no-ALPN and
+    // TLS 1.2 fallbacks, but never select h2 unless run owns the listener.
+    direct = protocol.len == 5 && protocol[4] == 49
+    if (protocol.len == 4 || direct) && protocol[0] == 104 && protocol[1] == 116 &&
        protocol[2] == 116 && protocol[3] == 112 {
         scheme = tls.identityScheme(seed, der, dn)
         if tls12.offered(msg, n, scheme) {
-            fallback = tls12.accept(fd, deadline, msg, n, seed, der, dn, mut selected, issuer, mut peerDer)
+            fallback = tls12.acceptFor(fd, deadline, msg, n, seed, der, dn, mut selected, issuer, mut peerDer, !direct)
             return Channel(fallback.fd, fallback.pid)
         }
         share = bytes(32)
         session = bytes(32)
         parsed = array(2)
         alpn = ""
-        if helloread.accepts(msg, n, "h2", scheme, mut share, mut session, mut peer, mut parsed) {
+        if !direct && helloread.accepts(msg, n, "h2", scheme, mut share, mut session, mut peer, mut parsed) {
             alpn = "h2"
             selected[0] = 2
         } else if helloread.accepts(msg, n, "http/1.1", scheme, mut share, mut session, mut peer, mut parsed) {

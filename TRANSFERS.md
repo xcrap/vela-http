@@ -94,8 +94,10 @@ fn main() {
 }
 ```
 
-Streams preserve the content encoding and allow up to 1 GiB. Keep
-`q.output` empty and redirects and retries at zero.
+All three protocols deliver response bytes incrementally. Streams preserve
+the content encoding and allow up to 1 GiB. Keep `q.output` empty and
+redirects and retries at zero. Check the result of every read and the
+final `wait`. A peer can interrupt a response after the first chunk.
 
 ## URL-encoded fields
 
@@ -179,19 +181,29 @@ fn main() {
 ```
 
 Upload files must be regular files. Keep them unchanged until the request
-completes. The combined upload file size is limited to 1 GiB per attempt.
-Downloads also allow up to 1 GiB per response. Binary data stays out of
-Vela strings, including embedded NUL and non-UTF-8 bytes.
+completes. The client opens each file at submission and reads it in
+blocks of up to 64 KiB. Retries restart at the beginning and check the
+original file metadata. A raw upload or an entire multipart body,
+including its boundaries and fields, can occupy up to 1 GiB per attempt.
+
+On HTTP/1.1, HTTP/2 and HTTP/3, downloads write incoming chunks to disk
+and allow up to 1 GiB per response. For ordinary downloads the client
+requests identity encoding by default. If the server sends gzip anyway,
+automatic decoding requires both the encoded and decoded bodies to fit
+within 16 MiB. Binary data stays out of Vela strings.
 
 File output is incompatible with HEAD, `http.stream` and `http.sendBinary`.
 For a download, the response body string is empty. The client writes a
 private temporary file in the destination directory and atomically renames
-it into place after a complete 2xx response. A successful empty response
+it into place when `http.wait` confirms a complete 2xx response.
+`http.send` performs this wait for you. A completed `poll` still leaves
+the destination untouched. If another writer changes the destination
+before publication, the wait fails. A successful empty response
 creates an empty file. On an HTTP error, partial transfer or local write
 failure the previous file remains intact. Use a directory you control.
 The client rejects a symbolic link at the final upload or download path.
 A process killed during a transfer may leave a temporary file named
-`.vela-http-*` in the destination directory.
+`<destination>.tmp.<number>.<number>` in the destination directory.
 
 ## Resume a download with a strong ETag
 
@@ -293,12 +305,17 @@ the exact protocol and a trusted certificate file.
 ```
 
 The example prints the negotiated version, response status and text body.
-Test transfers and independent HTTP/2 and HTTP/3 client workers on loopback.
+The loopback tests check transfers and client multiplexing. They hold back
+responses until 32 requests arrive on the same connection, then repeat
+with a peer allowing only two streams at once. The HTTP/3 peer needs
+Python with aioquic and pylsqpack.
 
 ```sh
 python3 packages/vela-http/tests/transfer.py
 python3 packages/vela-http/tests/client_ops.py
 python3 packages/vela-http/tests/host_client.py
+python3 packages/vela-http/tests/h2_increment.py
+python3 packages/vela-http/tests/h3_reuse.py
 ```
 
 ## Check interoperability under concurrent requests

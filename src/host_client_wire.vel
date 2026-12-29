@@ -1,4 +1,4 @@
-// One connection per attempt. A TLS channel owns its relay process and
+// A direct session can retain a TLS channel with its relay process and
 // local socket. The TCP descriptor is still owned by the caller of openTLS.
 fn hcAuthority(origin: HostURL, explicit: bool) -> string {
     host = origin.host
@@ -201,7 +201,7 @@ fn hcDial(origin: HostURL, proxy: string, tunnel: bool, job: u64, alpn: string,
 }
 
 fn hcBody(fd: u64, deadline: u64, head: HcHead, method: string, limit: u64,
-    mut input: u8[]) -> Result<Blob> {
+    mut input: u8[], mut boundary: u64[]) -> Result<Blob> {
     if head.status == 204 || head.status == 304 || method == "HEAD" {
         return snapshot(input, 0, 0)
     }
@@ -218,6 +218,7 @@ fn hcBody(fd: u64, deadline: u64, head: HcHead, method: string, limit: u64,
     }
     if cursor.error == 8 { return failure(large) }
     if cursor.error != 0 { return failure("incomplete or malformed HTTP response") }
+    if cursor.first == cursor.last { boundary[0] = 1 }
     if cursor.end == cap { return success(freeze(data)) }
     return snapshot(data, 0, cursor.end)
 }
@@ -230,7 +231,8 @@ fn hcExchange(fd: u64, deadline: u64, request: string, data: u8[], method: strin
     head = hcHead(fd, deadline, 0, mut input)?
     info[0] = head.status
     if hcBounded(head, method) { info[1] = 1 }
-    return hcBody(fd, deadline, head, method, 16_777_216, mut input)
+    boundary = array(1)
+    return hcBody(fd, deadline, head, method, 16_777_216, mut input, mut boundary)
 }
 
 fn fetchNative(url: string, data: string, media: string, connectMs: u64, timeoutMs: u64,

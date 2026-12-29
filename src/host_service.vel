@@ -148,7 +148,9 @@ fn hostAcceptFD(s: u64, fd: u64, id: u64) -> u64 {
                 seed = slotBlob(s, 7)
                 der = slotBlob(s, 8)
                 issuer = slotBlob(s, 12)
-                tlsio.serveChild(fd, remote, alive, "http", seed, der, issuer)
+                protocols = "http"
+                if slotGet(s, 23) == 0 { protocols = "http1" }
+                tlsio.serveChild(fd, remote, alive, protocols, seed, der, issuer)
             }
             sock.quit(1)
         }

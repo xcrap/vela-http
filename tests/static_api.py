@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check ordinary import http programs against the static Linux ARM64 ABI."""
 import argparse
+from importlib.util import find_spec
 import os
 import shutil
 import sys
@@ -105,7 +106,12 @@ def full_suite():
         raise SystemExit("Full static integration tests require Linux ARM64")
     suites = ("http", "client", "client_ops", "transfer", "server", "direct_ops", "content",
               "websocket", "ws_ops", "modern", "concurrent_ops", "interop", "host_client",
-              "host_server", "https_proxy", "certificate_paths", "p384_sign", "cert_fetch", "ocsp", "early_data")
+              "host_server", "https_proxy", "certificate_paths", "p384_sign", "cert_fetch", "ocsp", "early_data",
+              "session_reuse", "h1_increment", "h2_increment", "h3_increment")
+    if find_spec("aioquic") is not None:
+        suites += ("h3_reuse", "quic_limits")
+    else:
+        print("Skipping h3_reuse and quic_limits because aioquic is unavailable", flush=True)
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
         isolated = root / "packages" / "vela-http"

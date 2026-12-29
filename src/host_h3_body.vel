@@ -21,6 +21,7 @@ fn hqBody(id: u64) -> Result<Blob> {
     }
     part = heap(n)
     if !h2.exact(fd, mut part, n, deadline) { return failure("incomplete HTTP/3 body") }
+    slotSet(id, 3, sock.now() + slotGet(slotGet(id, 1), 7))
     slotSet(id, 31, 0)
     return success(freeze(part))
 }

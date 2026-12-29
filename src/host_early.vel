@@ -7,6 +7,7 @@ fn quicEarlyData(handle: string, enabled: bool) -> Result {
     jar = slotID(handle, "", 4)
     if jar != 0 {
         if slotGet(jar, 0) != 0 { return failure("busy HTTP session") }
+        if slotGet(jar, 4) == 30 { hcDropIdle(jar) }
         hcForgetTicket(jar)
         slotSet(jar, 2, 0)
         if enabled { slotSet(jar, 2, 1) }

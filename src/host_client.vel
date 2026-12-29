@@ -16,10 +16,19 @@
 // a worker or connection. Before that it holds a direct connection + 1 that
 // the dispatcher opened or started to open.
 // 31 holds the exit watch + 1 of the relay in 12, shifted 32 bits for 28.
+// 34..38 hold sequential HTTP/2 state or the unread queue, queued bytes,
+// EOF and status of a multiplexed job. 39 names its connection owner.
+// 40 marks a reused channel (1) or multiplexed job (2).
+// 41 records that final fields were sent,
+// 42 counts streamed bytes and 43 marks a reusable HTTP/1 boundary.
+// 44 holds the download descriptor + 1 and 45 its content encoding.
+// 46 and 47 hold the first upload part slot and the total wire length.
 // Text/blob: 0 method, 1 URL, 2 fields, 3 upload, 4 proxy, 5 CA,
 // 6 certificate, 7 key, 8 validator, 9 destination, 10 error,
-// 11 response head, 12 response entity, 13 original file prefix, 15 file identity.
-// kind 4: 0 borrowers, 1 cached fd + 1. Text 1 origin, 15 cookies.
+// 11 response head, 12 response entity, 13 temporary file, 15 file identity.
+// kind 4: 0 borrowers, 1 cached fd + 1, 2..3 early data, 4 protocol,
+// 5 relay, 6 watch + 1, 7 owner, 8 idle expiry, 9 idle multiplex owner.
+// 10..15 hold sequential HTTP/2 state. Text 1 origin, 15 cookies.
 fn maxPathBytes() -> u64 { return 4096 }
 
 fn supportsVersion(protocol: string) -> bool {
@@ -44,6 +53,8 @@ fn session() -> Result {
 fn clearCookies(handle: string) -> Result {
     id = slotID(handle, "", 4)
     if id == 0 || slotGet(id, 0) != 0 { return failure("invalid or busy HTTP session") }
+    if slotGet(id, 1) != 0 && (slotGet(id, 4) != 11 || slotGet(id, 5) != 0) { hcDropIdle(id) }
+    if slotGet(id, 9) != 0 { hcMuxClose(slotGet(id, 9), true) }
     hcForgetTicket(id)
     slotPut(id, 15, "")
     slotPut(id, 2, "")
@@ -55,7 +66,8 @@ fn clearCookies(handle: string) -> Result {
 fn closeSession(handle: string) -> Result {
     id = slotID(handle, "", 4)
     if id == 0 || slotGet(id, 0) != 0 { return failure("invalid or busy HTTP session") }
-    if slotGet(id, 1) != 0 { hcClose(tlsio.Channel(slotGet(id, 1) - 1, 0), ~0, true, 0) }
+    hcDropIdle(id)
+    if slotGet(id, 9) != 0 { hcMuxClose(slotGet(id, 9), true) }
     slotFree(id)
     return success("")
 }
@@ -81,6 +93,12 @@ fn hcDetachResponse(id: u64, complete: bool) -> bool {
 // the proxy, under one deadline. What the origin authenticated from end to
 // end needs no second proof from the proxy.
 fn hcReleaseConnection(id: u64, complete: bool, until: u64) -> bool {
+    if slotGet(id, 40) == 2 {
+        hcMuxRelease(id, false)
+        hcMuxClear(id)
+        slotSet(id, 10, 0)
+        return true
+    }
     if slotGet(id, 24) != 0 { return hcReap(id, complete) }
     phase = slotGet(id, 10)
     if phase != 1 && phase != 2 { return true }
@@ -112,6 +130,8 @@ fn hcReleaseConnection(id: u64, complete: bool, until: u64) -> bool {
 
 fn hcDispose(id: u64) {
     hcDetach(id)
+    if slotText(id, 9) != "" { hcDownloadDiscard(id) }
+    hcUploadClose(id)
     jar = slotGet(id, 9)
     if jar != 0 { slotSet(jar, 0, slotGet(jar, 0) - 1) }
     slotFree(id)
@@ -125,7 +145,7 @@ fn cancel(handle: string) -> Result {
 }
 
 fn hcQueue(method: string, url: string, fields: string, body: u8[], session: string, output: string,
-    plan: ClientSettings, budget: ClientBudget) -> Result {
+    plan: ClientSettings, budget: ClientBudget, upload: string, boundary: string, spans: u64[]) -> Result {
     origin = hostURL(url)?
     secureProxy = false
     if plan.proxy != "" {
@@ -162,18 +182,9 @@ fn hcQueue(method: string, url: string, fields: string, body: u8[], session: str
         }
         slotSave(id, 15, stamp.value)
     }
-    if plan.etag != "" {
-        prefix = readPath(output, 1_073_741_823)
-        if !prefix.ok {
-            slotFree(id)
-            return failure(prefix.error)
-        }
-        original = prefix.value
-        if original.len == 0 {
-            slotFree(id)
-            return failure("expected a regular, nonempty HTTP download prefix below 1 GiB")
-        }
-        slotSave(id, 13, original)
+    if plan.etag != "" && (hcPrefixSize(id) == 0 || hcPrefixSize(id) >= 1_073_741_824) {
+        slotFree(id)
+        return failure("expected a regular, nonempty HTTP download prefix below 1 GiB")
     }
     if jar != 0 {
         identity = slotText(jar, 2)
@@ -183,6 +194,17 @@ fn hcQueue(method: string, url: string, fields: string, body: u8[], session: str
             slotFree(id)
             return failure("TLS identity changed, use a separate HTTP session or clear cookies")
         }
+    }
+    // A failed file submission must leave a previously unused session
+    // unbound. Commit the identity only once all descriptors are ready.
+    if upload != "" || boundary != "" {
+        opened = hcUploadOpen(id, upload, spans, boundary)
+        if !opened.ok {
+            hcDispose(id)
+            return failure(opened.error)
+        }
+    }
+    if jar != 0 {
         slotPut(jar, 2, "bound")
         slotSave(jar, 3, trust)
         slotSave(jar, 4, certificate)
@@ -209,6 +231,7 @@ fn hcQueue(method: string, url: string, fields: string, body: u8[], session: str
     slotSave(id, 6, certificate)
     slotSave(id, 7, seed)
     slotPut(id, 8, plan.etag)
+    if hcMuxEligible(id) { slotSet(jar, 16, 1) }
     slotPut(id, 9, output)
     return success(text(id))
 }
@@ -220,7 +243,8 @@ fn queueBytesNative(method: string, url: string, fields: string, data: u8[], ses
     if data.len > 16_777_216 { return failure("HTTP request exceeds 16 MiB") }
     plan = ClientSettings(mode, protocol, proxy, proxyMode, ca, cert, key, etag)
     budget = ClientBudget(connectMs, timeoutMs, redirects, retries, backoff)
-    return hcQueue(method, url, fields, data, session, output, plan, budget)
+    spans = array(0)
+    return hcQueue(method, url, fields, data, session, output, plan, budget, "", "", spans)
 }
 
 fn queueNative(method: string, url: string, fields: string, body: string, kind: string,
@@ -229,18 +253,19 @@ fn queueNative(method: string, url: string, fields: string, body: string, kind: 
     timeoutMs: u64, redirects: u64, retries: u64, backoff: u64, spans: u64[]) -> Result {
     plan = ClientSettings(mode, protocol, proxy, proxyMode, ca, cert, key, etag)
     budget = ClientBudget(connectMs, timeoutMs, redirects, retries, backoff)
-    if kind == "upload" {
-        file = readPath(body, 1_073_741_824)?
-        return hcQueue(method, url, fields, file, session, output, plan, budget)
-    }
-    if kind == "multipart" {
-        boundary = hcBoundary()?
-        content = hcMultipart(body, spans, boundary)?
-        headers = hcLines(fields) + "Content-Type: multipart/form-data; boundary=" + boundary
-        return hcQueue(method, url, headers, content, session, output, plan, budget)
+    if kind == "upload" || kind == "multipart" {
+        boundary = ""
+        headers = fields
+        if kind == "multipart" {
+            boundary = hcBoundary()?
+            headers = hcLines(fields) + "Content-Type: multipart/form-data; boundary=" + boundary
+        }
+        empty = heap(0)
+        if body == "" { return failure("missing HTTP upload") }
+        return hcQueue(method, url, headers, empty, session, output, plan, budget, body, boundary, spans)
     }
     data = textBytes(body)?
-    return hcQueue(method, url, fields, data, session, output, plan, budget)
+    return hcQueue(method, url, fields, data, session, output, plan, budget, "", "", spans)
 }
 
 fn binaryJob(handle: string) -> bool {

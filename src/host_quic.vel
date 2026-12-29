@@ -78,14 +78,25 @@ fn hqConnect(s: u64, fd: u64, peer: u8[], pool: u8[], initial: u8[], n: u64, pro
     capacity = slotGet(s, 4)
     if capacity > 16777216 { capacity = 16777216 }
     io[27] = capacity + 32768
+    // Streaming handlers consume DATA through a pipe. Their receive arena
+    // slides as the pipe accepts bytes, independently of the DATA limit.
+    if slotGet(s, 3) != 0 {
+        io[27] = 262144
+        io[4355] = 2_147_483_648 // Include frame overhead and extensions.
+    }
     streams = slotGet(s, 18)
-    if streams > 16 { streams = 16 }
+    if streams > 32 { streams = 32 }
     if streams > slotGet(s, 23) { streams = slotGet(s, 23) }
     if slotGet(s, 24) > 0 && slotGet(s, 24) - slotGet(s, 12) < streams {
         streams = slotGet(s, 24) - slotGet(s, 12)
     }
     if streams == 0 { return 0 }
     io[31] = streams
+    // Advertise a transport timeout that leaves room for each application
+    // phase. The connection loop tightens it as the work changes.
+    for i in 7..10 {
+        if slotGet(s, i) > io[4354] { io[4354] = slotGet(s, i) }
+    }
     io[1] = n
     io[17] = n
     seed = slotBlob(s, 7)
@@ -100,6 +111,7 @@ fn hqConnect(s: u64, fd: u64, peer: u8[], pool: u8[], initial: u8[], n: u64, pro
     // The client answered with its Finished message. Release its place
     // among the connecting peers.
     if !hqNotify(s, 3) { return 0 }
+    io[2] = sock.now() + io[4354] + 50
     if !quic.keys(state, io, ids, 2, true, mut key) || !quic.sendControls(fd, mut io, ids, key) { return 0 }
     hsCount(s, 11)
     slotPut(s, 3, hsPeerName(peer))
@@ -293,7 +305,9 @@ fn hqSpawn(s: u64, peer: u8[], initial: u8[], n: u64, proven: bool, handle: fn(s
             slotPut(s, 1, text(answer))
             slotPut(s, 9, text(remote))
             slotPut(s, 11, "")
-            report[0] = hostH3Serve(s, remote, peer, pool, initial, n, proven, handle)
+            // The supervisor counts requests at each permit grant. Only
+            // report whether any ran, since the total can exceed a byte.
+            if hostH3Serve(s, remote, peer, pool, initial, n, proven, handle) != 0 { report[0] = 1 }
             report[1] = slotGet(s, 28)
         }
         sock.send(remote, report, 0, 2, 1000)

@@ -212,8 +212,9 @@ Enable `http.streaming(server, true)?` before `run` to receive a request
 after its headers pass validation. This works over HTTP/1, HTTP/2 and
 HTTP/3. A worker can check credentials, reject an upload or process bytes
 before the client finishes sending them. This TCP example counts bytes
-without retaining the entire upload. QUIC retains bounded reassembly
-buffers for each stream even when the handler reads incrementally.
+without retaining the entire upload. On HTTP/3, each stream has a 256 KiB
+receive window. Reading one upload frees space for more data on that
+stream, even when another handler is busy.
 
 ```vela
 import http
@@ -266,8 +267,9 @@ second terminal, `curl --data-binary 'Pico' http://127.0.0.1:8080/` prints
   the HTTP/1 connection after that reply. HTTP/2 and HTTP/3 isolate streams.
 - Streaming reserves a worker while the upload is active. Set explicit
   deadlines and byte limits for your expected traffic. Read deadlines include
-  time spent processing earlier pieces. Individual chunks do not reset them.
-  The separate QUIC deadline applies to the whole connection.
+  time spent processing earlier pieces. On HTTP/3, each nonempty
+  `bodyChunk` read starts a fresh `readTimeout` interval. On TCP the
+  original read deadline still applies.
 
 ### Waiting for an upload
 
@@ -317,8 +319,8 @@ metrics routes with your usual administrative access checks.
 
 The first two fields are gauges. Workers inherit a snapshot at dispatch.
 The supervisor collects TCP worker reports after each handler returns and
-counts QUIC requests when the peer finishes. A snapshot can lag concurrent
-work. Use access logs for per-request accounting.
+counts each HTTP/3 request when it grants a handler a place. A snapshot
+can lag concurrent work. Use access logs for per-request accounting.
 
 ## Limits and shutdown
 
@@ -329,11 +331,11 @@ from 1 through 2,147,483,647.
 | Setting | Default | Scope |
 | --- | --- | --- |
 | `http.maxConnections(server, n)` | 64 | 1–4096 TCP connections, also checked on QUIC peer admission |
-| `http.maxStreams(server, n)` | 32 for HTTP/2, up to 16 for HTTP/3 | 1–16 for either protocol |
+| `http.maxStreams(server, n)` | 32 for HTTP/2, up to 32 for HTTP/3 | 1–32 for either protocol |
 | `http.maxHeaders(server, bytes)` | 8192 | 512–65536 bytes per TCP header or trailer section |
-| `http.maxBody(server, bytes)` | 16 MiB | 1 byte to 16 MiB buffered or 1 TiB streamed over TCP |
-| `http.readTimeout(server, ms)` | 5000 | TCP request reads |
-| `http.writeTimeout(server, ms)` | 5000 | The first 16 KiB of a reply. After that, 16 KiB in every two of these intervals |
+| `http.maxBody(server, bytes)` | 16 MiB | 1 byte to 16 MiB buffered. Stream up to 1 TiB over TCP or 1 GiB over QUIC |
+| `http.readTimeout(server, ms)` | 5000 | TCP request reads and HTTP/3 upload progress |
+| `http.writeTimeout(server, ms)` | 5000 | HTTP/3 response progress. On TCP, the first 16 KiB and then 16 KiB every two intervals |
 | `http.idleTimeout(server, ms)` | 5000 | Inactivity between requests |
 | `http.drainTimeout(server, ms)` | 10000 | Network shutdown deadline |
 | `http.drainOnSignal(server, enabled)` | false | Drain on SIGTERM and SIGINT |
@@ -342,8 +344,10 @@ Enable streaming before raising the body limit above 16 MiB. Lower it again
 before returning to buffered reads.
 
 `http.maxStreams(server, 8)?` advertises eight concurrent HTTP/2 streams.
-Each QUIC connection accepts up to 16 request streams in total, reduced
-by a smaller stream limit, worker count or remaining request budget.
+On HTTP/3, up to 32 request streams can run concurrently on a connection.
+A smaller `maxStreams` value, worker count or remaining request budget
+lowers that limit. Once a stream ends in both directions and its handler
+exits, the peer can open another stream on the same connection.
 The direct HTTP/1 listener rejects this setting.
 
 An HTTP/2 connection is closed when more than 32 KiB of output is waiting,
@@ -360,26 +364,37 @@ the reply that has been stuck for longest.
 The supervisor admits up to 32 simultaneous QUIC peers. When all places
 are taken, a client with a valid Retry token can replace an unfinished
 handshake. If there is none, the server asks the oldest connection without
-a running request to leave once it is idle. An idle HTTP/3 connection ends
-with GOAWAY after `idleTimeout`, at shutdown or once it has used all of its
-streams. Connection IDs let a peer change its UDP port or IP address within the listener's address
-family. Vela challenges the new path and keeps the previous path until
+a running request to leave once it is idle. The server sends GOAWAY when
+an idle connection reaches `idleTimeout` or the listener shuts down.
+
+The QUIC handshake has a 10-second deadline. After that, `idleTimeout`
+applies before the first request and between requests. New request data
+and response writes extend the connection deadline. Vela uses
+`readTimeout` for uploads and `writeTimeout` for responses, taking the
+longer interval when both are active. Pings and duplicate data alone
+do not extend the deadline.
+
+Connection IDs let a peer change its UDP port or IP address within the
+listener's address family. Vela challenges the new path and keeps the previous path until
 validation succeeds. Each connection tracks one candidate path at a time.
 If an acknowledged handshake is followed by a stalled request, the client can
 try one new local socket with a spare connection ID when the peer permits
 migration. It retransmits pending stream bytes on the same connection.
-QUIC v1 uses datagrams of up to 1350 bytes and a 10-second connection deadline.
+QUIC v1 uses datagrams of up to 1350 bytes. A hosted connection accepts
+up to 4,194,304 packets.
 
 HTTP/3 negotiates dynamic QPACK with up to 4096 bytes per table and
 16 blocked request streams. A peer can select zero capacity for static
 encoding. A client making a single request sends its initial fields before
 receiving peer settings and can still decode a dynamic response. The encoder
 indexes selected reusable response fields. Each control stream has a
-16,383-byte window. Field sections use an 8192-byte header buffer. Each request stream starts
-with a 256 KiB window. It grows as data arrives, up to the smaller of
-`maxBody` and 16 MiB, plus 32 KiB for framing. A stream keeps at most 64
-separate ranges of data that arrived out of order. Raising `maxBody` beyond 16 MiB only benefits TCP uploads.
-Use TCP for long-lived streams or larger uploads.
+16,383-byte window. Field sections use an 8192-byte header buffer.
+
+Buffered HTTP/3 requests start with a receive window of up to 256 KiB.
+It grows as data arrives, up to `maxBody` plus 32 KiB for framing.
+Streaming keeps a 256 KiB window and allows up to 1 GiB of body data
+within a 2 GiB limit for the entire encoded request. Both modes enforce
+`maxBody` and track up to 64 out-of-order ranges per stream.
 
 TLS on TCP has a separate 15-second handshake deadline. Each connection
 has its own process from the start, so a slow handshake does not delay
@@ -439,7 +454,9 @@ For independent HTTP/3 checks, install `aioquic` and `pylsqpack` in a
 test environment. Run `python3 packages/vela-http/tests/quic_migration.py`
 and `python3 packages/vela-http/tests/qpack_interop.py`. These peers exercise
 connection ID changes, probe loss, Retry, key updates and out-of-order
-compressed fields. Run `python3 packages/vela-http/tests/early_interop.py` for
+compressed fields. Run `python3 packages/vela-http/tests/quic_limits.py` for
+stream reuse, concurrent uploads and idle deadlines.
+Run `python3 packages/vela-http/tests/early_interop.py` for
 ticket reuse, early packet loss and handshake fallback.
 Only the tests use these dependencies.
 

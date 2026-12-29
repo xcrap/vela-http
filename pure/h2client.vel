@@ -1,12 +1,13 @@
-// One prior-knowledge h2c exchange on stream 1. The caller owns the HPACK
-// flattened response fields and body. A zero status invalidates both buffers.
-// Static table only, no push. Trailers are checked and discarded. The small
-// direct API retains its 16 KiB limit. Hosted transfers track connection and
-// stream windows.
+// The direct h2c API reads one response on stream 1, up to 16 KiB. Hosted
+// callers can instead consume fields and DATA as they arrive, or reuse the
+// connection for consecutive or concurrent exchanges. The connection
+// advertises no push and a zero-sized HPACK dynamic table.
+// A zero status invalidates buffered data and interrupts a streamed body.
 import sock
 import h2
 import hpack
 import client
+import linuxsys
 
 struct Reply {
     status: u64
@@ -17,6 +18,31 @@ struct Reply {
 struct Head {
     status: u64
     declared: u64
+}
+
+// Only connection-wide settings and credit survive a completed request.
+// Uncredited DATA includes padding and counts against the next response.
+struct Connection {
+    stream: u64
+    initial: u64
+    window: u64
+    acked: bool
+    owed: u64
+}
+
+fn fresh() -> Connection {
+    return Connection(1, 65535, 65535, false, 0)
+}
+
+struct Exchange {
+    status: u64
+    fieldBytes: u64
+    bodyBytes: u64
+    nextStream: u64
+    initial: u64
+    window: u64
+    acked: bool
+    owed: u64
 }
 
 // Use the authenticated server name and the actual origin port for both
@@ -122,31 +148,110 @@ fn receive(fd: u64, sent: u64, deadline: u64, mut fields: u8[], mut out: u8[]) -
     return exchangeBody(fd, sent, deadline, empty, 0, 16384, false, mut fields, mut out)
 }
 
-// DATA can be fragmented differently on each side. The first request
-// fragment may be sent with HEADERS. Every subsequent fragment consumes
-// both peer-advertised windows, including changes to the initial window.
+fn noSink(job: u64, status: u64, data: u8[], start: u64, size: u64) -> bool { return false }
+fn noSource(job: u64, offset: u64, mut data: u8[], count: u64) -> bool { return false }
+
+// Send complete WINDOW_UPDATE frames together. Splitting the headers and
+// payloads into four tiny writes can stall each grant behind a delayed ACK.
+fn grant(fd: u64, deadline: u64, active: u64, owed: u64, flow: u64) -> bool {
+    credit = bytes(26)
+    h2.frameHead(mut credit, 0, h2.Frame(8, 0, 0, 4))
+    h2.store(mut credit, 9, owed)
+    n = 13
+    if flow != 0 {
+        h2.frameHead(mut credit, 13, h2.Frame(8, 0, active, 4))
+        h2.store(mut credit, 22, flow)
+        n = 26
+    }
+    now = sock.now()
+    return now < deadline && sock.send(fd, credit, 0, n, deadline - now) == n
+}
+
 fn exchangeBody(fd: u64, firstSent: u64, deadline: u64, body: u8[], count: u64, limit: u64,
                 headOnly: bool, mut fields: u8[], mut out: u8[]) -> Reply {
-    bad = Reply(0, 0, 0)
-    if firstSent > 16384 || count > body.len || (count != 0 && firstSent > count) { return bad }
+    reply = exchangeStream(fd, firstSent, deadline, body, count, limit, headOnly, mut fields,
+        mut out, fresh(), 0, noSink, 0, noSource)
+    return Reply(reply.status, reply.fieldBytes, reply.bodyBytes)
+}
+
+// A nonzero job receives the final status and fields, then each unpadded
+// DATA slice. Credit goes back to the peer only after the sink accepts it.
+// The caller marks EOF only after a successful return, including trailers.
+fn exchangeStream(fd: u64, firstSent: u64, deadline: u64, body: u8[], count: u64, limit: u64,
+                  headOnly: bool, mut fields: u8[], mut out: u8[], state: Connection,
+                  job: u64, emit: fn(u64, u64, u8[], u64, u64) -> bool,
+                  source: u64, read: fn(u64, u64, mut u8[], u64) -> bool) -> Exchange {
+    limits = array(1)
+    limits[0] = muxSlots
+    return exchangeLimited(fd, firstSent, deadline, body, count, limit, headOnly, mut fields, mut out,
+        state, job, emit, source, read, mut limits)
+}
+
+// Save the peer's stream cap too when a hosted sequential connection may
+// later be handed to the multiplexing owner.
+fn exchangeLimited(fd: u64, firstSent: u64, deadline: u64, body: u8[], count: u64, limit: u64,
+                  headOnly: bool, mut fields: u8[], mut out: u8[], state: Connection,
+                  job: u64, emit: fn(u64, u64, u8[], u64, u64) -> bool,
+                  source: u64, read: fn(u64, u64, mut u8[], u64) -> bool,
+                  mut limits: u64[]) -> Exchange {
+    bad = Exchange(0, 0, 0, 0, 0, 0, false, 0)
+    if limits.len == 0 || firstSent > 16384 || count > 1_073_741_824 || (source == 0 && count > body.len) ||
+        (count != 0 && firstSent > count) { return bad }
+    active = state.stream
+    if active % 2 == 0 || active > 2147483647 || state.initial > 2147483647 ||
+        state.window > 2147483647 || firstSent > state.window || firstSent > state.initial ||
+        state.owed > 65535 || limit > 1_073_741_824 { return bad }
     sent = firstSent
     payload = heap(16384)
-    credit = bytes(4)
     head = Head(0, 0)
     used = 0
     size = 0
     flow = 0
-    acked = false
-    initial = 65535
+    owed = state.owed
+    acked = state.acked
+    initial = state.initial
     stream = 0
-    connection = 65535 - sent
-    for sequence in 0..65536 {
+    connection = state.window - sent
+    reusable = active < 2147483647
+    // The final DATA frame of the previous stream needed no more credit.
+    // Replenish the connection before waiting if little room remains.
+    if owed >= 32768 {
+        if !grant(fd, deadline, active, owed, 0) { return bad }
+        owed = 0
+    }
+    // Keep the control-frame budget between progress on streamed bodies.
+    // A large transfer may need several window updates per DATA frame.
+    frames = 0
+    preface = active == 1
+    while frames < 65536 {
+        // A new connection can send one fragment before server SETTINGS.
+        // On a reused connection the peer owes us no opening frame, so
+        // spend available credit before blocking for a WINDOW_UPDATE.
+        priorSent = sent
+        priorSize = size
+        while sent < count && connection > 0 && initial + stream > sent && (!preface || sent == 0) &&
+            (sent == priorSent || sock.kWait(fd, 0, 0) != 1) {
+            take = count - sent
+            if take > payload.len { take = payload.len }
+            if take > connection { take = connection }
+            if take > initial + stream - sent { take = initial + stream - sent }
+            flags = 0
+            if sent + take == count { flags = 1 }
+            part = h2.Frame(0, flags, active, take)
+            if source != 0 {
+                if !read(source, sent, mut payload, take) ||
+                    !h2.sendUntil(fd, part, payload, 0, deadline) { return bad }
+            } else if !h2.sendUntil(fd, part, body, sent, deadline) { return bad }
+            sent = sent + take
+            connection = connection - take
+        }
         frame = h2.receiveUntil(fd, mut payload, deadline)
         kind = frame.kind
         id = frame.id
         n = frame.size
         last = (frame.flags & 1) != 0
-        if kind > 255 || (sequence == 0 && (kind != 4 || last)) { return bad }
+        if kind > 255 || (preface && (kind != 4 || last)) { return bad }
+        preface = false
         if kind == 4 {
             if id != 0 || n % 6 != 0 { return bad }
             if last {
@@ -155,25 +260,36 @@ fn exchangeBody(fd: u64, firstSent: u64, deadline: u64, body: u8[], count: u64, 
             } else {
                 initial = h2.settings(payload, n, initial)
                 if initial > 2147483647 || initial + stream > 2147483647 + sent { return bad }
+                for i in 0..n / 6 {
+                    if payload[i * 6] == 0 && payload[i * 6 + 1] == 3 {
+                        limits[0] = h2.word(payload, i * 6 + 2)
+                        if limits[0] == 0 { reusable = false }
+                    }
+                }
                 if !h2.sendUntil(fd, h2.Frame(4, 1, 0, 0), payload, 0, deadline) { return bad }
             }
         } else if kind == 6 {
             if id != 0 || n != 8 { return bad }
             if !last && !h2.sendUntil(fd, h2.Frame(6, 1, 0, 8), payload, 0, deadline) { return bad }
         } else if kind == 8 {
-            if id > 1 || n != 4 { return bad }
+            if id > active || (id != 0 && id % 2 == 0) || n != 4 { return bad }
             delta = h2.word(payload, 0) & 2147483647
             if delta == 0 { return bad }
             if id == 0 { connection = connection + delta }
-            else { stream = stream + delta }
+            else if id == active { stream = stream + delta }
             if connection > 2147483647 || initial + stream > 2147483647 + sent { return bad }
         } else if kind == 2 {
             if id == 0 || n != 5 || (h2.word(payload, 0) & 2147483647) == id { return bad }
         } else if kind == 7 {
-            if id != 0 || n < 8 || (h2.word(payload, 0) & 2147483647) == 0 ||
+            if id != 0 || n < 8 || (h2.word(payload, 0) & 2147483647) < active ||
                 h2.word(payload, 4) != 0 { return bad }
+            reusable = false
+        } else if kind == 3 {
+            // A late reset of an already completed stream cannot cancel
+            // the next response on the same connection.
+            if id >= active || id % 2 == 0 || n != 4 { return bad }
         } else if kind == 1 || kind == 0 {
-            if id != 1 { return bad }
+            if id != active { return bad }
             if kind == 1 && head.status != 0 {
                 // RFC 9113, 8.1. A second section ends the response.
                 if !last { return bad }
@@ -189,10 +305,14 @@ fn exchangeBody(fd: u64, firstSent: u64, deadline: u64, body: u8[], count: u64, 
                 if head.status < 200 {
                     if last { return bad }
                     head = Head(0, 0)
+                } else {
+                    if last && head.declared != ~0 && head.declared != 0 { return bad }
+                    if job != 0 && !emit(job, head.status, fields, 0, used) { return bad }
                 }
             } else {
                 flow = flow + n
-                if head.status == 0 || flow > 65535 { return bad }
+                owed = owed + n
+                if head.status == 0 || owed > 65535 || flow > 65535 { return bad }
                 first = 0
                 stop = n
                 if (frame.flags & 8) != 0 {
@@ -201,34 +321,30 @@ fn exchangeBody(fd: u64, firstSent: u64, deadline: u64, body: u8[], count: u64, 
                     stop = stop - payload[0]
                 }
                 total = size + stop - first
-                if total > out.len || total > limit || total > head.declared { return bad }
-                for j in first..stop {
-                    out[size] = payload[j]
-                    size = size + 1
+                if total > limit || total > head.declared ||
+                    (last && head.declared != ~0 && head.declared != total) { return bad }
+                if job == 0 {
+                    if total > out.len { return bad }
+                    for j in first..stop { out[size + j - first] = payload[j] }
+                } else if stop > first {
+                    if !emit(job, 0, payload, first, stop - first) { return bad }
                 }
-                if flow >= 32768 && !last {
-                    h2.store(mut credit, 0, flow)
-                    if !h2.sendUntil(fd, h2.Frame(8, 0, 0, 4), credit, 0, deadline) ||
-                        !h2.sendUntil(fd, h2.Frame(8, 0, 1, 4), credit, 0, deadline) { return bad }
+                size = total
+                if owed >= 32768 && !last {
+                    if !grant(fd, deadline, active, owed, flow) { return bad }
+                    owed = 0
                     flow = 0
                 }
             }
             if last {
                 if head.declared != ~0 && head.declared != size { return bad }
-                return Reply(head.status, used, size)
+                next = 0
+                if reusable && sent == count { next = active + 2 }
+                return Exchange(head.status, used, size, next, initial, connection, acked, owed)
             }
         } else if kind < 10 { return bad }
-        while sent < count && connection > 0 && initial + stream > sent {
-            take = count - sent
-            if take > 16384 { take = 16384 }
-            if take > connection { take = connection }
-            if take > initial + stream - sent { take = initial + stream - sent }
-            flags = 0
-            if sent + take == count { flags = 1 }
-            if !h2.sendUntil(fd, h2.Frame(0, flags, 1, take), body, sent, deadline) { return bad }
-            sent = sent + take
-            connection = connection - take
-        }
+        if (source != 0 && sent != priorSent) || (job != 0 && size != priorSize) { frames = 0 }
+        else { frames = frames + 1 }
     }
     return bad
 }
@@ -267,4 +383,576 @@ fn exchange(fd: u64, deadline: u64, encoded: u8[], n: u64, body: u8[], count: u6
         result = receive(fd, count, deadline, mut fields, mut out)
     }
     return result
+}
+
+// A lane lasts from acceptance to completion, including time queued for
+// SETTINGS_MAX_CONCURRENT_STREAMS. A lane can be reused with a new odd
+// stream ID as soon as its result has gone back to the caller.
+const muxSlots = 32
+const muxCapacity = 16_777_216
+const muxMessage = 16_793_600
+const muxWords = 15
+const laneOrder = 0
+const laneJob = 1
+const laneDeadline = 2
+const laneHeadOnly = 3
+const laneStreaming = 4
+const laneStream = 5
+const lanePrefix = 6
+const laneCount = 7
+const laneSent = 8
+const laneCredit = 9
+const laneStatus = 10
+const laneFields = 11
+const laneDeclared = 12
+const laneReceived = 13
+const laneOwed = 14
+
+// Per-connection state. A CONTINUATION chain excludes all other inbound
+// frames until END_HEADERS, so one field-block scratch buffer suffices.
+const muxNextID = 0
+const muxInitial = 1
+const muxWindow = 2
+const muxOwed = 3
+const muxLimit = 4
+const muxStarted = 5
+const muxAcked = 6
+const muxLastID = 7
+const muxCursor = 8
+const muxQueued = 9
+const muxContinuation = 10
+const muxParts = 11
+const muxLength = 12
+const muxFinal = 13
+const muxWritten = 14
+
+fn muxClear(mut lanes: u64[], at: u64) {
+    for k in 0..muxWords { lanes[at + k] = 0 }
+}
+
+// Output consists of at most one scheduled request frame, followed by
+// control frames. Keep partial writes across polls, including cancellation
+// of a lane after part of its request frame has already hit the wire.
+fn muxControl(mut state: u64[], mut wire: u8[], kind: u64, stream: u64, value: u64) -> bool {
+    at = state[muxQueued]
+    if at + 13 > wire.len { return false }
+    h2.frameHead(mut wire, at, h2.Frame(kind, 0, stream, 4))
+    h2.store(mut wire, at + 9, value)
+    state[muxQueued] = at + 13
+    return true
+}
+
+// Only the first frame in the queue can be a request. Once any byte of
+// its header has been written, the peer needs the rest of that frame.
+fn muxUnsent(state: u64[], wire: u8[], stream: u64) -> bool {
+    return state[muxQueued] >= 9 && state[muxWritten] == 0 &&
+        wire[3] <= 1 && h2.word(wire, 5) == stream
+}
+
+fn muxAbort(mut state: u64[], mut wire: u8[], stream: u64, reset: u64) -> bool {
+    if stream == 0 { return true }
+    if muxUnsent(state, wire, stream) {
+        headers = wire[3] == 1
+        n = h2.word(wire, 0) >> 8
+        tail = state[muxQueued] - 9 - n
+        if !linuxsys.moveWithin(mut wire, 0, 9 + n, tail) { return false }
+        state[muxQueued] = tail
+        // The peer never saw these HEADERS. Skip the allocated odd ID
+        // without resetting an idle stream. For DATA, return the credit
+        // reserved at scheduling time and keep any queued control frames.
+        if headers { return true }
+        if state[muxWindow] + n > 2147483647 { return false }
+        state[muxWindow] = state[muxWindow] + n
+    }
+    return reset == 0 || muxControl(mut state, mut wire, 3, stream, reset)
+}
+
+fn muxReport(owner: u64, event: fn(u64, u64, u8[], u8[], mut u8[], mut u64[]) -> u64,
+    action: u64, lanes: u64[], at: u64, data: u8[], start: u64, count: u64, fields: u8[]) -> bool {
+    info = array(9)
+    info[1] = lanes[at + laneFields]
+    info[2] = count
+    info[3] = lanes[at + laneDeadline]
+    info[4] = lanes[at + laneJob]
+    info[5] = lanes[at + laneHeadOnly]
+    info[6] = lanes[at + laneStreaming]
+    info[7] = start
+    info[8] = lanes[at + laneStatus]
+    unused = bytes(1)
+    return event(owner, action, data, fields, mut unused, mut info) == action
+}
+
+fn muxFail(owner: u64, event: fn(u64, u64, u8[], u8[], mut u8[], mut u64[]) -> u64,
+    mut lanes: u64[], at: u64, mut state: u64[], mut wire: u8[], reset: u64) -> bool {
+    id = lanes[at + laneStream]
+    if !muxAbort(mut state, mut wire, id, reset) { return false }
+    empty = bytes(1)
+    if !muxReport(owner, event, 3, lanes, at, empty, 0, 0, empty) { return false }
+    muxClear(mut lanes, at)
+    return true
+}
+
+// Open waiting streams in submission order. Send a single DATA fragment
+// per turn, rotating among streams that have both kinds of send credit.
+fn muxSchedule(mut state: u64[], mut lanes: u64[], requests: u8[], mut wire: u8[]) -> bool {
+    opened = 0
+    waiting = lanes.len
+    for i in 0..muxSlots {
+        at = i * muxWords
+        if lanes[at + laneStream] != 0 { opened = opened + 1 }
+        else if lanes[at + laneOrder] != 0 &&
+            (waiting == lanes.len || lanes[at + laneOrder] < lanes[waiting + laneOrder]) { waiting = at }
+    }
+    if state[muxQueued] == 0 && waiting != lanes.len && opened < state[muxLimit] &&
+        state[muxLastID] == ~0 && state[muxNextID] <= 2147483647 {
+        n = lanes[waiting + lanePrefix]
+        flags = 4
+        if lanes[waiting + laneCount] == 0 { flags = 5 }
+        stream = state[muxNextID]
+        h2.frameHead(mut wire, 0, h2.Frame(1, flags, stream, n))
+        if !linuxsys.copy(mut wire, 9, requests, waiting / muxWords * muxMessage, n) { return false }
+        state[muxQueued] = 9 + n
+        state[muxNextID] = stream + 2
+        lanes[waiting + laneStream] = stream
+        opened = opened + 1
+    }
+    // When the last DATA of a previous exchange used the remaining credit,
+    // replenish it alongside the next request.
+    if opened != 0 && state[muxOwed] >= 32768 {
+        grantBytes = state[muxOwed]
+        if !muxControl(mut state, mut wire, 8, 0, grantBytes) { return false }
+        state[muxOwed] = 0
+    }
+    if state[muxQueued] != 0 || state[muxWindow] == 0 { return true }
+    for i in 0..muxSlots {
+        index = (state[muxCursor] + i) % muxSlots
+        at = index * muxWords
+        sent = lanes[at + laneSent]
+        count = lanes[at + laneCount]
+        available = state[muxInitial] + lanes[at + laneCredit]
+        if lanes[at + laneStream] == 0 || sent == count || sent >= available ||
+            (state[muxStarted] == 0 && sent != 0) { continue }
+        n = count - sent
+        if n > 16384 { n = 16384 }
+        if n > state[muxWindow] { n = state[muxWindow] }
+        if n > available - sent { n = available - sent }
+        flags = 0
+        if sent + n == count { flags = 1 }
+        h2.frameHead(mut wire, 0, h2.Frame(0, flags, lanes[at + laneStream], n))
+        start = index * muxMessage + lanes[at + lanePrefix] + sent
+        if !linuxsys.copy(mut wire, 9, requests, start, n) { return false }
+        state[muxQueued] = 9 + n
+        state[muxWindow] = state[muxWindow] - n
+        lanes[at + laneSent] = sent + n
+        state[muxCursor] = (index + 1) % muxSlots
+        return true
+    }
+    return true
+}
+
+fn muxSettings(mut state: u64[], lanes: u64[], payload: u8[], size: u64) -> bool {
+    if size % 6 != 0 || h2.settings(payload, size, state[muxInitial]) > 2147483647 { return false }
+    if state[muxStarted] == 0 {
+        state[muxStarted] = 1
+        state[muxLimit] = muxSlots
+    }
+    for i in 0..size / 6 {
+        key = (payload[i * 6] << 8) | payload[i * 6 + 1]
+        value = h2.word(payload, i * 6 + 2)
+        if key == 3 { state[muxLimit] = value }
+        if key == 4 {
+            for j in 0..muxSlots {
+                at = j * muxWords
+                if value + lanes[at + laneCredit] > 2147483647 + lanes[at + laneSent] { return false }
+            }
+            // A reduction can temporarily leave a negative window. Store
+            // granted and consumed credit separately until it recovers.
+            state[muxInitial] = value
+        }
+    }
+    return true
+}
+
+// A return value of zero is a malformed frame or compression error.
+// One means another CONTINUATION is needed. A complete block returns
+// its decoded length plus two, including the valid empty trailer case.
+fn muxHeaders(frame: h2.Frame, payload: u8[], mut state: u64[], mut block: u8[], mut fields: u8[]) -> u64 {
+    start = 0
+    stop = frame.size
+    if frame.kind == 1 {
+        state[muxContinuation] = frame.id
+        state[muxParts] = 0
+        state[muxLength] = 0
+        state[muxFinal] = frame.flags & 1
+        if (frame.flags & 8) != 0 {
+            if stop == 0 || payload[0] >= stop { return 0 }
+            start = 1
+            stop = stop - payload[0]
+        }
+        if (frame.flags & 32) != 0 {
+            if stop - start < 5 || (h2.word(payload, start) & 2147483647) == frame.id { return 0 }
+            start = start + 5
+        }
+    }
+    state[muxParts] = state[muxParts] + 1
+    if state[muxParts] > 64 || !linuxsys.copy(mut block, state[muxLength], payload, start, stop - start) { return 0 }
+    state[muxLength] = state[muxLength] + stop - start
+    if (frame.flags & 4) == 0 { return 1 }
+    state[muxContinuation] = 0
+    n = state[muxLength]
+    if n == 0 { return 2 }
+    decoded = hpack.decode(block, n, mut fields)
+    if decoded == 0 { return 0 }
+    return decoded + 2
+}
+
+fn muxConnectionFrame(frame: h2.Frame, payload: u8[], mut state: u64[], lanes: u64[], mut wire: u8[]) -> bool {
+    id = frame.id
+    n = frame.size
+    kind = frame.kind
+    if kind == 2 { return id != 0 && n == 5 && (h2.word(payload, 0) & 2147483647) != id }
+    if kind >= 10 { return true }
+    if id != 0 { return false }
+    if kind == 7 {
+        if n < 8 { return false }
+        last = h2.word(payload, 0) & 2147483647
+        if last > state[muxLastID] || h2.word(payload, 4) != 0 { return false }
+        state[muxLastID] = last
+        return true
+    }
+    if kind == 8 {
+        if n != 4 { return false }
+        delta = h2.word(payload, 0) & 2147483647
+        if delta == 0 || state[muxWindow] + delta > 2147483647 { return false }
+        state[muxWindow] = state[muxWindow] + delta
+        return true
+    }
+    if kind != 4 && kind != 6 { return false }
+    if kind == 6 && n != 8 { return false }
+    if (frame.flags & 1) != 0 {
+        if kind == 4 {
+            if n != 0 || state[muxAcked] != 0 { return false }
+            state[muxAcked] = 1
+        }
+        return true
+    }
+    ackSize = 8
+    if kind == 4 {
+        if !muxSettings(mut state, lanes, payload, n) { return false }
+        ackSize = 0
+    }
+    offset = state[muxQueued]
+    if offset + 9 + ackSize > wire.len { return false }
+    h2.frameHead(mut wire, offset, h2.Frame(kind, 1, 0, ackSize))
+    if !linuxsys.copy(mut wire, offset + 9, payload, 0, ackSize) { return false }
+    state[muxQueued] = offset + 9 + ackSize
+    return true
+}
+
+fn muxFrame(frame: h2.Frame, payload: u8[], mut state: u64[], mut lanes: u64[], mut wire: u8[],
+    mut block: u8[], mut fields: u8[], mut sections: u8[], mut bodies: u8[], owner: u64,
+    event: fn(u64, u64, u8[], u8[], mut u8[], mut u64[]) -> u64) -> bool {
+    id = frame.id
+    kind = frame.kind
+    n = frame.size
+    last = (frame.flags & 1) != 0
+    if state[muxStarted] == 0 && (kind != 4 || last) { return false }
+    if state[muxContinuation] != 0 {
+        if kind != 9 || id != state[muxContinuation] { return false }
+    } else if kind == 9 { return false }
+    if id == 0 || kind == 2 || kind == 4 || kind == 6 || kind == 7 || kind >= 10 {
+        return muxConnectionFrame(frame, payload, mut state, lanes, mut wire)
+    }
+    if id % 2 == 0 || id >= state[muxNextID] || kind == 5 { return false }
+    at = lanes.len
+    for i in 0..muxSlots {
+        if lanes[i * muxWords + laneStream] == id { at = i * muxWords }
+    }
+    // A reset or credit grant for an older stream must never reach the
+    // new job occupying its slot. Late DATA still consumes connection credit.
+    if kind == 3 {
+        if n != 4 { return false }
+        return at == lanes.len || muxFail(owner, event, mut lanes, at, mut state, mut wire, 0)
+    }
+    if kind == 8 {
+        if n != 4 { return false }
+        if at == lanes.len { return true }
+        delta = h2.word(payload, 0) & 2147483647
+        if delta == 0 { return muxFail(owner, event, mut lanes, at, mut state, mut wire, 1) }
+        credit = lanes[at + laneCredit] + delta
+        if state[muxInitial] + credit > 2147483647 + lanes[at + laneSent] {
+            return muxFail(owner, event, mut lanes, at, mut state, mut wire, 3)
+        }
+        lanes[at + laneCredit] = credit
+        return true
+    }
+    decoded = 0
+    if kind == 0 {
+        state[muxOwed] = state[muxOwed] + n
+        if state[muxOwed] > 65535 { return false }
+    } else {
+        decoded = muxHeaders(frame, payload, mut state, mut block, mut fields)
+        if decoded == 0 { return false }
+        if decoded == 1 { return true }
+        last = state[muxFinal] == 1
+    }
+    if at == lanes.len { return true }
+    if sock.now() >= lanes[at + laneDeadline] {
+        return muxFail(owner, event, mut lanes, at, mut state, mut wire, 8)
+    }
+    streaming = lanes[at + laneStreaming] != 0
+    limit = muxCapacity
+    if streaming { limit = 1_073_741_824 }
+    sectionAt = at / muxWords * 8192
+    bodyAt = at / muxWords * muxCapacity
+    if kind != 0 {
+        used = decoded - 2
+        if lanes[at + laneStatus] != 0 {
+            if !last || !trailers(fields, used) {
+                return muxFail(owner, event, mut lanes, at, mut state, mut wire, 1)
+            }
+        } else {
+            head = responseWithin(fields, used, limit, lanes[at + laneHeadOnly] != 0)
+            if head.status == 0 || (last && (head.status < 200 || (head.declared != ~0 && head.declared != 0))) {
+                return muxFail(owner, event, mut lanes, at, mut state, mut wire, 1)
+            }
+            if head.status < 200 { return true }
+            lanes[at + laneStatus] = head.status
+            lanes[at + laneDeclared] = head.declared
+            lanes[at + laneFields] = used
+            if streaming {
+                if !muxReport(owner, event, 4, lanes, at, payload, 0, 0, fields) { return false }
+            } else if !linuxsys.copy(mut sections, sectionAt, fields, 0, used) { return false }
+        }
+    } else {
+        start = 0
+        stop = n
+        if (frame.flags & 8) != 0 {
+            if n == 0 || payload[0] >= n { return false }
+            start = 1
+            stop = stop - payload[0]
+        }
+        flow = lanes[at + laneOwed] + n
+        if flow > 65535 { return muxFail(owner, event, mut lanes, at, mut state, mut wire, 3) }
+        size = lanes[at + laneReceived]
+        total = size + stop - start
+        expected = lanes[at + laneDeclared]
+        if lanes[at + laneStatus] == 0 || total > limit || total > expected ||
+            (last && expected != ~0 && total != expected) {
+            return muxFail(owner, event, mut lanes, at, mut state, mut wire, 1)
+        }
+        if streaming {
+            if stop > start && !muxReport(owner, event, 5, lanes, at, payload, start, stop - start, fields) {
+                return false
+            }
+        } else if !linuxsys.copy(mut bodies, bodyAt + size, payload, start, stop - start) { return false }
+        lanes[at + laneReceived] = total
+        if flow >= 32768 && !last {
+            if !muxControl(mut state, mut wire, 8, id, flow) { return false }
+            flow = 0
+        }
+        lanes[at + laneOwed] = flow
+    }
+    if !last { return true }
+    size = lanes[at + laneReceived]
+    if lanes[at + laneDeclared] != ~0 && lanes[at + laneDeclared] != size {
+        return muxFail(owner, event, mut lanes, at, mut state, mut wire, 1)
+    }
+    // An early final response can precede the end of our upload. Finish
+    // the local half with CANCEL and let unrelated streams keep going.
+    if lanes[at + laneSent] != lanes[at + laneCount] || muxUnsent(state, wire, id) {
+        if !muxAbort(mut state, mut wire, id, 8) { return false }
+    }
+    if streaming {
+        if !muxReport(owner, event, 6, lanes, at, payload, 0, 0, fields) { return false }
+    } else if !muxReport(owner, event, 1, lanes, at, view(bodies, bodyAt, size), 0, size,
+        view(sections, sectionAt, lanes[at + laneFields])) { return false }
+    muxClear(mut lanes, at)
+    return true
+}
+
+fn muxCommand(n: u64, info: u64[], request: u8[], mut requests: u8[], mut lanes: u64[],
+    order: u64, mut state: u64[], mut wire: u8[]) -> bool {
+    slot = lanes.len
+    for i in 0..muxSlots {
+        at = i * muxWords
+        if lanes[at + laneOrder] == 0 {
+            if slot == lanes.len { slot = at }
+        } else if lanes[at + laneJob] == info[4] {
+            if n != ~2 { return false }
+            stream = lanes[at + laneStream]
+            if !muxAbort(mut state, mut wire, stream, 8) { return false }
+            muxClear(mut lanes, at)
+            return true
+        }
+    }
+    // A cancellation can cross a completed response in the other direction.
+    if n == ~2 { return true }
+    if slot == lanes.len || n > muxMessage || info[0] == 0 || info[0] > 16384 ||
+        n < info[0] || n - info[0] > muxCapacity { return false }
+    if !linuxsys.copy(mut requests, slot / muxWords * muxMessage, request, 0, n) { return false }
+    lanes[slot + laneOrder] = order
+    lanes[slot + laneJob] = info[4]
+    lanes[slot + laneDeadline] = info[3]
+    lanes[slot + laneHeadOnly] = info[5]
+    lanes[slot + laneStreaming] = info[6]
+    lanes[slot + lanePrefix] = info[0]
+    lanes[slot + laneCount] = n - info[0]
+    return true
+}
+
+// The owner has sent the preface and SETTINGS, or promoted a sequential
+// channel after a complete response. Event 2 submits a header block and
+// body, cancels a token (~2), would block (~1), fails (~0), or drains (0).
+// The IPC reader owns request and info across partial reads. Reports are
+// either buffered (1), failed (3), or streamed (4 fields, 5 data, 6 end).
+fn multiplex(fd: u64, owner: u64, initial: Connection, maxStreams: u64,
+    event: fn(u64, u64, u8[], u8[], mut u8[], mut u64[]) -> u64,
+    poll: fn(u64, u64, u64) -> u64) -> bool {
+    if initial.stream % 2 == 0 || initial.stream > 2147483647 || initial.initial > 2147483647 ||
+        initial.window > 2147483647 || initial.owed > 65535 { return false }
+    state = array(15)
+    state[muxNextID] = initial.stream
+    state[muxInitial] = initial.initial
+    state[muxWindow] = initial.window
+    state[muxOwed] = initial.owed
+    state[muxLastID] = ~0
+    // Allow one optimistic stream until the peer advertises its limit.
+    state[muxLimit] = 1
+    if initial.stream != 1 {
+        state[muxStarted] = 1
+        state[muxLimit] = maxStreams
+    }
+    if initial.acked { state[muxAcked] = 1 }
+    lanes = array(muxWords * muxSlots)
+    // Zero-filled mappings only touch the pages used by each job. Streaming
+    // responses go directly to the host without entering the body buffer.
+    requests = heap(muxMessage * muxSlots)
+    bodies = heap(muxCapacity * muxSlots)
+    sections = heap(8192 * muxSlots)
+    request = heap(muxMessage)
+    info = array(9)
+    empty = bytes(1)
+    head = bytes(9)
+    payload = heap(16384)
+    block = heap(16384)
+    fields = heap(8192)
+    wire = heap(65536)
+    header = 0
+    received = 0
+    order = 0
+    draining = false
+    idle = 0
+    frames = 0
+    ready = 1
+    while true {
+        progress = false
+        // Never block on a partial header, payload or CONTINUATION. Both
+        // directions and every stream's timeout remain live between reads.
+        if (ready & 2) != 0 {
+            if header < 9 {
+                got = sock.kRead(fd, mut head, header, 9 - header)
+                if got != ~1 {
+                    if got == 0 || got > 9 - header { return false }
+                    header = header + got
+                    progress = true
+                }
+            }
+            if header == 9 {
+                size = h2.word(head, 0) >> 8
+                if size > payload.len { return false }
+                if received < size {
+                    got = sock.kRead(fd, mut payload, received, size - received)
+                    if got != ~1 {
+                        if got == 0 || got > size - received { return false }
+                        received = received + got
+                        progress = true
+                    }
+                }
+                if received == size {
+                    frame = h2.Frame(head[3], head[4], h2.word(head, 5) & 2147483647, size)
+                    if !muxFrame(frame, payload, mut state, mut lanes, mut wire, mut block,
+                        mut fields, mut sections, mut bodies, owner, event) { return false }
+                    header = 0
+                    received = 0
+                    frames = frames + 1
+                    if frame.kind == 0 && frame.size != 0 { frames = 0 }
+                    if frames >= 65536 { return false }
+                }
+            }
+        }
+        retiring = state[muxLastID] != ~0 || state[muxNextID] > 2147483647
+        // A retiring connection may still have live streams to cancel.
+        // Keep accepting commands for them and reject new tokens below.
+        // Once the last permitted lane finishes, never ACK an idle probe.
+        if retiring {
+            active = false
+            for i in 0..muxSlots {
+                stream = lanes[i * muxWords + laneStream]
+                if stream != 0 && stream <= state[muxLastID] { active = true }
+            }
+            if !active { draining = true }
+        }
+        if !draining && (ready & 1) != 0 {
+            n = event(owner, 2, empty, empty, mut request, mut info)
+            if n == ~0 { return false }
+            if n == 0 { draining = true }
+            else if n != ~1 {
+                order = order + 1
+                if !muxCommand(n, info, request, mut requests, mut lanes, order, mut state, mut wire) { return false }
+                frames = 0
+                progress = true
+            }
+        }
+        now = sock.now()
+        until = ~0
+        for i in 0..muxSlots {
+            at = i * muxWords
+            if lanes[at + laneOrder] == 0 { continue }
+            id = lanes[at + laneStream]
+            deadline = lanes[at + laneDeadline]
+            if id > state[muxLastID] || (id == 0 && retiring) {
+                if !muxFail(owner, event, mut lanes, at, mut state, mut wire, 0) { return false }
+            } else if deadline <= now {
+                if !muxFail(owner, event, mut lanes, at, mut state, mut wire, 8) { return false }
+            } else if deadline < until { until = deadline }
+        }
+        if until == ~0 {
+            if draining || retiring || state[muxLimit] == 0 {
+                // No live jobs remain. Give an already started frame and
+                // any final control records a bounded chance to finish.
+                pending = state[muxQueued] - state[muxWritten]
+                return pending == 0 || sock.send(fd, wire, state[muxWritten], pending, 100) == pending
+            }
+            if idle == 0 { idle = now + 30000 }
+            if now >= idle { return true }
+            until = idle
+        } else { idle = 0 }
+        if !muxSchedule(mut state, mut lanes, requests, mut wire) { return false }
+        if state[muxQueued] != 0 {
+            pending = state[muxQueued] - state[muxWritten]
+            sent = sock.kWrite(fd, wire, state[muxWritten], pending)
+            if sent != ~1 {
+                if sent == 0 || sent > pending { return false }
+                state[muxWritten] = state[muxWritten] + sent
+                if state[muxWritten] == state[muxQueued] {
+                    state[muxQueued] = 0
+                    state[muxWritten] = 0
+                }
+                progress = true
+            }
+        }
+        now = sock.now()
+        ms = 0
+        if !progress && now < until { ms = until - now }
+        if ms > 5000 { ms = 5000 }
+        // The shared poll callback waits for input. A stalled outbound
+        // frame needs a bounded retry even if neither reader is ready.
+        if state[muxQueued] != 0 && ms > 5 { ms = 5 }
+        if draining {
+            ready = 0
+            if sock.kWait(fd, 0, ms) == 1 { ready = 2 }
+        } else { ready = poll(owner, fd, ms) }
+    }
+    return false
 }

@@ -480,15 +480,17 @@ fn addEntry(mut table: u8[], input: u8[], pos: u64, n: u64, mut commands: u8[], 
     return end
 }
 
-// One-pass encoder. At most one new entry per stream keeps the encoder
-// stream below 4096 bytes. n and stream here refer to
+// One-pass encoder. At most 16 insertions per connection keep the encoder
+// stream below 4096 bytes. Later streams may still reuse those entries.
+// Fall back to static fields while all feedback slots are occupied.
+// n and stream here refer to
 // flattened bytes and request ordinal (the QUIC ID divided by four).
 // QStep.next counts encoder-stream bytes, QStep.out the field section.
 fn encodeSection(mut table: u8[], stream: u64, input: u8[], n: u64, mut output: u8[],
     mut commands: u8[], budget: u64) -> QStep {
     bad = QStep(0, 0)
-    if n > input.len || output.len < 2 || stream >= 16 { return bad }
-    dynamic = table.len >= qtable.size() && qtable.maximum(table) >= 33
+    if n > input.len || output.len < 2 || stream >= (1 << 30) { return bad }
+    dynamic = table.len >= qtable.size() && qtable.maximum(table) >= 33 && qtable.reference(table, stream) < 16
     allow = dynamic && qtable.canBlock(table)
     base = 0
     if dynamic {
@@ -529,7 +531,7 @@ fn encodeSection(mut table: u8[], stream: u64, input: u8[], n: u64, mut output: 
         if dynamic && exact == 99 && reusable(input, first, size) {
             width = size + 3 + count
             ref = qtable.matchField(table, input, pos, width)
-            if ref == 0 && written == 0 && budget > 0 {
+            if ref == 0 && written == 0 && budget > 0 && base < 16 {
                 written = addEntry(mut table, input, pos, width, mut commands, budget)
                 if written != 0 { ref = qtable.count(table) }
             }

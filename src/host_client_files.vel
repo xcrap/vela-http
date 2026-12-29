@@ -10,13 +10,51 @@ fn hcBoundary() -> Result {
     return bytesText(out)
 }
 
-// The span table is validated by checkParts before any files are opened.
-// Build the wire entity once so redirects and retries see the same bytes.
-fn hcMultipart(parts: string, spans: u64[], boundary: string) -> Result<Blob> {
+// Each kind 9 slot is one wire part, linked to the job before opening
+// anything. hcDispose can therefore unwind even a partially built entity.
+// Words 0 and 1 hold the next part and descriptor + 1, 2..5 are the four
+// absolute offsets delimiting prefix, content and suffix. Blobs 0..2
+// retain those bytes, except file content is represented by a file stamp.
+fn hcUploadPart(id: u64, previous: u64, prefix: string, value: string, suffix: string,
+    isFile: bool) -> Result<u64> {
+    part = slotNew(9)
+    if part == 0 { return failure("too many HTTP upload parts") }
+    if previous == 0 { slotSet(id, 46, part) }
+    else { slotSet(previous, 0, part) }
+    size = value.len
+    if isFile {
+        fd = linuxsys.osOpen(value, 0)
+        if fd > 2147483647 { return failure("cannot open HTTP input file") }
+        slotSet(part, 1, fd + 1)
+        info = bytes(64)
+        if linuxsys.osFileInfo(fd, mut info) != 0 || (sock.unpack(info, 16) & 61440) != 32768 ||
+            sock.unpack(info, 0) > 1_073_741_824 {
+            return failure("expected a regular HTTP input file up to 1 GiB")
+        }
+        size = sock.unpack(info, 0)
+        slotSave(part, 1, info)
+    } else { slotShare(part, 1, textBytes(value)?) }
+    start = slotGet(id, 47)
+    body = start + prefix.len
+    end = body + size + suffix.len
+    if end > 1_073_741_824 { return failure("HTTP upload exceeds 1 GiB") }
+    slotSet(part, 2, start)
+    slotSet(part, 3, body)
+    slotSet(part, 4, body + size)
+    slotSet(part, 5, end)
+    slotShare(part, 0, textBytes(prefix)?)
+    slotShare(part, 2, textBytes(suffix)?)
+    slotSet(id, 47, end)
+    return success(part)
+}
+
+// checkParts validated every descriptor before any files were opened.
+// Keep the boundary and the original files unchanged across retries.
+fn hcMultipart(id: u64, parts: string, spans: u64[], boundary: string) -> Result {
     if spans.len == 0 || spans[0] == 0 || spans[0] > 64 || spans.len < 1 + spans[0] * 4 {
         return failure("invalid HTTP multipart description")
     }
-    body = byteVector(parts.len)
+    previous = 0
     start = 0
     for i in 0..spans[0] {
         at = 1 + i * 4
@@ -25,26 +63,17 @@ fn hcMultipart(parts: string, spans: u64[], boundary: string) -> Result<Blob> {
         value = slice(parts, spans[at + 2], spans[at + 3])?
         start = spans[at + 3]
         prefix = "--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + name + "\""
-        content = textBytes(value)?
         if media != "" {
             first = value.len
             while first > 0 && value[first - 1] != '/' { first = first - 1 }
             filename = slice(value, first, value.len)?
             prefix = prefix + "; filename=\"" + filename + "\"\r\nContent-Type: " + media
-            content = readPath(value, 1_073_741_824)?
         }
-        prefix = prefix + "\r\n\r\n"
         suffix = "\r\n"
         if i + 1 == spans[0] { suffix = suffix + "--" + boundary + "--\r\n" }
-        size = body.len + prefix.len + content.len + suffix.len
-        if size > 1_073_741_824 { return failure("HTTP upload exceeds 1 GiB") }
-        push(mut body, prefix)
-        for j in 0..content.len { push(mut body, content[j]) }
-        push(mut body, suffix)
+        previous = hcUploadPart(id, previous, prefix + "\r\n\r\n", value, suffix, media != "")?
     }
-    out = heap(body.len)
-    for i in 0..body.len { out[i] = body[i] }
-    return success(freeze(out))
+    return success("")
 }
 
 // osOpen never follows a symlink and accepts only regular files. Retain the
@@ -62,7 +91,104 @@ fn hcDestination(path: string) -> Result<Blob> {
     return success(freeze(info))
 }
 
-// Only wait may publish. Poll and cancel leave the original path untouched.
+// A download owns an exclusive temporary file. Only wait can publish it.
+// The parent writes the bytes, so killing a producer never loses the path.
+fn hcDownloadDiscard(id: u64) {
+    saved = slotGet(id, 44)
+    if saved != 0 { sock.close(saved - 1) }
+    slotSet(id, 44, 0)
+    temporary = slotText(id, 13)
+    if temporary != "" && slotGet(id, 26) == linuxsys.osPid() { linuxsys.osUnlink(temporary) }
+    slotPut(id, 13, "")
+    slotSet(id, 45, 0)
+    slotSet(id, 42, 0)
+}
+
+fn hcPrefixSize(id: u64) -> u64 {
+    stamp = slotBlob(id, 15)
+    if stamp.len < 8 { return 0 }
+    return sock.unpack(stamp, 0)
+}
+
+fn hcAppendFile(fd: u64, data: u8[], count: u64) -> Result {
+    at = 0
+    while at < count {
+        n = linuxsys.osFileWrite(fd, data, at, count - at)
+        if n != 0 - 4 {
+            if n == 0 || n > count - at { return failure("HTTP download write failed") }
+            at = at + n
+        }
+    }
+    return success("")
+}
+
+fn hcCopyPrefix(id: u64, source: u64, dest: u64) -> Result {
+    info = bytes(64)
+    if linuxsys.osFileInfo(source, mut info) != 0 || freeze(info) != slotBlob(id, 15) {
+        return failure("HTTP download prefix changed")
+    }
+    block = heap(65536)
+    length = hcPrefixSize(id)
+    at = 0
+    while at < length {
+        count = length - at
+        if count > block.len { count = block.len }
+        n = linuxsys.osFileRead(source, at, mut block, count)
+        if n != 0 - 4 {
+            if n == 0 || n > count { return failure("HTTP download prefix changed") }
+            hcAppendFile(dest, block, n)?
+            at = at + n
+        }
+    }
+    return success("")
+}
+
+fn hcDownloadStart(id: u64, head: HcHead) -> Result {
+    if head.status >= 300 { return success("") }
+    coding = listField(head.fields, "content-encoding")?
+    ranged = findHeader(slotText(id, 2), "range")
+    if coding != "" && !fieldEquals(coding, "identity") && !ranged.ok && slotText(id, 8) == "" {
+        if !fieldEquals(coding, "gzip") { return failure("unsupported HTTP content coding") }
+        slotSet(id, 45, 1)
+    }
+    path = slotText(id, 9)
+    temporary = hcTemporary(path)?
+    fd = linuxsys.osOpen(temporary, 3)
+    if fd > 2147483647 { return failure("cannot create HTTP download") }
+    slotPut(id, 13, temporary)
+    slotSet(id, 44, fd + 1)
+    if head.status == 206 && slotText(id, 8) != "" {
+        source = linuxsys.osOpen(path, 0)
+        if source > 2147483647 { return failure("HTTP download prefix changed") }
+        copied = hcCopyPrefix(id, source, fd)
+        sock.close(source)
+        return copied
+    }
+    return success("")
+}
+
+fn hcDownloadEnd(id: u64, origin: HostURL) -> Result {
+    raw = slotText(id, 11)
+    status = statusCode(raw)
+    if status >= 300 {
+        head = HcHead(status, slotGet(id, 1), hcLines(responseHeaders(raw)), 2, 0, 0, 0)
+        action = hcNext(id, head, origin)?
+        if action != 0 {
+            slotSet(id, 42, 0)
+            return success("")
+        }
+    } else {
+        if status == 206 && slotText(id, 8) != "" &&
+            hcPrefixSize(id) + slotGet(id, 42) != slotGet(id, 14) {
+            return failure("incomplete HTTP resume range")
+        }
+        sock.close(slotGet(id, 44) - 1)
+        slotSet(id, 44, 0)
+    }
+    slotSet(id, 10, 3)
+    return success("")
+}
+
 fn hcPublish(id: u64) -> Result {
     status = statusCode(slotText(id, 11))
     if status < 200 || status >= 300 { return success("") }
@@ -70,18 +196,111 @@ fn hcPublish(id: u64) -> Result {
     before = slotBlob(id, 15)
     after = hcDestination(path)?
     if before != after { return failure("HTTP download destination changed") }
-    body = slotBlob(id, 12)
-    if slotText(id, 8) != "" {
-        prefix = slotBlob(id, 13)
-        current = readPath(path, 1_073_741_823)?
-        if prefix != current { return failure("HTTP download prefix changed") }
-        if status == 206 {
-            if prefix.len + body.len != slotGet(id, 14) { return failure("incomplete HTTP resume range") }
-            full = heap(prefix.len + body.len)
-            copyBytes(mut full, 0, prefix, 0, prefix.len)
-            copyBytes(mut full, prefix.len, body, 0, body.len)
-            return atomicWrite(path, full)
-        }
+    temporary = slotText(id, 13)
+    if temporary == "" || slotGet(id, 26) != linuxsys.osPid() { return failure("invalid HTTP download") }
+    if slotGet(id, 45) != 0 && slotGet(id, 42) != 0 {
+        // Preserve the bounded gzip decoder for encoded file responses.
+        encoded = readPath(temporary, 16_777_216)?
+        decoded = heap(16_777_216)
+        n = inflate.decode(encoded, encoded.len, mut decoded)
+        if n > decoded.len { return failure("invalid or oversized gzip response") }
+        result = snapshot(decoded, 0, n)?
+        return atomicWrite(path, result)
     }
-    return atomicWrite(path, body)
+    if linuxsys.osRename(temporary, path) != 0 { return failure("HTTP download publication failed") }
+    slotPut(id, 13, "")
+    return success("")
+}
+
+fn hcUploadOpen(id: u64, body: string, spans: u64[], boundary: string) -> Result {
+    if boundary != "" { return hcMultipart(id, body, spans, boundary) }
+    hcUploadPart(id, 0, "", body, "", true)?
+    return success("")
+}
+
+fn hcUploadClose(id: u64) {
+    part = slotGet(id, 46)
+    slotSet(id, 46, 0)
+    slotSet(id, 47, 0)
+    while part != 0 {
+        next = slotGet(part, 0)
+        saved = slotGet(part, 1)
+        if saved != 0 { sock.close(saved - 1) }
+        slotFree(part)
+        part = next
+    }
+}
+
+// Check every opened file, including empty parts and files whose bytes were
+// already sent, so a replay cannot silently change the request.
+fn hcUploadValid(id: u64) -> bool {
+    part = slotGet(id, 46)
+    info = bytes(64)
+    while part != 0 {
+        saved = slotGet(part, 1)
+        if saved != 0 {
+            if linuxsys.osFileInfo(saved - 1, mut info) != 0 || freeze(info) != slotBlob(part, 1) {
+                return false
+            }
+        }
+        part = slotGet(part, 0)
+    }
+    return true
+}
+
+fn hcUploadSlice(part: u64, field: u64, first: u64, mut data: u8[], at: u64, n: u64) -> bool {
+    saved = slotGet(part, 1)
+    if field != 1 || saved == 0 {
+        partBytes = slotBlob(part, field)
+        return linuxsys.copy(mut data, at, partBytes, first, n)
+    }
+    if at == 0 { return hAssetRead(saved - 1, first, mut data, n) }
+    // A block straddling a part header and file needs a scratch tail.
+    // The positional kernel read always fills the buffer from index zero.
+    tail = heap(n)
+    return hAssetRead(saved - 1, first, mut tail, n) && linuxsys.copy(mut data, at, tail, 0, n)
+}
+
+// All protocols read the same virtual entity at explicit byte offsets.
+// The first node's word 6 caches the last used part for sequential reads.
+// A redirect, retry or rewind can always start again at the head.
+fn hcUploadRead(id: u64, offset: u64, mut data: u8[], count: u64) -> bool {
+    head = slotGet(id, 46)
+    length = slotGet(id, 47)
+    if head == 0 || offset > length || count > length - offset || count > data.len { return false }
+    if offset == 0 && !hcUploadValid(id) { return false }
+    part = slotGet(head, 6)
+    if part == 0 || offset < slotGet(part, 2) { part = head }
+    pos = offset
+    stop = offset + count
+    while pos < stop {
+        while part != 0 && pos >= slotGet(part, 5) { part = slotGet(part, 0) }
+        if part == 0 { return false }
+        field = 0
+        if pos >= slotGet(part, 4) { field = 2 }
+        else if pos >= slotGet(part, 3) { field = 1 }
+        first = pos - slotGet(part, 2 + field)
+        end = slotGet(part, 3 + field)
+        if end > stop { end = stop }
+        if !hcUploadSlice(part, field, first, mut data, pos - offset, end - pos) { return false }
+        pos = end
+    }
+    slotSet(head, 6, part)
+    return stop != length || hcUploadValid(id)
+}
+
+fn hcUploadSend(id: u64, deadline: u64) -> Result {
+    part = heap(65536)
+    length = slotGet(id, 47)
+    at = 0
+    while at < length {
+        count = length - at
+        if count > part.len { count = part.len }
+        if !hcUploadRead(id, at, mut part, count) { return failure("HTTP upload changed") }
+        if sock.send(slotGet(id, 11), part, 0, count, client.remaining(deadline)) != count {
+            return failure("HTTP request write failed")
+        }
+        at = at + count
+    }
+    return success("")
 }

@@ -93,6 +93,17 @@ fn hhStatus(conn: u64, number: u64, status: u64) -> bool {
     return count != 0 && hhSend(conn, h2.Frame(1, flags, number, count), block, 0)
 }
 
+// A handler may outlive the idle interval. Start it when the last stream
+// leaves, even when the response went straight out without being queued.
+fn hhReleaseStream(conn: u64) {
+    if conn == 0 { return } // A reset already detached this worker.
+    remaining = slotGet(conn, 8) - 1
+    slotSet(conn, 8, remaining)
+    if remaining == 0 {
+        slotSet(conn, 3, sock.now() + slotGet(slotGet(conn, 1), 9))
+    }
+}
+
 fn hhCancel(id: u64, status: u64) {
     conn = slotGet(id, 15)
     s = slotGet(id, 1)
@@ -109,7 +120,7 @@ fn hhCancel(id: u64, status: u64) {
         slotSet(id, 0, sock.error())
         slotSet(id, 23, 1)
         slotSet(id, 15, 0)
-        slotSet(conn, 8, slotGet(conn, 8) - 1)
+        hhReleaseStream(conn)
     } else if slotGet(id, 2) == 2 { hsReap(s, id, true) }
     else { hhDrop(id) }
 }

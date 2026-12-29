@@ -33,25 +33,22 @@ fn readPath(path: string, maximum: u64) -> Result<Blob> {
     return success(freeze(data))
 }
 
-fn atomicWrite(path: string, data: u8[]) -> Result {
+fn hcTemporary(path: string) -> Result {
     random = bytes(16)
     if linuxsys.osRandom(mut random, 0) != random.len { return failure("HTTP temporary filename failed") }
-    temporary = path + ".tmp." + text(sock.unpack(random, 0)) + "." + text(sock.unpack(random, 8))
+    return success(path + ".tmp." + text(sock.unpack(random, 0)) + "." + text(sock.unpack(random, 8)))
+}
+
+fn atomicWrite(path: string, data: u8[]) -> Result {
+    temporary = hcTemporary(path)?
     fd = linuxsys.osOpen(temporary, 3)
     if fd > 2147483647 { return failure("cannot create HTTP download") }
-    offset = 0
-    while offset < data.len {
-        n = linuxsys.osFileWrite(fd, data, offset, data.len - offset)
-        if n != 0 - 4 {
-            if n == 0 || n > data.len - offset {
-                linuxsys.osClose(fd)
-                linuxsys.osUnlink(temporary)
-                return failure("HTTP download write failed")
-            }
-            offset = offset + n
-        }
-    }
+    written = hcAppendFile(fd, data, data.len)
     linuxsys.osClose(fd)
+    if !written.ok {
+        linuxsys.osUnlink(temporary)
+        return written
+    }
     if linuxsys.osRename(temporary, path) != 0 {
         linuxsys.osUnlink(temporary)
         return failure("HTTP download publication failed")

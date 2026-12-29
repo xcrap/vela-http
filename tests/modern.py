@@ -142,9 +142,19 @@ fn main() {
         return
     }
     server = listen()?
+    if arg(6) != "" {
+        idleMs = scan.integer(arg(6), 0)
+        http.idleTimeout(server, u64(idleMs.value))?
+    }
     if arg(2) == "retry" { http.quicRetry(server, true)? }
     limit = scan.integer(arg(3), 0)
     writeFile(arg(1), http.port(server)?)?
+    if arg(2) == "direct" {
+        req = http.accept(server)?
+        http.respond(req, 200, "", "direct")?
+        http.shutdown(server)?
+        return
+    }
     http.run(server, 4, u64(limit.value), pthread_create)?
     closed = http.port(server)
     reused = http.run(server, 1, 1, pthread_create)
@@ -449,12 +459,14 @@ class Modern(unittest.TestCase):
         return path.read_text()
 
     @contextmanager
-    def server(self, limit, tls=True, retry=False):
+    def server(self, limit, tls=True, retry=False, direct=False, idle_ms=None):
         with tempfile.TemporaryDirectory(dir=self.work) as temp:
             self.port_file = Path(temp) / "port"
             self.tls = tls
-            cmd = [self.binary, self.port_file, "retry" if retry else "tls" if tls else "plain", str(limit),
+            cmd = [self.binary, self.port_file, "direct" if direct else "retry" if retry else "tls" if tls else "plain", str(limit),
                    self.cert, self.key]
+            if idle_ms is not None:
+                cmd.append(str(idle_ms))
             with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
                 try:
                     self.port = int(self.marker(self.port_file, proc))
@@ -499,6 +511,15 @@ class Modern(unittest.TestCase):
                 else:
                     self.assertFalse(any(line.startswith(b"alt-svc:") for line in fields), fields)
             return body
+
+    def test_direct_accept_negotiates_only_http1(self):
+        for version in ("1.2", "1.3"):
+            with self.subTest(version=version), self.server(1, direct=True):
+                args = self.curl_args("2", "/direct")
+                args.extend(["--tlsv" + version, "--tls-max", version])
+                result = subprocess.run(args, capture_output=True, timeout=12)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, b"direct\n1.1 200")
 
     def test_bad_credentials(self):
         for cert, key in [(self.ca, self.key), (self.cert, self.work / "ca.key"),
@@ -866,6 +887,26 @@ class Modern(unittest.TestCase):
                     return prefix + bytes([len(path)]) + path + h2_field(b"x-name", b"Pico")
 
                 yield send, response, post
+
+    def test_h2_reuse_after_slow_handler(self):
+        for tls in (False, True):
+            with self.subTest(tls=tls), self.server(3, tls, idle_ms=400) as server, self.h2_connection() as wire:
+                send, response, post = wire
+                # Consume the initial SETTINGS before starting the slow request.
+                send(1, 5, 1, post())
+                self.assertEqual(response(1, 200), b"POST /ok Pico ")
+                release = self.port_file.with_suffix(".release")
+                os.mkfifo(release, 0o600)
+                send(1, 5, 3, post(b"/first"))
+                self.marker(self.port_file.with_suffix(".entered"), server)
+                time.sleep(0.6)
+                with os.fdopen(os.open(release, os.O_WRONLY | os.O_NONBLOCK), "wb") as gate:
+                    gate.write(b"yes")
+                self.assertEqual(response(3, 200), b"first")
+                # The connection only became idle when the handler finished.
+                time.sleep(0.05)
+                send(1, 5, 5, post())
+                self.assertEqual(response(5, 200), b"POST /ok Pico ")
 
     def test_h2_expect_continue(self):
         expect = h2_field(b"expect", b"100-continue")

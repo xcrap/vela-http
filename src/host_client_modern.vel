@@ -34,7 +34,7 @@ fn hcBlock(origin: HostURL, method: string, fields: string, count: u64, mut out:
     if count > 0 || method == "POST" || method == "PUT" || method == "PATCH" {
         n = h2.decimalField(mut out, n, "content-length", count)
     }
-    checked = h2.requestWithin(out, n, scheme, 16_777_216)
+    checked = h2.requestWithin(out, n, scheme, 1_073_741_824)
     if checked.methodLen == 0 { return failure(invalid) }
     return success(n)
 }
@@ -86,46 +86,99 @@ fn hcModern(id: u64, origin: HostURL, head: HcHead, body: u8[], size: u64) -> Re
     return hcStore(id, head, data)
 }
 
+// A leased HTTP/2 channel carries both connection windows, the server's
+// initial stream window, and the acknowledgement of our initial SETTINGS.
+// Snapshot session words 10..14 into job words 34..38 for this exchange.
+fn hcH2State(id: u64) -> h2client.Connection {
+    if slotGet(id, 40) == 0 { return h2client.fresh() }
+    return h2client.Connection(slotGet(id, 34), slotGet(id, 35), slotGet(id, 36),
+        slotGet(id, 37) != 0, slotGet(id, 38))
+}
+
+fn hcH2Preface(fd: u64, deadline: u64) -> Result {
+    preface = textBytes("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")?
+    settings = [0,1,0,0,0,0, 0,2,0,0,0,0, 0,6,0,0,32,0]
+    if sock.send(fd, preface, 0, 24, client.remaining(deadline)) != 24 ||
+        !h2.sendUntil(fd, h2.Frame(4, 0, 0, 18), settings, 0, deadline) {
+        return failure("HTTP/2 request write failed")
+    }
+    return success("")
+}
+
 fn hcH2(id: u64, origin: HostURL, method: string, fields: string, body: u8[]) -> Result {
     if body.len > 16_777_216 { return failure("HTTP/2 request too large") }
+    count = body.len
+    if slotGet(id, 46) != 0 { count = slotGet(id, 47) }
     block = heap(8192)
-    used = hcBlock(origin, method, fields, body.len, mut block)?
+    used = hcBlock(origin, method, fields, count, mut block)?
     encoded = heap(16384)
     n = hpack.encode(block, used, mut encoded)
     if n == 0 { return failure("HTTP/2 header encoding failed") }
     fd = slotGet(id, 11)
     deadline = slotGet(id, 4)
-    preface = textBytes("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")?
-    settings = [0,1,0,0,0,0, 0,2,0,0,0,0, 0,6,0,0,32,0]
-    flags = 4
-    if body.len == 0 { flags = 5 }
-    sent = body.len
-    last = 1
-    if sent > 16384 {
-        sent = 16384
-        last = 0
+    if slotGet(id, 40) == 0 {
+        hcH2Preface(fd, deadline)?
+    } else {
+        jar = slotGet(id, 9)
+        for i in 0..5 { slotSet(id, 34 + i, slotGet(jar, 10 + i)) }
     }
-    if sock.send(fd, preface, 0, 24, client.remaining(deadline)) != 24 ||
-        !h2.sendUntil(fd, h2.Frame(4, 0, 0, 18), settings, 0, deadline) ||
-        !h2.sendUntil(fd, h2.Frame(1, flags, 1, n), encoded, 0, deadline) ||
-        (body.len != 0 && !h2.sendUntil(fd, h2.Frame(0, last, 1, sent), body, 0, deadline)) {
+    state = hcH2State(id)
+    if state.stream == 0 { return failure("invalid HTTP/2 session") }
+    flags = 4
+    if count == 0 { flags = 5 }
+    if !h2.sendUntil(fd, h2.Frame(1, flags, state.stream, n), encoded, 0, deadline) {
         return failure("HTTP/2 request write failed")
     }
     return success("")
+}
+
+fn hcH2Finish(id: u64, origin: HostURL, reply: h2client.Exchange, maxStreams: u64) -> bool {
+    if reply.nextStream == 0 || !hcStashChannel(id, origin) {
+        return hcDetachResponse(id, reply.status != 0)
+    }
+    jar = slotGet(id, 9)
+    slotSet(jar, 10, reply.nextStream)
+    slotSet(jar, 11, reply.initial)
+    slotSet(jar, 12, reply.window)
+    slotSet(jar, 13, 0)
+    if reply.acked { slotSet(jar, 13, 1) }
+    slotSet(jar, 14, reply.owed)
+    slotSet(jar, 15, maxStreams)
+    return true
 }
 
 fn hcH2Read(id: u64) -> Result {
     while slotGet(id, 10) == 1 {
         origin = hostURL(slotText(id, 1))?
         request = slotBlob(id, 3)
-        response = heap(16_777_216)
+        count = request.len
+        source = 0
+        if slotGet(id, 46) != 0 {
+            count = slotGet(id, 47)
+            source = id
+        }
+        capacity = 16_777_216
+        limit = capacity
+        sink = 0
+        if hcStreaming(id) {
+            capacity = 0
+            limit = 1_073_741_824
+            sink = id
+        }
+        response = heap(capacity)
         fields = heap(8192)
-        sent = request.len
-        if sent > 16384 { sent = 16384 }
         headOnly = slotText(id, 0) == "HEAD"
-        reply = h2client.exchangeBody(slotGet(id, 11), sent, slotGet(id, 4), request, request.len,
-            response.len, headOnly, mut fields, mut response)
-        if !hcDetachResponse(id, reply.status != 0) || reply.status == 0 { return failure("HTTP/2 response failed") }
+        limits = array(1)
+        limits[0] = 32
+        jar = slotGet(id, 9)
+        if slotGet(id, 40) == 1 { limits[0] = slotGet(jar, 15) }
+        reply = h2client.exchangeLimited(slotGet(id, 11), 0, slotGet(id, 4), request, count,
+            limit, headOnly, mut fields, mut response, hcH2State(id), sink, hcFlow, source, hcUploadRead, mut limits)
+        if !hcH2Finish(id, origin, reply, limits[0]) || reply.status == 0 { return failure("HTTP/2 response failed") }
+        if sink != 0 {
+            slotSet(id, 10, 3)
+            return success("")
+        }
         raw = hcFlatten(fields, reply.fieldBytes)?
         head = HcHead(reply.status, 20, raw, 2, reply.bodyBytes, 0, 0)
         hcModern(id, origin, head, response, reply.bodyBytes)?
@@ -160,10 +213,21 @@ fn hcQuic(id: u64, origin: HostURL, method: string, fields: string, body: u8[]) 
 fn hcQuicOpen(id: u64, origin: HostURL, method: string, fields: string, body: u8[],
     mut io: u64[], mut state: u8[], mut key: u8[]) -> Result {
     if !origin.secure || slotText(id, 4) != "" { return failure("HTTP/3 requires direct HTTPS") }
+    source = 0
+    upload = 0
+    if slotGet(id, 46) != 0 {
+        source = id
+        upload = slotGet(id, 47)
+    }
     block = heap(8192)
-    used = hcBlock(origin, method, fields, body.len, mut block)?
-    encoded = heap(body.len + 16384)
-    n = quic.message(block, used, body, body.len, mut encoded)
+    used = hcBlock(origin, method, fields, body.len + upload, mut block)?
+    pooled = slotGet(id, 39) != 0
+    capacity = body.len + 16384
+    if pooled { capacity = 16_777_216 + 16384 }
+    encoded = heap(capacity)
+    n = 0
+    if source != 0 { n = quic.messagePrefix(block, used, upload, mut encoded) }
+    else { n = quic.message(block, used, body, body.len, mut encoded) }
     if n == 0 { return failure("HTTP/3 request too large") }
     pin = slotBlob(id, 5)
     seed = slotBlob(id, 7)
@@ -172,7 +236,13 @@ fn hcQuicOpen(id: u64, origin: HostURL, method: string, fields: string, body: u8
     ids = bytes(60)
     if pin.len < 32 || !quic.init(mut io, mut ids, false) { return failure("HTTP/3 initialization failed") }
     io[2] = slotGet(id, 4)
+    if pooled { io[2] = hcMuxSetupUntil(id, origin) }
     io[27] = 16_777_216 + 32768
+    sink = 0
+    if !pooled && hcStreaming(id) {
+        sink = id
+        io[27] = 262144
+    }
     data = heap(23000)
     fd = hcUDP(origin, io[2], mut io)?
     if fd == ~0 { return failure("HTTP/3 connection failed") }
@@ -180,22 +250,36 @@ fn hcQuicOpen(id: u64, origin: HostURL, method: string, fields: string, body: u8
     size = 0
     if hcMayResume(id, slotGet(id, 9)) { size = 512 }
     ticket = heap(size)
-    hcTakeTicket(id, origin, method, fields, body.len, mut ticket)
+    hcTakeTicket(id, origin, method, fields, body.len + upload, mut ticket)
     if quic.clientHandshakeEarly(fd, mut io, mut ids, mut data, mut state, origin.host, pin, seed, certificate,
         ticket, encoded, n) != 0 ||
         !quic.keys(state, io, ids, 2, true, mut key) || !quic.sendControls(fd, mut io, ids, key) {
         sock.close(fd)
         return failure("HTTP/3 handshake or request failed")
     }
-    buf = heap(io[27] + quic.controlBytes())
     section = heap(8192)
-    info = array(3)
-    count = quic.sendDuplex(fd, mut io, mut ids, state, key, encoded, n, mut data, mut buf, mut section, mut info)
+    if pooled {
+        io[2] = slotGet(id, 4)
+        ok = quic.persistent(fd, mut io, mut ids, state, key, mut encoded, n, mut data,
+            mut section, id, method == "HEAD", hcStreaming(id), hcMuxEvent, hcMuxPoll)
+        if ok {
+            if io[2] <= sock.now() { io[2] = sock.now() + 50 }
+            goodbye = [29, 65, 0, 0]
+            quic.transmit(fd, mut io, ids, 2, key, goodbye, 4)
+        }
+        quic.releasePath(mut io)
+        sock.close(fd)
+        if !ok { return failure("HTTP/3 session failed") }
+        return success("")
+    }
+    buf = heap(io[27] + quic.controlBytes())
+    info = array(7)
+    if quic.earlyAccepted(io) { slotSet(id, 29, 1) }
+    count = quic.duplex(fd, mut io, mut ids, state, key, encoded, n, mut data, mut buf,
+        mut section, mut info, method == "HEAD", sink, hcFlow, source, upload, hcUploadRead)
     if count > 0 && size != 0 {
         fresh = bytes(512)
-        accepted = 0
-        if quic.earlyAccepted(io) { accepted = 1 }
-        slotSet(id, 29, accepted)
+        accepted = slotGet(id, 29)
         if quic.collectTicket(io, state, mut fresh) { hcRememberTicket(id, origin, fresh, accepted) }
         else { slotSet(slotGet(id, 9), 3, accepted) }
     }
@@ -205,7 +289,16 @@ fn hcQuicOpen(id: u64, origin: HostURL, method: string, fields: string, body: u8
     }
     quic.releasePath(mut io)
     sock.close(fd)
+    if sink != 0 && count != 0 {
+        slotSet(id, 10, 3)
+        return success("")
+    }
     if count == 0 || count > buf.len { return failure("HTTP/3 response failed") }
+    return hcH3Reply(id, origin, buf, count, section, info)
+}
+
+fn hcH3Reply(id: u64, origin: HostURL, buf: u8[], count: u64, section: u8[], info: u64[]) -> Result {
+    method = slotText(id, 0)
     // The QUIC reader preserves the final decoded fields before acknowledging
     // them. Earlier informational sections cannot leak headers or cookies.
     end = info[0]
@@ -220,4 +313,219 @@ fn hcQuicOpen(id: u64, origin: HostURL, method: string, fields: string, body: u8
     raw = hcFlatten(section, size)?
     head = HcHead(reply.status, 30, raw, 2, bytesRead, 0, 0)
     return hcModern(id, origin, head, response, bytesRead)
+}
+
+// A single owner runs the connection state machine. Only the submitting
+// process interprets HTTP policy (cookies, retry, redirects and downloads).
+// Commands are length-delimited. A zero length with token zero probes an
+// idle owner, otherwise it cancels that token. Request bytes may arrive in
+// several polls. The reader never blocks network progress on a partial command.
+fn hcMuxSetupUntil(id: u64, origin: HostURL) -> u64 {
+    // Let the handshake serve all queued jobs. The stream engine still
+    // enforces each deadline before transmitting that request.
+    deadline = slotGet(id, 4)
+    for i in 0..4096 {
+        other = slotAt(i, 3)
+        if other != 0 && slotGet(other, 9) == slotGet(id, 9) &&
+            slotGet(other, 1) == slotGet(id, 1) && slotGet(other, 10) == 0 &&
+            slotGet(other, 4) > deadline && hcMuxEligible(other) {
+            parsed = hostURL(slotText(other, 1))
+            if parsed.ok && hcOrigin(parsed.value) == hcOrigin(origin) { deadline = slotGet(other, 4) }
+        }
+    }
+    return deadline
+}
+
+fn hcMuxOwner(id: u64) {
+    group = slotGet(id, 39)
+    parsed = hostURL(slotText(id, 1))
+    if !parsed.ok { return }
+    origin = parsed.value
+    if slotGet(id, 1) == 30 {
+        body = slotBlob(id, 3)
+        done = hcQuic(id, origin, slotText(id, 0), hcFields(id, origin), body)
+        return
+    }
+    limit = 32
+    state = h2client.fresh()
+    inherited = slotGet(group, 11)
+    fd = inherited - 1
+    near = array(2)
+    ch = tlsio.unavailable()
+    if inherited == 0 {
+        deadline = hcMuxSetupUntil(id, origin)
+        dial = hcDial(origin, "", true, id, "h2", slotGet(id, 3), deadline, mut near)
+        if !dial.ok {
+            reason = textBytes(dial.error)
+            if reason.ok {
+                message = reason.value
+                hcMuxPacket(slotGet(id, 25) - 1, 0, 5, message, 0, message.len)
+            }
+            return
+        }
+        ch = dial.value
+        fd = ch.fd
+        opened = hcH2Preface(fd, deadline)
+        if !opened.ok {
+            hcClose(ch, near[0], false, 0)
+            return
+        }
+    } else {
+        jar = slotGet(id, 9)
+        state = h2client.Connection(slotGet(jar, 10), slotGet(jar, 11), slotGet(jar, 12),
+            slotGet(jar, 13) != 0, slotGet(jar, 14))
+        limit = slotGet(jar, 15)
+    }
+    ok = h2client.multiplex(fd, id, state, limit, hcMuxEvent, hcMuxPoll)
+    if inherited == 0 { hcClose(ch, near[0], ok, sock.now() + 100) }
+    else { sock.close(fd) }
+}
+
+fn hcMuxPoll(id: u64, fd: u64, ms: u64) -> u64 {
+    // A probe held for QUIC stream credit already consumed its local
+    // header. Reconsider it when the transport resumes polling commands.
+    if slotGet(slotGet(id, 39), 35) != 0 { return 1 }
+    return hcEither(slotGet(id, 25) - 1, fd, ms)
+}
+
+fn hcMuxCommand(id: u64, mut request: u8[], mut info: u64[]) -> u64 {
+    group = slotGet(id, 39)
+    fd = slotGet(id, 25) - 1
+    header = bytes(32)
+    pending = slotBlob(group, 2)
+    used = pending.len
+    if used > 32 { return ~0 }
+    copyBytes(mut header, 0, pending, 0, used)
+    while used < 32 {
+        got = sock.kRead(fd, mut header, used, 32 - used)
+        if got == ~0 - 1 {
+            if used != pending.len {
+                saved = snapshot(header, 0, used)
+                if !saved.ok { return ~0 }
+                slotShare(group, 2, saved.value)
+            }
+            return ~1
+        }
+        if got == 0 { return 0 }
+        if got > 32 - used { return ~0 }
+        used = used + got
+    }
+    token = sock.unpack(header, 0)
+    n = sock.unpack(header, 8)
+    if n > request.len { return ~0 }
+    if slotGet(id, 1) == 30 && ((token == 0 && (info[0] & 1) == 0) ||
+        (n != 0 && (info[0] & 2) == 0)) {
+        if pending.len != 32 { slotSave(group, 2, header) }
+        slotSet(group, 35, 1)
+        if token == 0 { return ~3 }
+        return ~1
+    }
+    slotSet(group, 35, 0)
+    if n == 0 {
+        slotPut(group, 2, "")
+        if token == 0 {
+            if !hcMuxPacket(fd, 0, 4, header, 0, 0) { return ~0 }
+            return ~1
+        }
+        info[4] = token
+        return ~2
+    }
+    count = slotGet(group, 34)
+    while count < n {
+        got = sock.kRead(fd, mut request, count, n - count)
+        if got == ~0 - 1 {
+            if pending.len != 32 { slotSave(group, 2, header) }
+            slotSet(group, 34, count)
+            return ~1
+        }
+        if got == 0 || got > n - count { return ~0 }
+        count = count + got
+    }
+    if pending.len != 0 { slotPut(group, 2, "") }
+    slotSet(group, 34, 0)
+    meta = sock.unpack(header, 24)
+    info[0] = meta >> 8
+    info[3] = sock.unpack(header, 16)
+    info[4] = token
+    info[5] = meta & 1
+    info[6] = (meta >> 1) & 1
+    return n
+}
+
+// Output records carry the original generation-tagged job ID. A late
+// reply from a cancelled request cannot be consumed by a recycled slot.
+fn hcMuxPacket(fd: u64, token: u64, code: u64, data: u8[], at: u64, n: u64) -> bool {
+    if n > 65536 || at > data.len || n > data.len - at { return false }
+    prefix = bytes(16)
+    sock.pack(mut prefix, 0, token, 8)
+    sock.pack(mut prefix, 8, code | (n << 32), 8)
+    return sock.send(fd, prefix, 0, 16, 60000) == 16 && sock.send(fd, data, at, n, 60000) == n
+}
+
+fn hcMuxBytes(fd: u64, token: u64, buf: u8[], start: u64, n: u64) -> bool {
+    offset = 0
+    while offset < n {
+        count = n - offset
+        if count > 65536 { count = 65536 }
+        if !hcMuxPacket(fd, token, 1, buf, start + offset, count) { return false }
+        offset = offset + count
+    }
+    return true
+}
+
+fn hcMuxFields(fd: u64, token: u64, status: u64, section: u8[], n: u64) -> Result {
+    raw = textBytes(hcFlatten(section, n)?)?
+    if !hcMuxPacket(fd, token, status, raw, 0, raw.len) { return failure("HTTP session report failed") }
+    return success("")
+}
+
+fn hcMuxReport(id: u64, event: u64, buf: u8[], section: u8[], info: u64[]) -> Result {
+    fd = slotGet(id, 25) - 1
+    token = info[4]
+    error = "HTTP session report failed"
+    if event == 3 || event == 6 {
+        code = 2
+        if event == 3 { code = 3 }
+        if !hcMuxPacket(fd, token, code, buf, 0, 0) { return failure(error) }
+        return success("")
+    }
+    if event == 5 {
+        if !hcMuxBytes(fd, token, buf, info[7], info[2]) { return failure(error) }
+        return success("")
+    }
+    h3 = slotGet(id, 1) == 30
+    if event == 4 {
+        if h3 { return hcMuxFields(fd, token, info[0], section, info[1]) }
+        return hcMuxFields(fd, token, info[8], section, info[1])
+    }
+    size = info[2]
+    if h3 {
+        head = h2client.responseWithin(section, info[1], 16_777_216, info[5] != 0)
+        if head.status < 200 || info[0] > size || size > buf.len { return failure("invalid HTTP/3 response") }
+        capacity = size - info[0]
+        if capacity > 16_777_216 { capacity = 16_777_216 }
+        response = heap(capacity)
+        n = quic.payload(buf, quic.bodyEnd(buf, size, info[0]), info[0], head.declared, mut response)
+        if n > capacity { return failure("invalid HTTP/3 response payload") }
+        hcMuxFields(fd, token, head.status, section, info[1])?
+        if !hcMuxBytes(fd, token, response, 0, n) { return failure(error) }
+    } else {
+        hcMuxFields(fd, token, info[8], section, info[1])?
+        if !hcMuxBytes(fd, token, buf, 0, size) { return failure(error) }
+    }
+    if !hcMuxPacket(fd, token, 2, buf, 0, 0) { return failure(error) }
+    return success("")
+}
+
+fn hcMuxEvent(id: u64, event: u64, buf: u8[], section: u8[], mut request: u8[], mut info: u64[]) -> u64 {
+    if event == 2 { return hcMuxCommand(id, mut request, mut info) }
+    report = hcMuxReport(id, event, buf, section, info)
+    if !report.ok {
+        // A partial local write corrupts framing for the whole socket.
+        // A rejected field section only ends its own stream.
+        if report.error == "HTTP session report failed" ||
+            !hcMuxPacket(slotGet(id, 25) - 1, info[4], 3, buf, 0, 0) { return ~0 }
+    }
+    if slotGet(id, 1) == 30 { return 1 }
+    return event
 }

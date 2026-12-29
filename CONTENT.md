@@ -105,8 +105,10 @@ Use `http.retryEvents(req, milliseconds)?` for the reconnect interval and
 `http.header(req, "Last-Event-ID")?` and have the application select events
 to replay. Finish with `http.finish(req)?`. An open stream occupies its
 handler until it returns. Plan for one worker process per active event
-stream on a concurrent server. Use HTTP/1.1 or HTTP/2 for long-lived
-streams. The HTTP/3 connection deadline is 10 seconds.
+stream on a concurrent server. For HTTP/3, send a heartbeat before
+`writeTimeout` expires if there are no events to send. For example, with
+the default 5-second timeout, send a heartbeat every 2 seconds. Each
+successful response write extends the connection deadline.
 
 ## Access logs
 

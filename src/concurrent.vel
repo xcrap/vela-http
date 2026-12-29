@@ -22,7 +22,7 @@ fn listenerNumber(server: string, key: string, number: u64) -> Result {
         }
     } else if key == "maxStreams" {
         if !concurrent { return failure("maxStreams needs a concurrent HTTP listener") }
-        if number == 0 || number > 16 { return failure("expected 1..16 HTTP streams") }
+        if number == 0 || number > 32 { return failure("expected 1..32 HTTP streams") }
     } else if key == "readTimeout" || key == "writeTimeout" ||
         key == "idleTimeout" || key == "drainTimeout" {
         if number == 0 || number > 2_147_483_647 {

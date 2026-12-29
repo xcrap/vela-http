@@ -21,7 +21,7 @@ import h3
 // 3433 peer record count, 3434 next local sequence, 3435 peer disabled
 // migration, 3436 handshake confirmed, 3437 peer address update pending,
 // 3438 timeout wakeup for buffered requests on the last validated path.
-// 3440..3444 hosted client's resolved server address, 3445 last receive
+// 3440..3444 hosted client's resolved server address, 3445 last ACK progress
 // time, 3446 replacement descriptor plus one (zero keeps the original).
 fn pack(mut io: u64[], base: u64, addr: u8[], start: u64, length: u64) {
     for k in 0..length {
@@ -314,8 +314,8 @@ fn probe(fd: u64, mut io: u64[], key: u8[], candidate: bool, respond: bool, chal
     hn = 3 + destination(io, slot, mut head, 1)
     if limit < hn + 16 + 9 { return true }
     pn = io[8]
-    if pn > 65535 { return false }
-    head[hn - 2] = pn / 256
+    if pn > 65535 && io[27] == 0 { return false }
+    head[hn - 2] = (pn >> 8) & 255
     head[hn - 1] = pn % 256
     frames = bytes(1200)
     pos = 0
@@ -414,7 +414,6 @@ fn commit(mut io: u64[]) {
 // packet on the old path cancels a spurious move. A response authenticates
 // the path where its challenge was *sent*, irrespective of the return path.
 fn observe(fd: u64, mut io: u64[], key: u8[]) -> bool {
-    if io[3440] != 0 { io[3445] = sock.now() }
     if io[3280 + 8 * io[3234]] != 0 {
         fresh = unused(io)
         if fresh == ~0 { return false }

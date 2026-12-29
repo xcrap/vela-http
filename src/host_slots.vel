@@ -3,7 +3,8 @@
 // A handle contains a generation and a 12-bit slot number. Stale handles
 // cannot refer to a newly accepted peer after its descriptor is recycled.
 // Word cells 32 and 33 identify the occupant. Fields 34..47 are further
-// words of the same slot. Cell 63 stores the cursor.
+// words of the same slot. Cell 60 schedules idle connection cleanup,
+// 61 and 62 hold certificate policy and trust, and 63 stores the cursor.
 fn slotBase(id: u64) -> u64 { return (id % 4096) * 64 }
 
 fn slotKind(id: u64) -> u64 {

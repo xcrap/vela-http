@@ -118,7 +118,8 @@ use Vela modules for [TLS](pure/tls.vel), [HTTP/2](pure/h2.vel),
 [QUIC](pure/quic.vel) and [HTTP/3](pure/h3.vel). All three HTTP versions
 support [`Expect: 100-continue` for uploads](CONCURRENT.md#waiting-for-an-upload).
 The QUIC listener supports IPv4 and IPv6, validates changed paths and
-negotiates dynamic QPACK. It accepts up to 16 request streams per connection.
+negotiates dynamic QPACK. It accepts up to 32 concurrent request streams per
+connection. As streams finish, the peer can open more.
 The [server guide](CONCURRENT.md) covers automatic QUIC key updates,
 optional Retry and single-use 0-RTT tickets.
 
@@ -257,6 +258,7 @@ import http
 
 fn main() {
     q = http.request("GET", arg(1))
+    q.options = http.version(http.options(2000, 10000, 0, 0, 0), "HTTP/2")?
     q.session = http.session()?
     a = http.submit(q)?
     q.url = arg(2)
@@ -269,7 +271,25 @@ fn main() {
 }
 ```
 
-Structured requests can reuse idle direct HTTP/1 connections over plaintext.
+Use the same session for requests to the same origin. Each
+session can hold one idle connection. Direct HTTP/1.1 connections can be
+reused for up to 30 seconds. Plaintext HTTP/1.1 sockets can be shared across
+sessions. TLS connections stay with the session that authenticated them.
+
+For HTTP/2 or HTTP/3, select the same protocol and session for both URLs
+and submit both requests before waiting. Up to 32 requests to one origin
+can share a connection at once. The peer can advertise a lower limit.
+Jobs wait for stream credit and use new stream IDs as earlier requests
+finish. You can wait in either order, add jobs while a response is open,
+and cancel a stream without cancelling its siblings.
+
+Buffered bodies, incremental reads and file downloads can share the
+connection. File uploads use a separate path and can reuse an idle
+HTTP/2 channel. Proxies, checks requiring fresh revocation evidence and
+HTTP/3 sessions configured for 0-RTT use dedicated connections.
+The idle limits are 30 seconds for HTTP/2 and up to five seconds for
+HTTP/3. The peer can close or drain a connection earlier.
+
 Each session has a separate cookie jar. A request without a session has
 no cookie persistence. Use `http.clearCookies(id)?` to empty a jar and
 `http.closeSession(id)?` to release it. Finish or cancel its pending jobs
@@ -278,8 +298,8 @@ handler has its own pool.
 
 `http.submit(q)?` queues a copy of the request. Calling `http.wait(id)`,
 `http.poll(id, ms)` or reading a stream advances the pool on the calling
-thread. Polled HTTPS, HTTP/2 and HTTP/3 attempts use separate worker processes, and
-so do large or slow plaintext requests. Poll returns `"1"` for completion,
+thread. Workers handle file downloads, HTTP/2 and HTTP/3 response
+streams, and connection setup or uploads that would block a poll. Poll returns `"1"` for completion,
 failure or an available stream chunk, and `"0"` when the interval expires.
 A zero interval is nonblocking. Each wait consumes its job even on error.
 Use `http.cancel(id)?` to abandon a job and discard pending file output.
@@ -308,13 +328,21 @@ fn main() {
 }
 ```
 
+For HTTP/1.1, HTTP/2 and HTTP/3, you can inspect the final headers and
+start reading while the server is still sending the body. A slow reader
+can pause the sender through flow control. A reset or incomplete response
+can still fail a later read or `wait` after the first bytes arrive.
+
 Only the first `count` bytes belong to each read. Zero indicates EOF.
 Use `http.readChunkBytes(id)?` to keep an owned `Blob` of up to 64 KiB.
 An empty blob indicates EOF. You can switch between this and `readInto`
 without losing your position. `http.readChunk(id)?` returns independently encoded base64
 chunks. Decode each before combining bytes. A UTF-8 character may span chunks. A stream preserves content encoding,
-allows up to 1 GiB of data and stages up to 64 KiB in the Vela adapter.
-The operating system and multiplexed protocols can buffer more. Streams require no file
+allows up to 1 GiB of data and returns up to 64 KiB per read.
+When multiplexing, read large streams as they become ready. Waiting for
+another job can queue up to 16 MiB of unread data per stream. Exceeding
+that limit fails that stream. Use a file download to write directly to disk
+while waiting on another response. Streams require no file
 destination and zero redirects and retries. `streamHead` reads metadata
 without consuming body bytes. An empty chunk marks the end. Use `wait` to
 consume the job and return final metadata with an empty body, or `cancel`
@@ -378,9 +406,13 @@ The TLS and interop tests use OpenSSL and an independent curl executable
 with HTTP/2 and HTTP/3 support as test peers. Use Python with TLS 1.3 support.
 
 ```sh
-for suite in http client client_ops transfer server direct_ops content websocket ws_ops modern concurrent_ops interop host_client host_server https_proxy certificate_paths p384_sign cert_fetch ocsp early_data; do
+for suite in http client client_ops transfer server direct_ops content websocket ws_ops modern concurrent_ops interop host_client host_server https_proxy certificate_paths p384_sign cert_fetch ocsp early_data session_reuse h1_increment h2_increment h3_increment; do
     python3 "packages/vela-http/tests/$suite.py" || exit 1
 done
+if python3 -c "import aioquic" 2>/dev/null; then
+    python3 packages/vela-http/tests/h3_reuse.py || exit 1
+    python3 packages/vela-http/tests/quic_limits.py || exit 1
+fi
 for test in packages/vela-http/tests/security_*.py packages/vela-http/tests/hostile.py; do
     python3 "$test" || exit 1
 done
@@ -392,7 +424,7 @@ python3 packages/vela-http/tests/static_api.py --build-only .build/http/examples
 
 On Linux ARM64, run `python3 packages/vela-http/tests/static_api.py` to
 audit the seven static examples and exercise the client and server together.
-Add `--full` to run all 20 HTTP suites with both builds and runs targeting
+Add `--full` to run the ordinary HTTP suites with both builds and runs targeting
 static Linux ARM64 executables in an isolated temporary directory.
 The [matched HTTP workloads](https://github.com/xcrap/vela-httpbench/blob/main/README.md) use the
 same Vela transport for each native counter.

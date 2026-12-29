@@ -1,5 +1,5 @@
-// QUIC v1. A standalone exchange uses one request stream. Hosted listeners
-// may receive up to sixteen. Servers validate post-handshake path changes.
+// QUIC v1. A standalone exchange uses one request stream. Hosted sessions
+// and listeners reuse a bounded set of receive lanes across request IDs.
 // Initial, Handshake and 1-RTT
 // packet numbers are independent. Never reuse a packet number with a key.
 import linuxsys
@@ -40,8 +40,20 @@ struct Reply {
 // qpath owns the trailing io[3216..3456] for validation and connection IDs.
 // qupdate, qretry and qearly own 3456..3584, 3584..3840 and 3840..4304.
 // io[4304] is a pending transport error plus one and io[4305] the client's
-// Initial probe timer. io[4320..4336] holds the credit advertised for each
-// request stream, zero for the initial window.
+// Initial probe timer. io[4306] is the offset of the client's streaming
+// receive window plus one. Client words 4307..4313 hold initial send credit,
+// MAX_STREAMS, peer idle interval, GOAWAY, idle probe mode, MAX_DATA sent
+// and an interrupted upload. io[4320..4336] holds the credit advertised for
+// each request stream, zero for the initial window. The next 16 words map
+// reusable receive lanes to absolute request ordinals. Word 4352 counts
+// retired server streams or issued client streams. Words 4353 and 4354 hold
+// the total retired final size and the server idle interval.
+// 4355 is the streaming upload wire limit (zero for buffered requests).
+// 4356..4372 hold the origins of the 16 server receive windows.
+// 4372 is a received GOAWAY cutoff plus one on multiplexed clients.
+// 4373..4405 marks client lanes whose consumer releases DATA immediately.
+// 4416..4480 extends the credit, request ID and origin tables to 32
+// live lanes. The first 16 lanes retain their original layout.
 // ids: original destination at 0, local source at 20, peer source at 40.
 fn init(mut io: u64[], mut ids: u8[], server: bool) -> bool {
     pool = bytes(128)
@@ -87,17 +99,87 @@ fn same(a: u8[], i: u64, b: u8[], j: u64, n: u64) -> bool {
 
 fn controlBytes() -> u64 { return 3 * qtable.streamWindow() }
 
-// io[27] bounds a whole request or response. A peer may only use this much
-// of it before its first byte arrives.
+// io[27] is the local receive arena per stream. Initially publish at most
+// 256 KiB even when buffering a larger request or response.
 fn initialWindow(io: u64[]) -> u64 {
     if io[27] == 0 { return 32768 }
     if io[27] > 262144 { return 262144 }
     return io[27]
 }
 
+fn sendWord(lane: u64) -> u64 {
+    if lane < 16 { return 3200 + lane }
+    return 4416 + (lane - 16)
+}
+fn creditWord(lane: u64) -> u64 {
+    if lane < 16 { return 4320 + lane }
+    return 4432 + (lane - 16)
+}
+fn numberWord(lane: u64) -> u64 {
+    if lane < 16 { return 4336 + lane }
+    return 4448 + (lane - 16)
+}
+fn originWord(lane: u64) -> u64 {
+    if lane < 16 { return 4356 + lane }
+    return 4464 + (lane - 16)
+}
+
 fn streamCredit(io: u64[], request: u64) -> u64 {
-    if io[4320 + request] != 0 { return io[4320 + request] }
+    if io[creditWord(request)] != 0 { return io[creditWord(request)] }
     return initialWindow(io)
+}
+
+// Each lane starts with its own ordinal. Replacements can arrive out of
+// order, so an older upload never has to finish to free another lane.
+fn requestNumber(io: u64[], lane: u64) -> u64 {
+    if io[numberWord(lane)] == 0 { return lane }
+    return io[numberWord(lane)]
+}
+
+// ~0 denotes a retired stream. io[31] is outside the advertised limit.
+fn requestLane(io: u64[], number: u64) -> u64 {
+    limit = io[4352]
+    if io[10] != 0 { limit = limit + io[31] }
+    if number >= limit { return io[31] }
+    for j in 0..io[31] {
+        if requestNumber(io, j) == number { return j }
+    }
+    return ~0
+}
+
+// The final size must be known, even after an early response. Replace
+// the receive credit for this lane and advertise a new bidirectional
+// stream in one retransmittable packet. No request bytes are visible
+// until mergeWindow has populated the new contiguous prefix.
+fn recycleRequest(fd: u64, mut io: u64[], ids: u8[], key: u8[], j: u64,
+    mut seen: u8[], mut progress: u64[]) -> bool {
+    streams = io[31]
+    word = 10 + 3 * j
+    if j >= streams || streams > 32 || progress.len < progressWords(streams) ||
+        seen.len < rangeBytes(streams) || progress[word] == 0 { return false }
+    ordinal = streams + io[4352]
+    if ordinal >= (1 << 30) { return false }
+    retired = io[4353] + progress[word] - 1
+    total = controlBytes() + retired + initialWindow(io)
+    for k in 0..streams { if k != j { total = total + streamCredit(io, k) } }
+    frame = bytes(20)
+    frame[0] = 18 // MAX_STREAMS (bidirectional)
+    n = 1 + h3.varint_write(ordinal + 1, mut frame, 1)
+    frame[n] = 16 // MAX_DATA
+    n = n + 1 + h3.varint_write(total, mut frame, n + 1)
+    if !transmit(fd, mut io, ids, 2, key, frame, n) { return false }
+    io[4352] = io[4352] + 1
+    io[4353] = retired
+    io[numberWord(j)] = ordinal
+    io[creditWord(j)] = 0
+    io[originWord(j)] = 0
+    io[sendWord(j)] = io[15]
+    for i in word..word + 3 { progress[i] = 0 }
+    progress[resetWord(streams, j)] = 0
+    progress[stopWord(streams, j)] = 0
+    start = (4 + j) * 8 * rangeLimit()
+    for i in start..start + 8 * rangeLimit() { seen[i] = 0 }
+    return true
 }
 
 // Stay as far ahead of each contiguous prefix as the prefix is long. Memory
@@ -111,9 +193,9 @@ fn grantCredit(fd: u64, mut io: u64[], ids: u8[], key: u8[], progress: u64[]) ->
     if !free || io[20] != 0 { return true }
     streams = io[31]
     if streams == 0 { streams = 1 }
-    frame = bytes(128)
+    frame = bytes(560) // Up to 32 MAX_STREAM_DATA frames plus MAX_DATA.
     n = 0
-    total = controlBytes()
+    total = controlBytes() + io[4353]
     for j in 0..streams {
         final = progress[0]
         prefix = progress[1]
@@ -126,23 +208,37 @@ fn grantCredit(fd: u64, mut io: u64[], ids: u8[], key: u8[], progress: u64[]) ->
         if ahead < 262144 { ahead = 262144 }
         next = prefix + ahead
         if next > io[27] { next = io[27] }
+        // Streaming frees the old prefix only after the consumer has
+        // accepted those bytes. Never grant credit past the live arena.
+        if io[4306] != 0 { next = io[4306] - 1 + io[27] }
+        if io[4355] != 0 {
+            next = io[originWord(j)] + io[27]
+            if next > io[4355] { next = io[4355] }
+        }
+        if io[4373 + j] != 0 { next = io[originWord(j)] + 262144 }
         if final == 0 && next > limit && (limit - prefix) * 2 <= ahead {
             frame[n] = 17
-            n = n + 1 + h3.varint_write(j * 4, mut frame, n + 1)
+            n = n + 1 + h3.varint_write(requestNumber(io, j) * 4, mut frame, n + 1)
             n = n + h3.varint_write(next, mut frame, n)
-            io[4320 + j] = next
+            io[creditWord(j)] = next
             limit = next
         }
         total = total + limit
     }
-    if n == 0 { return true }
+    // On a multiplexed client, replenish shared MAX_DATA even if none of
+    // the per-stream windows grew. A retired lane frees its final size.
+    if n == 0 && (io[10] != 0 || io[31] == 0 || total <= io[4312]) { return true }
+    if io[10] == 0 {
+        if total < io[4312] { total = io[4312] }
+        io[4312] = total
+    }
     frame[n] = 16
     n = n + 1 + h3.varint_write(total, mut frame, n + 1)
     return transmit(fd, mut io, ids, 2, key, frame, n)
 }
 
 fn parameters(io: u64[], ids: u8[], mut out: u8[]) -> u64 {
-    // Idle timeout 10s, max datagram 1350, three unidirectional streams
+    // Default idle timeout 10s, max datagram 1350, three unidirectional streams
     // and eight active CIDs. Fill in the connection and stream windows below.
     values = [1,2,103,16, 3,2,69,70, 4,4,128,1,0,0,
               5,4,128,0,128,0, 6,4,128,0,128,0, 7,2,80,0,
@@ -152,7 +248,7 @@ fn parameters(io: u64[], ids: u8[], mut out: u8[]) -> u64 {
     // Hosted listeners reserve a larger bounded request arena. Publish only
     // the first part of it. grantCredit raises both limits as bytes arrive.
     streams = io[31]
-    if streams > 16 || (streams != 0 && io[27] == 0) { return 0 }
+    if streams > 32 || (streams != 0 && io[27] == 0) { return 0 }
     if streams == 0 { streams = 1 }
     window = io[27]
     if window == 0 { window = 32768 }
@@ -164,6 +260,13 @@ fn parameters(io: u64[], ids: u8[], mut out: u8[]) -> u64 {
         h3.varint_write(qtable.streamWindow(), mut out, 28) != 2 { return 0 }
     n = values.len + 8
     if io[10] != 0 {
+        if io[4354] != 0 {
+            // Shift the remaining parameters to fit the chosen varint.
+            width = h3.varint_size(io[4354])
+            if width == 0 || !linuxsys.moveWithin(mut out, 2 + width, 4, n - 4) { return 0 }
+            out[1] = width
+            n = n - 2 + h3.varint_write(io[4354], mut out, 2)
+        }
         out[n] = 8
         out[n + 1] = 1
         out[n + 2] = streams
@@ -172,6 +275,7 @@ fn parameters(io: u64[], ids: u8[], mut out: u8[]) -> u64 {
         if !linuxsys.copy(mut out, n + 5, ids, 0, io[11]) { return 0 }
         n = n + 5 + io[11]
         if io[3584] != 0 {
+            if n + 2 + io[3585] > out.len { return 0 }
             out[n] = 16
             out[n + 1] = io[3585]
             qpath.unpack(io, 3586, mut out, n + 2, io[3585])
@@ -182,7 +286,7 @@ fn parameters(io: u64[], ids: u8[], mut out: u8[]) -> u64 {
 }
 
 fn negotiate(mut io: u64[], ids: u8[], data: u8[], n: u64) -> bool {
-    if n > data.len { return false }
+    if n > data.len || io.len < 4608 { return false }
     seen = array(64)
     count = 0
     i = 0
@@ -226,11 +330,16 @@ fn negotiate(mut io: u64[], ids: u8[], data: u8[], n: u64) -> bool {
             if (id == 3 && v < 1200) || (id == 10 && v > 20) ||
                 (id == 11 && v >= 16384) || (id == 14 && v < 2) { return false }
             if (id == 8 || id == 9) && v > (1 << 60) { return false }
+            if io[10] == 0 {
+                if id == 6 { io[4307] = v }
+                if id == 8 { io[4308] = v }
+                if id == 1 { io[4309] = v }
+            }
             if id == 4 { io[14] = v }
             if id == 6 - io[10] {
                 io[15] = v
-                if io[31] > 16 || (io[31] != 0 && io.len < 3200 + io[31]) { return false }
-                for stream in 0..io[31] { io[3200 + stream] = v }
+                if io[31] > 32 { return false }
+                for stream in 0..io[31] { io[sendWord(stream)] = v }
             }
             if id == 7 {
                 io[16] = v
@@ -309,7 +418,7 @@ fn sendPacket(fd: u64, mut io: u64[], ids: u8[], level: u64, key: u8[], data: u8
     if size < 2 { size = 2 }
     dn = io[9]
     pn = io[6 + level]
-    if pn > 65535 { return false }
+    if pn > 65535 && (level != 2 || io[27] == 0) { return false }
     pos = 1
     head[0] = 65
     if level != 2 {
@@ -338,7 +447,9 @@ fn sendPacket(fd: u64, mut io: u64[], ids: u8[], level: u64, key: u8[], data: u8
         head[pos + 1] = (size + 18) % 256
         pos = pos + 2
     }
-    head[pos] = pn / 256
+    // Send only the low 16 bits. Packet protection and acknowledgements
+    // use the full number, including after the first 65536 datagrams.
+    head[pos] = (pn >> 8) & 255
     head[pos + 1] = pn % 256
     amount = 0
     if level == 2 {
@@ -388,7 +499,13 @@ fn acknowledge(mut io: u64[], level: u64, first: u64, last: u64) {
         if io[at] != 0 && io[at + 1] == level {
             for i in 0..io[at + 3] + 1 {
                 pn = io[at + 4 + i]
-                if pn >= first && pn <= last { io[at] = 0 }
+                if pn >= first && pn <= last {
+                    io[at] = 0
+                    // Peer retransmissions can still arrive when our
+                    // outbound path has stalled. Only an ACK for newly
+                    // delivered frames proves progress in that direction.
+                    if level == 2 && io[3440] != 0 { io[3445] = sock.now() }
+                }
             }
         }
     }
@@ -422,10 +539,10 @@ fn resendExpired(fd: u64, mut io: u64[], ids: u8[], state: u8[], mut key: u8[]) 
     for j in 0..16 {
         at = 32 + j * 150
         if io[at] != 0 && now >= io[at + 2] {
-            // A second lost 1-RTT flight and no recent authenticated
-            // replies can indicate a local route change. Only retry
+            // A second lost 1-RTT flight and no recent ACK
+            // progress can indicate a local route change. Only retry
             // outstanding QUIC frames, never submit another HTTP request.
-            if io[3440] != 0 && io[at + 1] == 2 && io[at + 3] != 0 &&
+            if io[3440] != 0 && io[4311] == 0 && io[at + 1] == 2 && io[at + 3] != 0 &&
                 now >= io[3445] + 650 && now + 1500 < io[2] &&
                 keys(state, io, ids, 2, true, mut key) && qpath.recover(mut io, key) { return true }
             // Defer a retry if it could exceed the server's 3x budget.
@@ -620,7 +737,9 @@ fn receive(fd: u64, state: u8[], mut io: u64[], mut ids: u8[], level: u64, key: 
     packet = bytes(1350)
     info = array(3)
     reads = 0
-    while io[13] < 32768 {
+    budget = 32768
+    if level == 2 && io[27] != 0 { budget = 4_194_304 }
+    while io[13] < budget {
         now = sock.now()
         if now >= io[2] { return 0 }
         if io[0] == io[1] {
@@ -630,9 +749,9 @@ fn receive(fd: u64, state: u8[], mut io: u64[], mut ids: u8[], level: u64, key: 
             if io[1] != 0 { for j in 0..4 { io[3221 + j] = io[3217 + j] } }
         }
         if io[0] == io[1] {
-            // The hosted event loop also waits for worker output. Only
-            // probe the nonblocking UDP descriptor once its queues are empty.
-            probe = level == 2 && io[31] != 0 && io[20] == 0 && !qpath.blocked(io)
+            // Hosted servers and idle clients also wait for local work.
+            // Probe the UDP descriptor only once its queues are empty.
+            probe = level == 2 && (io[31] != 0 || io[4311] != 0) && io[20] == 0 && !qpath.blocked(io)
             if !probe && !awaitPacket(fd, state, mut io, ids, level) { return 0 }
             if io[3438] != 0 {
                 io[3438] = 0
@@ -783,7 +902,8 @@ fn merge(mut buf: u8[], mut seen: u8[], mut progress: u64[], slot: u64, offset: 
 // when unused. prefixWord selects the table: 1..4 for segments 0..3 above,
 // then 11, 14, 17... for the hosted request streams.
 fn rangeLimit() -> u64 { return 64 }
-fn mapBytes() -> u64 { return 20 * 8 * rangeLimit() }
+fn rangeBytes(streams: u64) -> u64 { return (4 + streams) * 8 * rangeLimit() }
+fn mapBytes() -> u64 { return rangeBytes(32) }
 
 // finalWord is absent for the three peer control streams. A received
 // suffix contributes to the maximum offset even when a gap blocks parsing.
@@ -793,13 +913,24 @@ fn mapBytes() -> u64 { return 20 * 8 * rangeLimit() }
 fn mergeRegion(mut buf: u8[], mut seen: u8[], mut progress: u64[], base: u64, limit: u64,
     finalWord: u64, prefixWord: u64, maxWord: u64, offset: u64, data: u8[], pos: u64,
     count: u64, fin: bool) -> bool {
+    return mergeWindow(mut buf, mut seen, mut progress, base, 0, limit, finalWord, prefixWord,
+        maxWord, offset, data, pos, count, fin)
+}
+
+// Keep ranges, final size and the contiguous prefix in stream coordinates.
+// Only the array indices change when the application releases a prefix.
+fn mergeWindow(mut buf: u8[], mut seen: u8[], mut progress: u64[], base: u64, origin: u64,
+    width: u64, finalWord: u64, prefixWord: u64, maxWord: u64, offset: u64, data: u8[],
+    pos: u64, count: u64, fin: bool) -> bool {
     if progress.len < 10 || prefixWord == 0 || prefixWord >= progress.len || maxWord >= progress.len ||
         (prefixWord > 4 && prefixWord < 11) { return false }
     table = prefixWord - 1
     if prefixWord > 4 { table = 4 + (prefixWord - 11) / 3 }
     table = table * 8 * rangeLimit()
-    if pos > data.len || count > data.len - pos || offset > limit || count > limit - offset ||
-        base > buf.len || limit > buf.len - base || table + 8 * rangeLimit() > seen.len { return false }
+    limit = origin + width
+    if limit < origin || limit > 4294967295 || origin > progress[prefixWord] ||
+        pos > data.len || count > data.len - pos || offset > limit || count > limit - offset ||
+        base > buf.len || width > buf.len - base || table + 8 * rangeLimit() > seen.len { return false }
     end = offset + count
     if finalWord != ~0 {
         if finalWord >= progress.len { return false }
@@ -832,6 +963,7 @@ fn mergeRegion(mut buf: u8[], mut seen: u8[], mut progress: u64[], base: u64, li
     if count == 0 { return true }
     // Compare what is already present and copy only the rest.
     at = offset
+    if at < origin { at = origin }
     next = first
     while at < end {
         stop = end
@@ -850,8 +982,8 @@ fn mergeRegion(mut buf: u8[], mut seen: u8[], mut progress: u64[], base: u64, li
         }
         size = stop - at
         if known {
-            if !same(buf, base + at, data, pos + at - offset, size) { return false }
-        } else if !linuxsys.copy(mut buf, base + at, data, pos + at - offset, size) { return false }
+            if !same(buf, base + at - origin, data, pos + at - offset, size) { return false }
+        } else if !linuxsys.copy(mut buf, base + at - origin, data, pos + at - offset, size) { return false }
         at = stop
     }
     // Replace the entries with their union, or with nothing once it has
@@ -874,7 +1006,7 @@ fn mergeRegion(mut buf: u8[], mut seen: u8[], mut progress: u64[], base: u64, li
 
 fn frames(data: u8[], n: u64, level: u64, mut io: u64[],
           mut buf: u8[], mut seen: u8[], mut progress: u64[]) -> bool {
-    if n > data.len || progress.len < progressWords(0) || io.len < 4608 || io[31] > 16 { return false }
+    if n > data.len || progress.len < progressWords(0) || io.len < 4608 || io[31] > 32 { return false }
     progress[9] = 0
     progress[progress.len - 4] = 0
     io[3251] = 0
@@ -902,7 +1034,15 @@ fn frames(data: u8[], n: u64, level: u64, mut io: u64[],
                     i = i + id.size
                     if id.value % 4 == 0 {
                         request = id.value / 4
-                        if request != 0 && request >= io[31] { return false }
+                        if io[31] != 0 {
+                            request = requestLane(io, request)
+                            if request == io[31] {
+                                io[4304] = 5 // STREAM_LIMIT_ERROR
+                                return false
+                            }
+                        } else if request < io[4336] { request = ~0 }
+                        else if request != io[4336] { return false }
+                        else { request = 0 }
                     } else {
                         if id.value % 4 != 3 - io[10] || id.value > 11 { return false }
                         slot = id.value / 4 + 1
@@ -926,9 +1066,9 @@ fn frames(data: u8[], n: u64, level: u64, mut io: u64[],
                 // Control streams occupy the final three windows.
                 if kind != 6 && io[31] != 0 {
                     if io[27] < 32768 || io[27] > 16777216 + 32768 ||
-                        buf.len != io[27] * io[31] + controlBytes() || seen.len < mapBytes() { return false }
+                        buf.len != io[27] * io[31] + controlBytes() || seen.len < rangeBytes(io[31]) { return false }
                 }
-                if kind != 6 {
+                if kind != 6 && request != ~0 {
                     credit = qtable.streamWindow()
                     if slot == 0 { credit = streamCredit(io, request) }
                     if offset > credit || size > credit - offset {
@@ -936,10 +1076,16 @@ fn frames(data: u8[], n: u64, level: u64, mut io: u64[],
                         return false
                     }
                 }
-                if kind != 6 && slot == 0 && io[31] != 0 {
+                if request == ~0 {
+                    // A late retransmission still earns its ACK. Its lane
+                    // belongs to a different stream now.
+                } else if kind != 6 && slot == 0 && io[31] != 0 {
                     word = 10 + request * 3
-                    if !mergeRegion(mut buf, mut seen, mut progress, request * io[27], io[27],
+                    if !mergeWindow(mut buf, mut seen, mut progress, request * io[27], io[originWord(request)], io[27],
                         word, word + 1, word + 2, offset, data, i, size, kind % 2 != 0) { return false }
+                } else if kind != 6 && slot == 0 && io[4306] != 0 {
+                    if !mergeWindow(mut buf, mut seen, mut progress, 0, io[4306] - 1, io[27],
+                        0, 1, 5, offset, data, i, size, kind % 2 != 0) { return false }
                 } else if kind == 6 && level == 2 {
                     if !qearly.crypto(mut io, offset, data, i, size) {
                         io[3849] = 1
@@ -978,12 +1124,17 @@ fn frames(data: u8[], n: u64, level: u64, mut io: u64[],
                         } else if target == 10 + io[10] {
                             if field.value > io[25] { io[25] = field.value }
                         } else if io[31] != 0 {
-                            if target % 4 == 0 && target / 4 < io[31] {
-                                word = 3200 + target / 4
-                                if word >= io.len { return false }
-                                if field.value > io[word] { io[word] = field.value }
+                            if target % 4 == 0 {
+                                lane = requestLane(io, target / 4)
+                                if lane < io[31] && field.value > io[sendWord(lane)] {
+                                    io[sendWord(lane)] = field.value
+                                }
                             }
-                        } else if target == 0 && field.value > io[15] { io[15] = field.value }
+                        } else if target == io[4336] * 4 && field.value > io[15] { io[15] = field.value }
+                    }
+                    if kind == 18 && io[10] == 0 {
+                        if field.value > (1 << 60) { return false }
+                        if field.value > io[4308] { io[4308] = field.value }
                     }
                     i = i + field.size
                 }
@@ -1081,6 +1232,7 @@ fn completeCrypto(data: u8[], n: u64, level: u64) -> u64 {
 fn controlStream(data: u8[], start: u64, stop: u64, server: bool, mut encoder: u8[], mut io: u64[]) -> u64 {
     info = array(5)
     state = 0
+    cutoff = ~0
     i = start
     while i < stop {
         kind = h3.varint_field(data, stop, i)
@@ -1103,8 +1255,13 @@ fn controlStream(data: u8[], start: u64, stop: u64, server: bool, mut encoder: u
             value = h3.varint_field(data, end, i)
             if value.size == 0 || value.size != length.value { return 262 } // H3_FRAME_ERROR
             if !server && kind.value == 13 { return 261 }
-            if !server && value.value % 4 != 0 { return 264 } // H3_ID_ERROR
-            if !server && value.value == 0 { return 256 } // The request was refused.
+            if !server {
+                if value.value % 4 != 0 || value.value > cutoff { return 264 } // H3_ID_ERROR
+                cutoff = value.value
+                io[4310] = 1 // Finish the accepted request, then retire.
+                if io[31] != 0 { io[4372] = cutoff + 1 }
+                else if cutoff <= io[4336] * 4 { return 256 } // The request was refused.
+            }
         } else if kind.value == 3 { return 264 }
         i = end
         state = next
@@ -1159,8 +1316,23 @@ fn terminate(data: u8[], n: u64, start: u64, kind: u64, io: u64[], mut progress:
         requests = streams
         if streams == 0 { requests = 1 }
         progress[fault] = 5
-        if own != (io[10] == 0) || (own && index >= requests) { return 0 }
+        if own != (io[10] == 0) { return 0 }
+        if own && streams == 0 {
+            if index > io[4336] { return 0 }
+            if index < io[4336] {
+                progress[fault] = 0
+                return i
+            }
+            index = 0
+        }
         progress[fault] = 4
+        if streams != 0 {
+            index = requestLane(io, index)
+            if index == ~0 {
+                progress[fault] = 0
+                return i
+            }
+        }
         if index >= requests { return 0 }
         if kind == 5 {
             stop = stopWord(streams, index)
@@ -1279,9 +1451,15 @@ fn h3Close(fd: u64, mut io: u64[], ids: u8[], key: u8[], next: u64) {
         packet[n + 2] = width
         n = n + 3 + h3.varint_write(next, mut packet, n + 3)
     }
-    packet[n] = 29
-    n = n + 1 + h3.varint_write(256, mut packet, n + 1) + 1 // H3_NO_ERROR, no reason
-    sendPacket(fd, mut io, ids, 2, key, packet, n)
+    // Send GOAWAY independently. A peer can enter QUIC draining before
+    // it dispatches HTTP events from a packet carrying CONNECTION_CLOSE.
+    // Give it a bounded opportunity to acknowledge the stream first.
+    io[2] = sock.now() + 100
+    if n > 0 && sendPacket(fd, mut io, ids, 2, key, packet, n) {
+        sock.kWait(fd, 0, 50)
+    }
+    close = [29, 65, 0, 0]
+    sendPacket(fd, mut io, ids, 2, key, close, 4)
 }
 
 fn instructionBudget(io: u64[], table: u8[], encoder: bool) -> u64 {
@@ -1299,7 +1477,7 @@ fn instructionBudget(io: u64[], table: u8[], encoder: bool) -> u64 {
 fn sendInstructions(fd: u64, mut io: u64[], ids: u8[], key: u8[], table: u8[],
     encoder: bool, data: u8[], n: u64) -> bool {
     if n == 0 || n > instructionBudget(io, table, encoder) { return false }
-    packet = bytes(288)
+    packet = bytes(704)
     packet[0] = 14
     packet[1] = 10 + io[10]
     if encoder { packet[1] = 6 + io[10] }
@@ -1323,7 +1501,7 @@ fn flushDecoder(fd: u64, mut io: u64[], ids: u8[], key: u8[], mut table: u8[]) -
     outstanding = 0
     for j in 0..16 { if io[32 + 150 * j] != 0 { outstanding = outstanding + 1 } }
     if outstanding >= 12 { return true }
-    data = bytes(72)
+    data = bytes(648)
     if !linuxsys.copy(mut data, 0, table, 64, n) { return false }
     if more > 0 {
         end = hpack.putInt(mut data, n, 6, 0, more)
@@ -1366,7 +1544,8 @@ fn compressResponse(fd: u64, mut io: u64[], ids: u8[], key: u8[], mut table: u8[
 // Receive the first request or the final response of a single-stream
 // exchange. Save decoded bytes before acknowledging, since a future
 // encoder instruction may evict a referenced entry as soon as we do.
-// info: frame end, decoded size, number of interim responses.
+// info: frame end, decoded size, number of interim responses. Clients with
+// a fourth word acknowledge dynamic trailers exactly once before reusing.
 fn readApplication(fd: u64, mut io: u64[], ids: u8[], key: u8[], data: u8[], progress: u64[],
     mut decoder: u8[], mut encoder: u8[], mut fields: u8[], mut info: u64[]) -> u64 {
     server = io[10] != 0
@@ -1378,6 +1557,21 @@ fn readApplication(fd: u64, mut io: u64[], ids: u8[], key: u8[], data: u8[], pro
     if progress[resetWord(io[31], 0)] != 0 { return ~0 }
     n = progress[1]
     finished = progress[0] == n + 1
+    result = readSections(server, io[4336], data, n, finished, mut decoder, mut fields, mut info)
+    if result == ~0 - 1 {
+        h3Error(fd, mut io, ids, key, 512)
+        return ~0
+    }
+    if result == ~0 || !flushDecoder(fd, mut io, ids, key, mut decoder) { return ~0 }
+    if control == 0 || qtable.pending(decoder) != 0 { return 0 }
+    return result
+}
+
+// Each lane owns its own decoded section and cursor. Only the decoder
+// table is shared. Decode a newly contiguous prefix before returning
+// credit to the peer. ~0 is a message error, ~0-1 a QPACK error.
+fn readSections(server: bool, ordinal: u64, data: u8[], n: u64, finished: bool,
+    mut decoder: u8[], mut fields: u8[], mut info: u64[]) -> u64 {
     waiting = false
     incomplete = false
     while !incomplete && info[1] == 0 && info[0] < n {
@@ -1385,9 +1579,10 @@ fn readApplication(fd: u64, mut io: u64[], ids: u8[], key: u8[], data: u8[], pro
         kind = h3.varint_field(data, n, pos)
         if kind.size == 0 { incomplete = true }
         else if kind.value == 1 {
-            head = h3.readSection(mut decoder, 0, data, pos, n, mut fields)
+            // qtable encodes the request ordinal as a wire ID for feedback.
+            head = h3.readSection(mut decoder, ordinal, data, pos, n, mut fields)
             if head.end == ~0 {
-                h3Error(fd, mut io, ids, key, 512)
+                if head.error == 512 { return ~0 - 1 }
                 return ~0
             }
             if head.size == 0 {
@@ -1416,8 +1611,21 @@ fn readApplication(fd: u64, mut io: u64[], ids: u8[], key: u8[], data: u8[], pro
             else { info[0] = at + length.value }
         }
     }
-    if !flushDecoder(fd, mut io, ids, key, mut decoder) { return ~0 }
-    if !finished || waiting || control == 0 || qtable.pending(decoder) != 0 { return 0 }
+    if !server && finished && info[1] != 0 && info.len >= 4 && info[3] == 0 {
+        end = bodyEnd(data, n, info[0])
+        if end > n { return ~0 }
+        if end < n {
+            trailer = heap(8192)
+            section = h3.readSection(mut decoder, ordinal, data, end, n, mut trailer)
+            if section.error == 512 { return ~0 - 1 }
+            if section.blocked { waiting = true }
+            else if section.end <= end || section.end > n || !h2client.trailers(trailer, section.size) {
+                return ~0
+            }
+        }
+        if !waiting { info[3] = 1 }
+    }
+    if !finished || waiting { return 0 }
     if info[1] == 0 { return ~0 }
     return n
 }
@@ -1755,19 +1963,191 @@ fn sendResponse(fd: u64, mut io: u64[], mut ids: u8[], state: u8[], key: u8[],
     return sendDuplex(fd, mut io, mut ids, state, key, data, n, mut datagram, mut buf, mut fields, mut info) != 0
 }
 
+// A stream cursor keeps the next frame offset relative to the window,
+// request_next state, interim count, declared and delivered body lengths,
+// and the remaining length and type of a partially received payload.
+// Return 1 only at a clean FIN, 0 to wait, ~0 if the consumer has stopped,
+// or the HTTP/3 error code. DATA can be longer than the entire window.
+fn streamFrames(data: u8[], n: u64, finished: bool, headOnly: bool, mut cursor: u64[],
+    mut decoder: u8[], mut fields: u8[], job: u64, emit: fn(u64, u64, u8[], u64, u64) -> bool) -> u64 {
+    event = array(2)
+    while true {
+        result = streamEvent(data, n, finished, headOnly, mut cursor, mut decoder, mut fields, 0, mut event)
+        if result == 2 {
+            if !emit(job, 0, data, event[0], event[1]) { return ~0 }
+        } else if result == 3 {
+            if !emit(job, event[0], fields, 0, event[1]) { return ~0 }
+        } else { return result }
+    }
+    return ~0
+}
+
+// A single step is shared by dedicated transfers and connection owners.
+// 2 describes a DATA span (offset, length), 3 a final head (status, size).
+fn streamEvent(data: u8[], n: u64, finished: bool, headOnly: bool, mut cursor: u64[],
+    mut decoder: u8[], mut fields: u8[], ordinal: u64, mut event: u64[]) -> u64 {
+    while cursor[0] < n {
+        at = cursor[0]
+        if cursor[5] != 0 {
+            take = n - at
+            if take > cursor[5] { take = cursor[5] }
+            cursor[5] = cursor[5] - take
+            cursor[0] = at + take
+            if cursor[6] == 0 {
+                event[0] = at
+                event[1] = take
+                cursor[4] = cursor[4] + take
+                return 2
+            }
+        } else {
+            kind = h3.varint_field(data, n, at)
+            size = h3.varint_field(data, n, at + kind.size)
+            if kind.size == 0 || size.size == 0 {
+                if finished { return 262 }
+                return 0
+            }
+            step = h3.request_next(cursor[1], kind.value)
+            if step == 99 || kind.value == 5 { return 261 }
+            if kind.value == 1 {
+                section = h3.readSection(mut decoder, ordinal, data, at, n, mut fields)
+                if section.end == ~0 {
+                    if section.error == 431 { return 263 }
+                    if section.error == 400 { return 270 }
+                    return section.error
+                }
+                if section.end == at {
+                    if finished && !section.blocked { return 262 }
+                    return 0
+                }
+                if step == 3 {
+                    if !h2client.trailers(fields, section.size) { return 270 }
+                } else {
+                    head = h2client.responseWithin(fields, section.size, 1_073_741_824, headOnly)
+                    if head.status == 0 { return 270 }
+                    if head.status < 200 {
+                        cursor[2] = cursor[2] + 1
+                        if cursor[2] > 8 { return 263 }
+                        step = 0
+                    } else {
+                        cursor[3] = head.declared
+                        cursor[0] = section.end
+                        cursor[1] = step
+                        event[0] = head.status
+                        event[1] = section.size
+                        return 3
+                    }
+                }
+                cursor[0] = section.end
+            } else {
+                if kind.value == 0 && (size.value > 1_073_741_824 - cursor[4] ||
+                    size.value > cursor[3] - cursor[4]) { return 270 }
+                cursor[0] = at + kind.size + size.size
+                cursor[5] = size.value
+                cursor[6] = kind.value
+            }
+            cursor[1] = step
+        }
+    }
+    if !finished { return 0 }
+    if cursor[5] != 0 { return 262 }
+    if cursor[1] == 0 || (cursor[3] != ~0 && cursor[4] != cursor[3]) { return 270 }
+    return 1
+}
+
+// Keep the control streams fixed after the response arena. Sliding moves
+// unread bytes, including any suffixes waiting on a gap, but never changes
+// their absolute offsets in the range map or grants credit for unread data.
+fn streamReply(fd: u64, mut io: u64[], ids: u8[], key: u8[], mut buf: u8[], progress: u64[],
+    mut decoder: u8[], mut encoder: u8[], mut fields: u8[], mut cursor: u64[], headOnly: bool,
+    job: u64, emit: fn(u64, u64, u8[], u64, u64) -> bool) -> u64 {
+    if progress[resetWord(0, 0)] != 0 { return ~0 }
+    control = controls(buf, progress, false, mut decoder, mut encoder, mut io)
+    if control > 1 {
+        h3Error(fd, mut io, ids, key, control)
+        return ~0
+    }
+    if control == 0 { return 0 }
+    origin = io[4306] - 1
+    n = progress[1] - origin
+    finished = progress[0] == progress[1] + 1
+    result = streamFrames(buf, n, finished, headOnly, mut cursor, mut decoder, mut fields, job, emit)
+    if result > 1 {
+        if result != ~0 { h3Error(fd, mut io, ids, key, result) }
+        return ~0
+    }
+    if !flushDecoder(fd, mut io, ids, key, mut decoder) { return ~0 }
+    consumed = cursor[0]
+    if !finished && consumed >= io[27] / 2 {
+        // Bound total wire overhead, including extension and empty frames.
+        if origin + consumed > 2_147_483_648 { return ~0 }
+        remaining = progress[5] - origin - consumed
+        if !linuxsys.moveWithin(mut buf, 0, consumed, remaining) { return ~0 }
+        cursor[0] = 0
+        io[4306] = io[4306] + consumed
+        if !grantCredit(fd, mut io, ids, key, progress) { return ~0 }
+    }
+    if qtable.pending(decoder) != 0 { return 0 }
+    return result
+}
+
+fn noSink(job: u64, status: u64, data: u8[], offset: u64, n: u64) -> bool { return false }
+fn noSource(job: u64, offset: u64, mut data: u8[], n: u64) -> bool { return false }
+
 // Clients can receive the peer's SETTINGS or response while a request
 // is still in flight. Preserve the same reassembly state until FIN.
 // Return the size of the complete response, 1 on server send, 0 on error.
 fn sendDuplex(fd: u64, mut io: u64[], mut ids: u8[], state: u8[], key: u8[],
     data: u8[], n: u64, mut datagram: u8[], mut buf: u8[], mut fields: u8[], mut info: u64[]) -> u64 {
-    if n == 0 || n > data.len || info.len < 3 { return 0 }
+    return duplex(fd, mut io, mut ids, state, key, data, n, mut datagram, mut buf, mut fields,
+        mut info, false, 0, noSink, 0, 0, noSource)
+}
+
+// A nonzero job consumes the response as it arrives. A source supplies
+// additional request bytes after the in-memory prefix. Retained QUIC
+// packets own retransmission bytes, so each file block is read once.
+fn duplex(fd: u64, mut io: u64[], mut ids: u8[], state: u8[], key: u8[], data: u8[], prefix: u64,
+    mut datagram: u8[], mut buf: u8[], mut fields: u8[], mut info: u64[], headOnly: bool,
+    job: u64, emit: fn(u64, u64, u8[], u64, u64) -> bool, source: u64, upload: u64,
+    read: fn(u64, u64, mut u8[], u64) -> bool) -> u64 {
     decoder = heap(qtable.size())
     encoder = heap(qtable.size())
+    seen = heap(mapBytes())
+    progress = array(progressWords(0))
+    return exchangeMessage(fd, mut io, mut ids, state, key, data, prefix, mut datagram, mut buf,
+        mut fields, mut info, headOnly, job, emit, source, upload, read, mut decoder, mut encoder,
+        mut seen, mut progress)
+}
+
+fn ackReceived(fd: u64, mut io: u64[], ids: u8[], key: u8[], progress: u64[]) -> bool {
+    if progress[9] == 0 { return true }
+    ack = bytes(12)
+    ack[0] = 2
+    width = h3.varint_write(io[19], mut ack, 1)
+    return width != 0 && transmit(fd, mut io, ids, 2, key, ack, width + 4)
+}
+
+fn exchangeMessage(fd: u64, mut io: u64[], mut ids: u8[], state: u8[], key: u8[], data: u8[], prefix: u64,
+    mut datagram: u8[], mut buf: u8[], mut fields: u8[], mut info: u64[], headOnly: bool,
+    job: u64, emit: fn(u64, u64, u8[], u64, u64) -> bool, source: u64, upload: u64,
+    read: fn(u64, u64, mut u8[], u64) -> bool, mut decoder: u8[], mut encoder: u8[],
+    mut seen: u8[], mut progress: u64[]) -> u64 {
+    if prefix == 0 || prefix > data.len || info.len < 3 || upload > 1_073_741_824 { return 0 }
+    if job != 0 {
+        if io[10] != 0 || io[31] != 0 || io[27] != 262144 ||
+            buf.len != io[27] + controlBytes() || info.len < 7 { return 0 }
+        io[4306] = 1
+    }
+    n = prefix + upload
+    capacity = upload
+    if capacity > 65536 { capacity = 65536 }
+    block = heap(capacity)
+    start = prefix
+    end = prefix + capacity
+    if upload != 0 && (source == 0 || earlyAccepted(io) || !read(source, 0, mut block, capacity)) { return 0 }
+    stream = io[4336] * 4
     packet = bytes(1100)
     rx = bytes(44)
     payload = bytes(1350)
-    seen = heap(mapBytes())
-    progress = array(progressWords(0))
     if !keys(state, io, ids, 2, false, mut rx) { return 0 }
     sent = 0
     if io[10] == 0 && earlyAccepted(io) {
@@ -1779,37 +2159,58 @@ fn sendDuplex(fd: u64, mut io: u64[], mut ids: u8[], state: u8[], key: u8[],
         for j in 0..16 { if io[32 + 150 * j] != 0 { outstanding = outstanding + 1 } }
         if sent == n || outstanding >= 12 || io[14] == 0 || sent >= io[15] {
             got = ingest(fd, state, mut io, mut ids, 2, rx, key, mut datagram, mut payload, mut buf, mut seen, mut progress)
-            if got == 0 { return 0 }
-            if progress[9] != 0 {
-                packet[0] = 2
-                width = h3.varint_write(io[19], mut packet, 1)
-                for j in 0..3 { packet[1 + width + j] = 0 }
-                if !transmit(fd, mut io, ids, 2, key, packet, width + 4) { return 0 }
-            }
+            if got == 0 || !ackReceived(fd, mut io, ids, key, progress) { return 0 }
             if io[10] == 0 {
                 // The server may answer early and refuse the rest of the
                 // upload. The response is still valid (RFC 9114 section 4.1).
                 stopped = progress[stopWord(0, 0)]
                 if stopped != 0 && sent < n {
-                    if !resetStream(fd, mut io, ids, key, 0, stopped - 1, sent) { return 0 }
+                    if !resetStream(fd, mut io, ids, key, stream, stopped - 1, sent) { return 0 }
+                    io[4313] = 1
                     sent = n
                 }
-                size = readApplication(fd, mut io, ids, key, buf, progress, mut decoder, mut encoder, mut fields, mut info)
+                size = 0
+                if io[4306] != 0 {
+                    size = streamReply(fd, mut io, ids, key, mut buf, progress, mut decoder, mut encoder,
+                        mut fields, mut info, headOnly, job, emit)
+                } else {
+                    size = readApplication(fd, mut io, ids, key, buf, progress, mut decoder, mut encoder, mut fields, mut info)
+                }
                 if size == ~0 { return 0 }
-                if size > 0 { return size }
+                if size > 0 {
+                    if sent < n { io[4313] = 1 }
+                    return size
+                }
             }
         } else {
             take = n - sent
             if take > 1050 { take = 1050 }
             if take > io[14] { take = io[14] }
             if take > io[15] - sent { take = io[15] - sent }
+            if sent < prefix {
+                if take > prefix - sent { take = prefix - sent }
+            } else {
+                if sent == end {
+                    start = sent
+                    amount = n - sent
+                    if amount > capacity { amount = capacity }
+                    if !read(source, sent - prefix, mut block, amount) {
+                        resetStream(fd, mut io, ids, key, stream, 268, sent)
+                        return 0
+                    }
+                    end = start + amount
+                }
+                if take > end - sent { take = end - sent }
+            }
             packet[0] = 14
-            packet[1] = 0
             if sent + take == n { packet[0] = 15 }
-            i = 2 + h3.varint_write(sent, mut packet, 2)
+            i = 1 + h3.varint_write(stream, mut packet, 1)
+            i = i + h3.varint_write(sent, mut packet, i)
             i = i + h3.varint_write(take, mut packet, i)
-            if !linuxsys.copy(mut packet, i, data, sent, take) ||
-                !transmit(fd, mut io, ids, 2, key, packet, i + take) { return 0 }
+            if sent < prefix {
+                if !linuxsys.copy(mut packet, i, data, sent, take) { return 0 }
+            } else if !linuxsys.copy(mut packet, i, block, sent - start, take) { return 0 }
+            if !transmit(fd, mut io, ids, 2, key, packet, i + take) { return 0 }
             io[14] = io[14] - take
             io[30] = io[30] + take
             sent = sent + take
@@ -1818,14 +2219,514 @@ fn sendDuplex(fd: u64, mut io: u64[], mut ids: u8[], state: u8[], key: u8[],
     return 1
 }
 
-fn message(fields: u8[], used: u64, body: u8[], n: u64, mut out: u8[]) -> u64 {
-    if n > 16777216 || n > body.len { return 0 }
+// A lane can be reused after both directions finish. It carries a token,
+// deadline, HEAD flag, upload length and offset, cancellation state, the
+// seven cursor words used by readSections or streamEvent, and the upload
+// slot. A cancelled response stays mapped until the peer supplies a final
+// size by FIN or RESET_STREAM, but its upload slot is immediately reusable.
+fn clientWords() -> u64 { return 14 }
+
+fn openClient(mut io: u64[], mut lanes: u64[], j: u64, token: u64, deadline: u64,
+    headOnly: bool, streaming: bool, n: u64, slot: u64) {
+    io[numberWord(j)] = io[4352]
+    io[4352] = io[4352] + 1
+    io[sendWord(j)] = io[4307]
+    if streaming { io[4373 + j] = 1 }
+    at = j * clientWords()
+    lanes[at] = token
+    lanes[at + 1] = deadline
+    if headOnly { lanes[at + 2] = 1 }
+    lanes[at + 3] = n
+    lanes[at + 13] = slot
+}
+
+fn startClient(mut io: u64[], mut lanes: u64[], j: u64, token: u64, deadline: u64,
+    headOnly: bool, streaming: bool, request: u8[], n: u64, mut uploads: u8[]) -> bool {
+    if n == 0 || n > request.len || n > io[27] || token == 0 ||
+        !linuxsys.copy(mut uploads, j * io[27], request, 0, n) { return false }
+    openClient(mut io, mut lanes, j, token, deadline, headOnly, streaming, n, j)
+    return true
+}
+
+// Pending jobs share the existing upload arena with open streams. This
+// lets the owner read through a request queued behind MAX_STREAMS to a
+// cancellation without assigning an ID or reserving any more body memory.
+// Each upload slot has six queue words: token, deadline, method, streaming,
+// encoded length and arrival order. Only a nonzero token occupies a slot.
+fn clientUpload(lanes: u64[], pending: u64[], streams: u64) -> u64 {
+    busy = 0
+    for j in 0..streams {
+        at = j * clientWords()
+        if lanes[at + 5] == 0 && lanes[at + 4] < lanes[at + 3] {
+            busy = busy | (1 << lanes[at + 13])
+        }
+    }
+    for j in 0..streams {
+        if pending[6 * j] == 0 && (busy & (1 << j)) == 0 { return j }
+    }
+    return streams
+}
+
+fn queueClient(mut pending: u64[], slot: u64, order: u64, info: u64[], request: u8[], n: u64,
+    mut uploads: u8[], capacity: u64) -> bool {
+    if info[4] == 0 || n == 0 || n > capacity || slot >= pending.len / 6 ||
+        !linuxsys.copy(mut uploads, slot * capacity, request, 0, n) { return false }
+    at = 6 * slot
+    pending[at] = info[4]
+    pending[at + 1] = info[3]
+    pending[at + 2] = info[5]
+    pending[at + 3] = info[6]
+    pending[at + 4] = n
+    pending[at + 5] = order
+    return true
+}
+
+// Expire or refuse queued tokens independently, even when no wire stream
+// is available. A late cancellation of an unsent job needs no QUIC reset.
+fn admitClients(mut io: u64[], mut lanes: u64[], mut pending: u64[], draining: bool, job: u64,
+    next: fn(u64, u64, u8[], u8[], mut u8[], mut u64[]) -> u64) -> bool {
+    streams = io[31]
+    now = sock.now()
+    for k in 0..streams {
+        at = k * 6
+        if pending[at] != 0 && (draining || pending[at + 1] <= now) {
+            info = array(8)
+            info[3] = pending[at + 1]
+            info[4] = pending[at]
+            info[5] = pending[at + 2]
+            info[6] = pending[at + 3]
+            empty = bytes(1)
+            unused = bytes(1)
+            if next(job, 3, empty, empty, mut unused, mut info) == ~0 { return false }
+            pending[at] = 0
+        }
+    }
+    if draining { return true }
+    for j in 0..streams {
+        if io[4352] >= io[4308] || io[4352] >= (1 << 30) { break }
+        if lanes[j * clientWords()] != 0 { continue }
+        first = pending.len
+        for k in 0..streams {
+            at = k * 6
+            if pending[at] != 0 && (first == pending.len || pending[at + 5] < pending[first + 5]) {
+                first = at
+            }
+        }
+        if first == pending.len || pending[first + 1] <= sock.now() { break }
+        openClient(mut io, mut lanes, j, pending[first], pending[first + 1], pending[first + 2] != 0,
+            pending[first + 3] != 0, pending[first + 4], first / 6)
+        pending[first] = 0
+    }
+    return true
+}
+
+fn retireClient(mut io: u64[], mut lanes: u64[], j: u64, mut seen: u8[], mut progress: u64[]) {
+    word = 10 + 3 * j
+    io[4353] = io[4353] + progress[word] - 1
+    io[numberWord(j)] = ~0
+    io[creditWord(j)] = 0
+    io[originWord(j)] = 0
+    io[4373 + j] = 0
+    for i in word..word + 3 { progress[i] = 0 }
+    progress[resetWord(io[31], j)] = 0
+    progress[stopWord(io[31], j)] = 0
+    start = (4 + j) * 8 * rangeLimit()
+    for i in start..start + 8 * rangeLimit() { seen[i] = 0 }
+    at = j * clientWords()
+    for i in at..at + clientWords() { lanes[i] = 0 }
+}
+
+fn clientFlight(io: u64[]) -> u64 {
+    count = 0
+    for j in 0..16 { if io[32 + 150 * j] != 0 { count = count + 1 } }
+    return count
+}
+
+// Offer one datagram per live upload in turn. A stream waiting for
+// MAX_STREAM_DATA cannot block sends on a different stream.
+fn writeClients(fd: u64, mut io: u64[], ids: u8[], key: u8[], uploads: u8[],
+    mut lanes: u64[], progress: u64[], first: u64) -> u64 {
+    used = clientFlight(io)
+    packet = bytes(1100)
+    turn = first
+    for k in 0..io[31] {
+        if used >= 12 || io[14] == 0 { break }
+        j = (first + k) % io[31]
+        at = j * clientWords()
+        sent = lanes[at + 4]
+        n = lanes[at + 3]
+        if sent == n || sent >= io[sendWord(j)] || lanes[at + 5] != 0 ||
+            progress[stopWord(io[31], j)] != 0 || sock.now() >= lanes[at + 1] { continue }
+        take = n - sent
+        if take > 1050 { take = 1050 }
+        if take > io[14] { take = io[14] }
+        if take > io[sendWord(j)] - sent { take = io[sendWord(j)] - sent }
+        packet[0] = 14
+        if sent + take == n { packet[0] = 15 }
+        i = 1 + h3.varint_write(requestNumber(io, j) * 4, mut packet, 1)
+        i = i + h3.varint_write(sent, mut packet, i)
+        i = i + h3.varint_write(take, mut packet, i)
+        if !linuxsys.copy(mut packet, i, uploads, lanes[at + 13] * io[27] + sent, take) ||
+            !transmit(fd, mut io, ids, 2, key, packet, i + take) { return ~0 }
+        io[14] = io[14] - take
+        io[30] = io[30] + take
+        lanes[at + 4] = sent + take
+        used = used + 1
+        turn = j + 1
+    }
+    return turn
+}
+
+// Return 1 once a reply is complete. A blocked section keeps its own
+// cursor and is retried when the shared encoder stream advances.
+fn readClient(data: u8[], n: u64, finished: bool, ordinal: u64, mut cursor: u64[],
+    mut decoder: u8[], mut fields: u8[], mut request: u8[], mut info: u64[], job: u64,
+    next: fn(u64, u64, u8[], u8[], mut u8[], mut u64[]) -> u64) -> u64 {
+    if info[6] == 0 {
+        size = readSections(false, ordinal, data, n, finished, mut decoder, mut fields, mut cursor)
+        if size == ~0 - 1 { return 512 }
+        if size == ~0 { return 270 }
+        if size == 0 { return 0 }
+        return 1
+    }
+    event = array(2)
+    while true {
+        result = streamEvent(data, n, finished, info[5] != 0, mut cursor, mut decoder, mut fields, ordinal, mut event)
+        if result == 2 {
+            info[2] = event[1]
+            info[7] = event[0]
+            if next(job, 5, data, fields, mut request, mut info) == ~0 { return ~0 }
+        } else if result == 3 {
+            info[0] = event[0]
+            info[1] = event[1]
+            if next(job, 4, data, fields, mut request, mut info) == ~0 { return ~0 }
+        } else { return result }
+    }
+    return ~0
+}
+
+// Report a success or a stream-scoped failure once. State 1 means a
+// local cancellation, 2 a terminal failure, 3 waiting for final size.
+fn finishClient(fd: u64, mut io: u64[], ids: u8[], key: u8[], mut lanes: u64[],
+    j: u64, data: u8[], fields: u8[], mut decoder: u8[], mut request: u8[], mut info: u64[],
+    mut seen: u8[], mut progress: u64[], job: u64, reusable: bool,
+    next: fn(u64, u64, u8[], u8[], mut u8[], mut u64[]) -> u64) -> u64 {
+    at = j * clientWords()
+    state = lanes[at + 5]
+    word = 10 + 3 * j
+    known = progress[word] != 0
+    ordinal = requestNumber(io, j)
+    result = 1
+    if state < 3 {
+        if state != 0 {
+            if !known && !stopSending(fd, mut io, ids, key, ordinal * 4, 268) { return ~0 }
+            h3.abandonSections(mut decoder, ordinal)
+        }
+        if state != 1 {
+            event = 1
+            if !reusable { event = 0 }
+            if info[6] != 0 { event = 6 }
+            if state == 2 { event = 3 }
+            info[0] = lanes[at + 6]
+            info[1] = lanes[at + 7]
+            info[2] = progress[word + 1]
+            result = next(job, event, data, fields, mut request, mut info)
+        }
+        lanes[at + 5] = 3
+    }
+    if known { retireClient(mut io, mut lanes, j, mut seen, mut progress) }
+    return result
+}
+
+fn advanceClient(fd: u64, mut io: u64[], ids: u8[], key: u8[], mut lanes: u64[],
+    j: u64, mut data: u8[], mut sections: u8[], mut fields: u8[], mut decoder: u8[],
+    mut request: u8[], mut seen: u8[], mut progress: u64[], job: u64,
+    next: fn(u64, u64, u8[], u8[], mut u8[], mut u64[]) -> u64,
+    settings: bool, reusable: bool) -> u64 {
+    at = j * clientWords()
+    word = 10 + 3 * j
+    if lanes[at + 5] == 3 {
+        if progress[word] != 0 { retireClient(mut io, mut lanes, j, mut seen, mut progress) }
+        return 1
+    }
+    ordinal = requestNumber(io, j)
+    if lanes[at + 5] == 0 && (progress[resetWord(io[31], j)] != 0 ||
+        sock.now() >= lanes[at + 1] || (io[4372] != 0 && ordinal * 4 >= io[4372] - 1)) {
+        lanes[at + 5] = 2
+    }
+    info = array(8)
+    info[3] = lanes[at + 1]
+    info[4] = lanes[at]
+    info[5] = lanes[at + 2]
+    info[6] = io[4373 + j]
+    origin = io[originWord(j)]
+    base = j * io[27]
+    n = progress[word + 1] - origin
+    finished = progress[word] == progress[word + 1] + 1
+    complete = false
+    // At most eight informational responses, a final response and a
+    // trailer can queue ten six-byte QPACK acknowledgments in this step.
+    if lanes[at + 5] == 0 && settings && qtable.pending(decoder) + 64 <= qtable.feedbackBytes() &&
+        (n != 0 || finished) {
+        cursor = array(7)
+        for k in 0..7 { cursor[k] = lanes[at + 6 + k] }
+        previous = cursor[1]
+        result = readClient(view(data, base, n), n, finished, ordinal, mut cursor, mut decoder,
+            mut fields, mut request, mut info, job, next)
+        if result == ~0 { return ~0 }
+        if result == 512 {
+            h3Error(fd, mut io, ids, key, result)
+            return ~0
+        }
+        if result > 1 { lanes[at + 5] = 2 }
+        complete = result == 1
+        if info[6] == 0 {
+            if previous == 0 && cursor[1] > 0 &&
+                !linuxsys.copy(mut sections, j * 8192, fields, 0, cursor[1]) { return ~0 }
+        } else if !finished && cursor[0] >= 131072 {
+            // Retain every byte beyond the contiguous prefix, including
+            // any spans already received after a gap.
+            consumed = cursor[0]
+            remaining = progress[word + 2] - origin - consumed
+            if !linuxsys.moveWithin(mut data, base, base + consumed, remaining) { return ~0 }
+            io[originWord(j)] = origin + consumed
+            if io[originWord(j)] > 2_147_483_648 { lanes[at + 5] = 2 }
+            cursor[0] = 0
+        }
+        for k in 0..7 { lanes[at + 6 + k] = cursor[k] }
+    }
+    // A peer may stop the upload while still returning a valid response.
+    // Send any necessary reset before freeing the upload's storage.
+    stopped = progress[stopWord(io[31], j)]
+    ending = complete || lanes[at + 5] != 0
+    if (stopped != 0 || ending) && lanes[at + 4] < lanes[at + 3] {
+        if clientFlight(io) == 16 { return 1 }
+        reason = 268
+        if stopped != 0 { reason = stopped - 1 }
+        if !resetStream(fd, mut io, ids, key, ordinal * 4, reason, lanes[at + 4]) { return ~0 }
+        lanes[at + 4] = lanes[at + 3]
+    }
+    if !ending || (progress[word] == 0 && clientFlight(io) == 16) ||
+        (lanes[at + 5] != 0 && qtable.pending(decoder) + 6 > qtable.feedbackBytes()) { return 1 }
+    return finishClient(fd, mut io, ids, key, mut lanes, j, view(data, base, n),
+        view(sections, j * 8192, 8192), mut decoder, mut request, mut info,
+        mut seen, mut progress, job, reusable, next)
+}
+
+// Leave headroom for outstanding QPACK instructions and active replies.
+// Stream IDs are monotonic and independent of the number of live lanes.
+fn reusable(io: u64[], progress: u64[], decoder: u8[]) -> bool {
+    if io[4352] >= (1 << 30) || io[4307] == 0 || io[4310] != 0 || io[21] != 0 ||
+        io[13] >= 4_000_000 || qtable.sent(decoder) >= 8192 { return false }
+    for i in 2..5 { if progress[i] >= 8192 { return false } }
+    return true
+}
+
+fn clientIdle(io: u64[]) -> u64 {
+    idle = 5000
+    if io[4309] != 0 && io[4309] < idle * 2 { idle = io[4309] / 2 }
+    return sock.now() + idle
+}
+
+// One owner retains the socket, retransmissions and QPACK state. The
+// initial token is job. Each report carries the deadline, token, HEAD
+// flag and streaming flag in info[3..7]. Event 2 accepts another request,
+// returning its length and these four words. On entry, info[0] bit 0
+// allows an idle probe ACK, bit 1 accepts a request into the local queue.
+// ~1 yields, ~2 cancels info[4], ~3 holds a probe for fresh wire credit.
+// Event 1 returns a buffered reply (0 for a retiring connection), with
+// header end, decoded size and response size in info[0..3]. Event 3 is a
+// stream failure, 4 final headers (status and size), 5 DATA (offset
+// info[7], count info[2]), 6 a streaming FIN. Return 1 to continue.
+// Zero requests a drain and ~0 signals an IPC failure.
+fn persistent(fd: u64, mut io: u64[], mut ids: u8[], state: u8[], key: u8[],
+    mut request: u8[], n: u64, mut datagram: u8[], mut fields: u8[], job: u64,
+    firstHead: bool, firstStream: bool,
+    next: fn(u64, u64, u8[], u8[], mut u8[], mut u64[]) -> u64,
+    ready: fn(u64, u64, u64) -> u64) -> bool {
+    if io.len < 4608 || io[10] != 0 || io[31] != 0 || io[4306] != 0 || io[4336] != 0 ||
+        io[27] < 262144 || io[27] > 16777216 + 32768 || fields.len < 8192 ||
+        earlyAccepted(io) || io[4308] == 0 { return false }
+    rx = bytes(44)
+    if !keys(state, io, ids, 2, false, mut rx) { return false }
+    result = clientLoop(fd, mut io, mut ids, state, key, rx, mut request, n, mut datagram,
+        mut fields, job, firstHead, firstStream, next, ready)
+    hkdf.wipe(mut rx)
+    return result
+}
+
+fn clientLoop(fd: u64, mut io: u64[], mut ids: u8[], state: u8[], key: u8[], rx: u8[],
+    mut request: u8[], n: u64, mut datagram: u8[], mut fields: u8[], job: u64,
+    firstHead: bool, firstStream: bool,
+    next: fn(u64, u64, u8[], u8[], mut u8[], mut u64[]) -> u64,
+    ready: fn(u64, u64, u64) -> u64) -> bool {
+    streams = 32
+    io[31] = streams
+    for j in 0..streams { io[numberWord(j)] = ~0 }
+    decoder = heap(qtable.size())
+    encoder = heap(qtable.size())
+    progress = array(progressWords(streams))
+    seen = heap(rangeBytes(streams))
+    lanes = array(streams * clientWords())
+    pending = array(streams * 6)
+    order = 0
+    sections = heap(streams * 8192)
+    data = heap(streams * io[27] + controlBytes())
+    uploads = heap(streams * io[27])
+    if !startClient(mut io, mut lanes, 0, job, io[2], firstHead, firstStream, request, n, mut uploads) {
+        return false
+    }
+    payload = bytes(1350)
+    settings = false
+    draining = false
+    heldProbe = false
+    probeUntil = 0
+    inputClosed = false
+    notified = 0
+    turn = 0
+    idle = 0
+    active = 1
+    io[2] = io[2] + 50
+    while true {
+        got = ingest(fd, state, mut io, mut ids, 2, rx, key, mut datagram, mut payload,
+            mut data, mut seen, mut progress)
+        if got == 0 { return active == 0 }
+        if got != ~0 {
+            if io[21] == 0 && !ackReceived(fd, mut io, ids, key, progress) { return false }
+            control = controls(data, progress, false, mut decoder, mut encoder, mut io)
+            if control > 1 {
+                h3Error(fd, mut io, ids, key, control)
+                return false
+            }
+            settings = control == 1
+        }
+        if !reusable(io, progress, decoder) { draining = true }
+        for j in 0..streams {
+            if lanes[j * clientWords()] == 0 { continue }
+            result = advanceClient(fd, mut io, ids, key, mut lanes, j, mut data, mut sections,
+                mut fields, mut decoder, mut request, mut seen, mut progress, job, next, settings, !draining)
+            if result == ~0 { return false }
+            if result == 0 { draining = true }
+        }
+        if io[21] == 0 && (!flushDecoder(fd, mut io, ids, key, mut decoder) ||
+            !grantCredit(fd, mut io, ids, key, progress)) { return false }
+        if !admitClients(mut io, mut lanes, mut pending, draining, job, next) { return false }
+        now = sock.now()
+        free = streams
+        waiting = false
+        latest = 0
+        earliest = ~0
+        count = 0
+        for j in 0..streams {
+            at = j * clientWords()
+            if lanes[at] == 0 {
+                if free == streams { free = j }
+            } else if lanes[at + 5] != 3 {
+                count = count + 1
+                deadline = lanes[at + 1]
+                if deadline > latest { latest = deadline }
+                if lanes[at + 5] == 0 && deadline < earliest { earliest = deadline }
+            }
+            if pending[6 * j] != 0 {
+                waiting = true
+                count = count + 1
+                deadline = pending[6 * j + 1]
+                if deadline > latest { latest = deadline }
+                if deadline < earliest { earliest = deadline }
+            }
+        }
+        if io[21] != 0 { return count == 0 }
+        if count == 0 {
+            if active != 0 { idle = clientIdle(io) }
+            if draining || now >= idle { return true }
+            latest = idle
+            earliest = idle
+            io[4311] = 1
+        } else { io[4311] = 0 }
+        active = count
+        if latest < now { latest = now }
+        io[2] = latest + 50
+        before = io[30]
+        turn = writeClients(fd, mut io, ids, key, uploads, mut lanes, progress, turn)
+        if turn == ~0 { return false }
+        // A probe is sent before the caller commits request bytes to an
+        // idle connection. Hold just that probe while awaiting credit.
+        // During active transfers keep reading the command FIFO, including
+        // cancellations behind pending requests and after GOAWAY.
+        slot = clientUpload(lanes, pending, streams)
+        canStart = !draining && free < streams && slot < streams && io[4352] < io[4308]
+        if canStart { heldProbe = false }
+        if (waiting || heldProbe) && io[4352] >= io[4308] && notified < io[4308] && clientFlight(io) < 16 {
+            frame = bytes(9)
+            frame[0] = 22 // STREAMS_BLOCKED
+            width = h3.varint_write(io[4308], mut frame, 1)
+            if !transmit(fd, mut io, ids, 2, key, frame, 1 + width) { return false }
+            notified = io[4308]
+        }
+        timer = nextTimer(io)
+        if earliest < timer { timer = earliest }
+        now = sock.now()
+        if heldProbe && active == 0 {
+            if now >= probeUntil { return true }
+            if probeUntil < timer { timer = probeUntil }
+        }
+        delay = 0
+        if got == ~0 && io[30] == before && timer > now { delay = timer - now }
+        udp = qpath.descriptor(fd, io)
+        if heldProbe || inputClosed {
+            if delay != 0 { sock.kWait(udp, 0, delay) }
+        } else if active != 0 || got == ~0 {
+            // Before acknowledging an idle probe, process any buffered
+            // packets and prefer a simultaneous GOAWAY or close on UDP.
+            events = ready(job, udp, delay)
+            if (events & 1) == 0 || (active == 0 && (events & 2) != 0) { continue }
+            info = array(8)
+            if slot < streams { info[0] = 2 }
+            if canStart { info[0] = 3 }
+            size = next(job, 2, data, fields, mut request, mut info)
+            if size == ~0 { return false }
+            if size == ~2 {
+                for j in 0..streams {
+                    at = j * clientWords()
+                    if lanes[at] == info[4] && info[4] != 0 && lanes[at + 5] == 0 {
+                        lanes[at + 5] = 1
+                    }
+                    if pending[6 * j] == info[4] { pending[6 * j] = 0 }
+                }
+            } else if size == ~3 {
+                heldProbe = true
+                probeUntil = sock.now() + 50
+            } else if size == 0 {
+                inputClosed = true
+                draining = true
+            } else if size != ~1 {
+                order = order + 1
+                if !queueClient(mut pending, slot, order, info, request, size, mut uploads, io[27]) { return false }
+                active = active + 1
+                io[4311] = 0
+                if io[2] < info[3] + 50 { io[2] = info[3] + 50 }
+            }
+        }
+    }
+    return false
+}
+
+fn messagePrefix(fields: u8[], used: u64, n: u64, mut out: u8[]) -> u64 {
+    if n > 1_073_741_824 { return 0 }
     first = h3.headers_write(fields, used, mut out)
     if first == 0 || n == 0 { return first }
     width = h3.varint_write(n, mut out, first + 1)
-    if width == 0 || !linuxsys.copy(mut out, first + 1 + width, body, 0, n) { return 0 }
+    if width == 0 { return 0 }
     out[first] = 0
-    return first + 1 + width + n
+    return first + 1 + width
+}
+
+fn message(fields: u8[], used: u64, body: u8[], n: u64, mut out: u8[]) -> u64 {
+    if n > 16777216 || n > body.len { return 0 }
+    first = messagePrefix(fields, used, n, mut out)
+    if first == 0 || n == 0 { return first }
+    if !linuxsys.copy(mut out, first, body, 0, n) { return 0 }
+    return first + n
 }
 
 fn encode(host: string, port: u64, target: string, post: bool, body: u8[], count: u64, mut out: u8[]) -> u64 {

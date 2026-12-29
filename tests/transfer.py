@@ -2,11 +2,15 @@
 from email import policy
 from email.parser import BytesParser
 from pathlib import Path
+import gzip
 import socketserver
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
+
+from multipart_stream import MultipartStream
 
 ROOT = Path(__file__).resolve().parents[3]
 SOURCE = r'''
@@ -16,6 +20,13 @@ fn main() {
     mode = arg(1)
     path = arg(3)
     q = http.request("POST", arg(2))
+    if mode == "largeHead" {
+        q.method = "GET"
+        id = http.stream(q)?
+        head = http.streamHead(id)
+        print(!head.ok)
+        return
+    }
     if mode == "form" {
         q.kind = "form"
         form = http.form("", "name +", "São & %=")?
@@ -82,6 +93,14 @@ fn main() {
             return
         }
         q.options = http.options(1000, 10000, 2, 1, 1)
+        if mode == "pollFile" || mode == "discardFile" {
+            pending = http.submit(q)?
+            while http.poll(pending, 20)? == "0" { }
+            if readFile(path)? != "old" { fail("published before wait") }
+            if mode == "discardFile" { http.cancel(pending)? }
+            else { print(http.statusCode(http.wait(pending)?)) }
+            return
+        }
         if mode == "cancel" {
             pending = http.submit(q)?
             http.cancel(pending)?
@@ -115,6 +134,31 @@ class Fixture(socketserver.StreamRequestHandler):
         data = self.rfile.read(int(headers.get(b"content-length", 0)))
         self.server.requests.append((method, path, headers, data))
         status, extra, body = b"200 OK", b"", b"received"
+        if path == b"/too-big":
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 1073741825\r\n\r\n")
+            return
+        if path in (b"/chunks", b"/no-end"):
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+            for start in range(0, len(self.server.payload), 65536):
+                part = self.server.payload[start:start + 65536]
+                self.wfile.write(b"%x\r\n" % len(part) + part + b"\r\n")
+                if start == 0 and self.server.watch:
+                    # The client must write the first bytes without needing
+                    # the rest of the response or publishing the destination.
+                    until = time.monotonic() + 3
+                    while time.monotonic() < until:
+                        if any(p.stat().st_size for p in self.server.watch.glob("notes.bin.tmp.*")):
+                            self.server.staged = True
+                            break
+                        time.sleep(.01)
+            if path == b"/chunks":
+                self.wfile.write(b"0\r\nX-Done: yes\r\n\r\n")
+            return
+        if path in (b"/gzip", b"/broken-gzip"):
+            extra = b"Content-Encoding: gzip\r\n"
+            body = gzip.compress(self.server.payload)
+            if path == b"/broken-gzip":
+                body = body[:-5]
         if path == b"/redirect":
             status, extra, body = b"302 Found", b"Location: /retry\r\n", b"redirect"
         if path in (b"/retry", b"/retry-upload"):
@@ -150,6 +194,8 @@ class Transfer(unittest.TestCase):
         self.server = socketserver.TCPServer(("127.0.0.1", 0), Fixture)
         self.server.payload = bytes(range(256)) + b"\0\xff"
         self.server.requests = []
+        self.server.watch = None
+        self.server.staged = False
         self.addCleanup(self.server.server_close)
         thread = threading.Thread(target=self.server.serve_forever, args=(.02,), daemon=True)
         thread.start()
@@ -162,6 +208,7 @@ class Transfer(unittest.TestCase):
                                 capture_output=True, timeout=20)
         self.assertEqual(result.returncode, int(error), result.stderr)
         self.assertEqual(list(self.file.parent.glob(".vela-http-*")), [])
+        self.assertEqual(list(self.file.parent.glob("notes.bin.tmp.*")), [])
         return result.stdout
 
     def test_form(self):
@@ -235,6 +282,26 @@ class Transfer(unittest.TestCase):
         self.assertEqual(self.invoke("download", "/redirect"), b"200\n\n")
         self.assertEqual(self.file.read_bytes(), self.server.payload)
         self.assertEqual(sum(r[1] == b"/retry" for r in self.server.requests), 2)
+
+    def test_chunks_reach_disk_before_fin_and_publish_at_wait(self):
+        self.server.payload = bytes(range(256)) * 65536 + b"end"
+        self.file.write_bytes(b"old")
+        self.server.watch = self.file.parent
+        self.assertEqual(self.invoke("pollFile", "/chunks"), b"200\n")
+        self.assertTrue(self.server.staged)
+        self.assertTrue(self.file.read_bytes() == self.server.payload)
+
+    def test_discard_failed_and_completed_downloads(self):
+        self.file.write_bytes(b"old")
+        self.invoke("discardFile", "/chunks")
+        for route in ("/no-end", "/broken-gzip"):
+            self.invoke("pollFile", route, error=True)
+            self.assertEqual(self.file.read_bytes(), b"old")
+        self.assertEqual(self.invoke("pollFile", "/gzip"), b"200\n")
+        self.assertEqual(self.file.read_bytes(), self.server.payload)
+
+    def test_oversized_stream_length_rejected_at_head(self):
+        self.assertEqual(self.invoke("largeHead", "/too-big"), b"true\n")
 
     def test_upload_restarts_at_zero_on_retry(self):
         self.file.write_bytes(self.server.payload)

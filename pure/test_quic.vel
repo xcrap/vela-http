@@ -179,6 +179,39 @@ fn credit() {
     if quic.frames(frame, 8, 2, mut io, mut buf, mut seen, mut progress) || io[4304] != 4 { fail("other stream") }
 }
 
+// A stream stays live while a different lane is reused. Wire IDs 64 and
+// 16384 require two and four bytes respectively. Neither is a lane index.
+fn clientLanes() {
+    io = array(4608)
+    io[27] = 32768
+    io[31] = 32
+    lanes = array(32 * quic.clientWords())
+    progress = array(quic.progressWords(32))
+    seen = heap(quic.rangeBytes(32))
+    buf = heap(32 * io[27] + quic.controlBytes())
+    uploads = heap(32 * io[27])
+    request = [1]
+    for j in 0..32 {
+        if !quic.startClient(mut io, mut lanes, j, j + 1, 1000, false, false,
+            request, 1, mut uploads) { fail("open client lane") }
+    }
+    // FIN for stream 64, MAX_STREAM_DATA for 124, then a prefix on 0.
+    frames = [11,64,64,1,7, 17,64,124,44, 10,0,1,9]
+    if !quic.frames(frames, frames.len, 2, mut io, mut buf, mut seen, mut progress) ||
+        progress[58] != 2 || buf[16 * io[27]] != 7 || io[quic.sendWord(31)] != 44 ||
+        progress[11] != 1 || buf[0] != 9 { fail("independent client windows") }
+    quic.retireClient(mut io, mut lanes, 16, mut seen, mut progress)
+    io[4352] = 4096
+    if !quic.startClient(mut io, mut lanes, 16, 33, 1000, false, true,
+        request, 1, mut uploads) { fail("replace client lane") }
+    // Late reset of 64 must not reset its replacement or affect stream 0.
+    more = [4,64,64,1,1, 11,128,0,64,0,1,8]
+    if !quic.frames(more, more.len, 2, mut io, mut buf, mut seen, mut progress) ||
+        progress[quic.resetWord(32, 16)] != 0 || progress[58] != 2 ||
+        buf[16 * io[27]] != 8 || progress[11] != 1 || buf[0] != 9 ||
+        io[4353] != 1 { fail("retired stream ID") }
+}
+
 fn negotiation() {
     io = array(4608)
     ids = bytes(60)
@@ -223,6 +256,7 @@ fn main() {
     conflicts()
     upload()
     credit()
+    clientLanes()
     negotiation()
     linuxsys.osExit(0)
 }
