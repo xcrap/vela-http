@@ -38,8 +38,10 @@ and system call adapters. It has no dynamic loader or linked libraries.
 Pass `--self-hosted` after the source to require this subset explicitly.
 See the [Linux guide](https://github.com/xcrap/vela/blob/main/docs/linux.md)
 for supported operations, memory limits and the reference compiler.
-Explicit targets and native links use the general compiler. Services such
-as SQLite can select the C runtime. macOS uses system libraries.
+On Linux, specifying `--target aarch64-linux-gnu` also uses the self-hosted
+path for ordinary HTTP builds. Other targets, explicit sysroots and native
+links use the general compiler. SQLite can select the C runtime. macOS uses
+system libraries.
 For a fixed-address static executable, add `--target aarch64-linux-freestanding`.
 See [freestanding HTTP](FREESTANDING.md) for lower-level buffer APIs.
 
