@@ -1,0 +1,32 @@
+// Convert one local http.metrics snapshot to Prometheus text format.
+// Publish the output only after all seven fields have passed validation.
+import json
+import scan
+
+fn sample(doc: string, key: string, counter: bool) -> Result {
+    value = json.raw(doc, key)?
+    data = scan.asBytes(value)?
+    count = scan.unsigned(data, 0, data.len)
+    if !count.ok { return failure("expected unsigned metric " + key) }
+    name = "vela_http_" + key
+    kind = "gauge"
+    if counter {
+        name = name + "_total"
+        kind = "counter"
+    }
+    return success("# TYPE " + name + " " + kind + "\n" + name + " " + text(count.value))
+}
+
+fn main() {
+    if arg(1) == "" || arg(2) != "" { fail("usage: metrics SNAPSHOT.json") }
+    doc = readFile(arg(1))?
+    if doc.len > 4096 { fail("expected one HTTP metrics snapshot") }
+    lines = sample(doc, "connections", false)?
+    lines = lines + "\n" + sample(doc, "active", false)?
+    lines = lines + "\n" + sample(doc, "accepted", true)?
+    lines = lines + "\n" + sample(doc, "requests", true)?
+    lines = lines + "\n" + sample(doc, "rejected", true)?
+    lines = lines + "\n" + sample(doc, "timeouts", true)?
+    lines = lines + "\n" + sample(doc, "errors", true)?
+    print(lines)
+}

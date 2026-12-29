@@ -35,3 +35,10 @@ run concurrent_ops ServerOps.test_streaming_keepalive_and_asset_head ServerOps.t
 run tls_resumption Resumption.test_fragmented_hellos_with_compatibility_ccs Resumption.test_client_retry
 run h3_trailers
 run quic_migration Migration.test_change_connection_id Migration.test_retry_with_peer_key_update
+go version
+run go_interop
+run operations
+if [ "$(uname -s)" = Linux ]; then
+    run endurance
+    run h3_endurance
+fi

@@ -147,6 +147,7 @@ class Endurance(unittest.TestCase):
             self.assertEqual(len(peers), 1)
             pid = peers.pop()
             baseline = descriptors(pid)
+            memory = endurance.IdleMemory(pid, limit_mib=32)
             # The peer replaces the listener's two network descriptors
             # with a datagram endpoint and a worker-grant endpoint.
             self.assertEqual(baseline, self.baseline)
@@ -157,9 +158,12 @@ class Endurance(unittest.TestCase):
                 self.group(packets, quic, http, range(first, last), pid, baseline)
                 peer.flush(udp, quic)
                 self.idle(pid, baseline, 4, last)
+                memory.check(last - start)
+                self.peer_growth = max(self.peer_growth, memory.peak_growth)
             quic.close(error_code=0x100)
             peer.flush(udp, quic)
         self.idle(self.process.pid, self.baseline, 1, stop)
+        self.memory.check(stop)
 
     def test_duplex_and_turnover(self):
         self.total = int(os.environ.get("VELA_HTTP3_ENDURANCE", "256"))
@@ -172,6 +176,8 @@ class Endurance(unittest.TestCase):
                 self.process, self.port = server
                 self.assertFalse(endurance.worker_pids(self.process.pid))
                 self.baseline = descriptors(self.process.pid)
+                self.memory = endurance.IdleMemory(self.process.pid)
+                self.peer_growth = 0
                 self.peak = 0
                 connections = 0
                 for start in range(0, self.total, 64):
@@ -180,7 +186,8 @@ class Endurance(unittest.TestCase):
                 self.connection(self.total, self.total)
                 self.assertEqual(self.peak, 4)
         print(f"{self.total} HTTP/3 POSTs, {connections} load connections, {self.baseline} idle FDs, "
-              f"peak {self.peak} concurrent handlers", flush=True)
+              f"peak {self.peak} concurrent handlers, max idle RSS growth "
+              f"{self.memory.peak_growth} KiB listener / {self.peer_growth} KiB peer", flush=True)
 
 
 if __name__ == "__main__":

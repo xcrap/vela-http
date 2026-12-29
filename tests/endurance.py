@@ -59,6 +59,41 @@ def worker_pids(pid):
         return children
 
 
+class IdleMemory:
+    """Track one process between batches, after its workers have exited."""
+
+    def __init__(self, pid, limit_mib=64):
+        self.pid = pid
+        self.initial = self.resident_kib()
+        self.limit = limit_mib * 1024
+        self.warm = None
+        self.peak_growth = 0
+
+    def resident_kib(self):
+        # Virtual size includes untouched arena pages and QEMU reservations.
+        # VmRSS measures resident pages, including shared pages, for this PID.
+        for line in Path(f"/proc/{self.pid}/status").read_bytes().splitlines():
+            if line.startswith(b"VmRSS:"):
+                return int(line.split()[1])
+        raise AssertionError(f"missing VmRSS for PID {self.pid}")
+
+    def check(self, requests):
+        growth = self.resident_kib() - self.initial
+        self.peak_growth = max(self.peak_growth, growth)
+        # Native listeners first touch about 38 MiB by 1,024 requests.
+        # Allow lazy initialization and QEMU code generation, then check
+        # against a fixed warm baseline. Neither budget grows with the run.
+        budget = self.limit
+        if requests >= 1024:
+            if self.warm is None:
+                self.warm = growth
+            budget = min(budget, self.warm + 16 * 1024)
+        if growth > budget:
+            raise AssertionError(f"PID {self.pid} idle RSS grew {growth} KiB from "
+                                 f"{self.initial} KiB after {requests} requests "
+                                 f"(budget {budget} KiB)")
+
+
 @contextmanager
 def listener(case, folder, program, *args):
     """Start a fresh hosted listener and verify that SIGTERM drains its process group."""
@@ -156,6 +191,7 @@ class Endurance(unittest.TestCase):
         while True:
             fds, children = self.sample()
             if children == 0 and fds == self.baseline:
+                self.memory.check(completed)
                 return
             if time.monotonic() >= deadline:
                 self.fail(f"after {completed} requests: {fds} descriptors (initially "
@@ -166,6 +202,7 @@ class Endurance(unittest.TestCase):
         self.descriptors = Path(f"/proc/{self.process.pid}/fd")
         # The startup marker can be visible just before its file closes.
         self.baseline = min(self.resources()[0] for _ in range(2))
+        self.memory = IdleMemory(self.process.pid)
         self.peak_children = 0
         self.peak_fds = self.baseline
         connections = shared = 0
@@ -189,7 +226,8 @@ class Endurance(unittest.TestCase):
         self.idle(total + 1)
         print(f"{total - shared} HTTP/1.1, {shared} HTTP/2, {connections} load connections, "
               f"{self.baseline} idle FDs, sampled peaks {self.peak_fds} FDs / "
-              f"{self.peak_children} workers", flush=True)
+              f"{self.peak_children} workers, max idle RSS growth "
+              f"{self.memory.peak_growth} KiB", flush=True)
 
     def test_turnover_and_multiplexing(self):
         total = int(os.environ.get("VELA_HTTP_ENDURANCE", "512"))
