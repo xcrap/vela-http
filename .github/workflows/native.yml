@@ -48,6 +48,11 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/peers"
           "$RUNNER_TEMP/peers/bin/python3" -m pip install 'aioquic==1.10.0' 'h2==4.4.1'
           echo "$RUNNER_TEMP/peers/bin" >> "$GITHUB_PATH"
+      - name: Install Go for the independent HTTP/2 peer
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: '1.26.x'
+          cache: false
       - name: Run HTTP, TLS and QUIC loopbacks
         working-directory: vela
         run: sh packages/vela-http/tests/native.sh
