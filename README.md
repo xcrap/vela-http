@@ -26,9 +26,11 @@ mkdir -p .build/http
 ./vela build packages/vela-http/examples/secure.vel -o .build/http/secure
 ```
 
-Ordinary Linux builds use a self-hosted compiler, package loader and linker,
-including when a sibling module imports HTTP. The first build
-checks the pinned ARM64 seed and rebuilds the tools. Run
+On Linux ARM64, ordinary builds use a self-hosted compiler, package loader
+and linker. On Linux x86-64, a direct `import http` in the entry file selects
+the same ARM64 tools. For an indirect import on x86-64, put `--self-hosted`
+after the source. The first build checks the pinned seed and rebuilds
+the tools. Run
 `./vela bootstrap-core` to repeat the bootstrap and `./vela test --self-hosted`
 to check the compiler, runtime and hosted HTTP path. Linux x86-64 hosts need
 `qemu-aarch64` to run the tools and the resulting ARM64 executables.
@@ -36,7 +38,9 @@ The build uses Linux shell utilities and requires no C or Rust toolchain.
 The executable is a static PIE with Vela code and ARM64 startup, memory
 and system call adapters. It has no dynamic loader or linked libraries.
 
-Pass `--self-hosted` after the source to require this subset explicitly.
+Set `VELA_DRIVER=self-hosted` on Linux to reject any invocation that would
+start the reference compiler. Set `VELA_DRIVER=reference` to select the
+general compiler, including for native x86-64 output.
 See the [Linux guide](https://github.com/xcrap/vela/blob/main/docs/linux.md)
 for supported operations, memory limits and the reference compiler.
 On Linux, specifying `--target aarch64-linux-gnu` also uses the self-hosted
