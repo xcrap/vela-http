@@ -331,11 +331,11 @@ class Crypto(unittest.TestCase):
 
     def test_identities(self):
         # The peer checks the handshake signature. Every signature is blinded
-        # anew. An Ed25519 identity serves TLS 1.3 only.
+        # anew. Exercise all signing identities on both TLS versions.
         for name in ("2048", "3072", "4096", "p256", "ed25519"):
             with self.subTest(name=name), self.serve(name, 12) as port:
                 for turn in range(12):
-                    version = ssl.TLSVersion.TLSv1_3 if turn % 2 or name == "ed25519" else ssl.TLSVersion.TLSv1_2
+                    version = ssl.TLSVersion.TLSv1_3 if turn % 2 else ssl.TLSVersion.TLSv1_2
                     self.assertTrue(self.exchange(name, port, version=version).endswith(b"ready"))
 
     def hello(self, name):

@@ -534,11 +534,21 @@ class Streams(unittest.TestCase):
             start = time.monotonic()
             self.ordinary(last, 4)
             peers = (idle, silent, last)
-            self.until(lambda: all([peer.wait(lambda: peer.closed, .02) for peer in peers]), "end idle connections")
-            for peer in peers:
-                self.assertEqual(peer.closed.error_code, 0x100)  # H3_NO_ERROR
-            self.assertEqual(server.wait(timeout=5), 0)
+            # Measure the server and the authenticated close on the wire.
+            # aioquic emits ConnectionTerminated only *after* its own three
+            # PTO draining interval, which can exceed four seconds here.
+            def stopped():
+                received = [peer.wait(lambda: peer.quic._close_event is not None, .02) for peer in peers]
+                return all(received) and server.poll() is not None
+
+            self.until(stopped, "end idle connections", seconds=4)
             self.assertLess(time.monotonic() - start, 4, "shutdown waited for idle connections")
+            self.assertEqual(server.wait(timeout=5), 0)
+            for peer in peers:
+                self.assertEqual(peer.quic._close_event.error_code, 0x100)  # H3_NO_ERROR
+            self.until(lambda: all([peer.wait(lambda: peer.closed, .02) for peer in peers]), "drain idle connections")
+            for peer in peers:
+                self.assertEqual(peer.closed.error_code, 0x100)
 
     def test_idle_connections_make_room(self):
         with self.server(workers=2, connections=2, idle=9000) as server:

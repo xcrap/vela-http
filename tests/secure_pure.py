@@ -1,4 +1,4 @@
-"""TLS 1.3, HTTPS, secure HTTP/2 and WSS against local independent peers."""
+"""TLS 1.2 and 1.3, HTTPS, secure HTTP/2 and WSS against local independent peers."""
 import base64
 from contextlib import contextmanager
 import hashlib
@@ -18,6 +18,7 @@ from h2_pure import PREFACE, frame, octets, receive, setting
 
 EXE = os.environ.get("PURE_SECURE")
 LOCAL = "127.0.0.1"
+V12, V13 = ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3
 BINARY = b"\x00\xffA\r\n"
 GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 HELLO = b"Hello over TLS!\n"
@@ -64,18 +65,29 @@ class Secure(unittest.TestCase):
         cls.folder = Path(cls.temp.name)
         path, cls.pin = identity(cls.folder)
         cls.credential = path.read_bytes()
+        cls.pins = {"test": cls.pin}
+        for kind, args in (("rsa", ["rsa:2048"]),
+                           ("ec", ["ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"])):
+            cert = cls.folder / (kind + ".pem")
+            subprocess.run(["openssl", "req", "-config", cls.folder / "test.cnf", "-new",
+                            "-x509", "-nodes", "-days", "1", "-newkey", *args, "-sha256",
+                            "-out", cert, "-keyout", cls.folder / (kind + ".key")],
+                           capture_output=True, check=True, timeout=15)
+            cls.pins[kind] = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).digest()
 
     @classmethod
     def tearDownClass(cls):
         cls.temp.cleanup()
 
-    def context(self, server):
+    def context(self, server, version=V13, curve="X25519", kind="test"):
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER if server else ssl.PROTOCOL_TLS_CLIENT)
-        ctx.minimum_version = ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+        ctx.minimum_version = ctx.maximum_version = version
         ctx.set_alpn_protocols(["http/1.1"])
-        ctx.set_ecdh_curve("X25519")
+        ctx.set_ecdh_curve(curve)
+        if version == V12:
+            ctx.set_ciphers("ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256")
         if server:
-            ctx.load_cert_chain(self.folder / "test.pem", self.folder / "test.key")
+            ctx.load_cert_chain(self.folder / (kind + ".pem"), self.folder / (kind + ".key"))
         else:
             ctx.load_verify_locations(self.folder / "test.pem")
         return ctx
@@ -107,24 +119,24 @@ class Secure(unittest.TestCase):
                     proc.kill()
 
     @contextmanager
-    def peer(self, mode, pin=None):
+    def peer(self, mode, pin=None, version=V13, curve="X25519", kind="test"):
         with socket.socket() as listener:
             listener.bind((LOCAL, 0))
             listener.listen()
             listener.settimeout(8)
-            ctx = self.context(True)
+            ctx = self.context(True, version, curve, kind)
             alpn = "h2" if mode == 4 else "http/1.1"
             ctx.set_alpn_protocols([alpn])
             with subprocess.Popen([EXE, str(listener.getsockname()[1]), str(mode)],
                                   stdout=subprocess.PIPE, stdin=subprocess.PIPE) as proc:
                 try:
-                    proc.stdin.write(self.pin if pin is None else pin)
+                    proc.stdin.write(self.pins[kind] if pin is None else pin)
                     proc.stdin.close()
                     raw, _ = listener.accept()
                     with raw:
                         raw.settimeout(10)
                         with ctx.wrap_socket(raw, server_side=True) as peer:
-                            self.assertEqual(peer.version(), "TLSv1.3")
+                            self.assertEqual(peer.version(), "TLSv1.2" if version == V12 else "TLSv1.3")
                             self.assertEqual(peer.selected_alpn_protocol(), alpn)
                             yield peer, proc
                 finally:
@@ -188,8 +200,43 @@ class Secure(unittest.TestCase):
             self.assertEqual(proc.wait(timeout=8), 0)
             self.assertEqual(proc.stdout.read(), BINARY)
 
+    def test_https_client_groups(self):
+        # TLS 1.3 starts with X25519. The two NIST cases therefore require
+        # a group HelloRetryRequest and a new shared secret.
+        for version in (V12, V13):
+            for curve in ("X25519", "prime256v1", "secp384r1"):
+                for kind in ("test", "rsa", "ec"):
+                    with self.subTest(version=version, curve=curve, kind=kind), self.peer(
+                            0, version=version, curve=curve, kind=kind) as (peer, proc):
+                        self.assertIn(b"GET / HTTP/1.1", headers(peer))
+                        peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n" + BINARY)
+                        self.assertEqual(proc.wait(timeout=8), 0)
+                        self.assertEqual(proc.stdout.read(), BINARY)
+
+    def test_https_server_groups(self):
+        for version in (V12, V13):
+            for curve in ("X25519", "prime256v1", "secp384r1"):
+                with self.subTest(version=version, curve=curve), self.server(1) as (port, server):
+                    context = self.context(False, version, curve)
+                    with socket.create_connection((LOCAL, port), timeout=10) as raw:
+                        with context.wrap_socket(raw, server_hostname="localhost") as peer:
+                            peer.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                            self.assertIn(b"200 OK", headers(peer))
+                            self.assertEqual(exact(peer, len(HELLO)), HELLO)
+                            self.assertEqual(peer.recv(1), b"")
+                    self.assertEqual(server.wait(timeout=8), 0)
+
+    def test_tls12_pin_required(self):
+        with self.assertRaises(ssl.SSLError):
+            with self.peer(0, version=V12, kind="rsa", pin=self.pin):
+                self.fail("TLS 1.2 accepted a mismatched pin")
+
     def test_https_h2_client(self):
-        with self.peer(4) as (peer, proc):
+        self.h2_client()
+        self.h2_client(version=V12, kind="rsa", curve="prime256v1")
+
+    def h2_client(self, **options):
+        with self.peer(4, **options) as (peer, proc):
             self.assertEqual(exact(peer, len(PREFACE)), PREFACE)
             self.assertEqual(receive(peer), (4, 0, 0, setting(1, 0) + setting(2, 0) + setting(6, 8192)))
             # HPACK static GET, https, / and literal :authority.
@@ -227,7 +274,11 @@ class Secure(unittest.TestCase):
             self.assertEqual(proc.wait(timeout=5), 0)
 
     def test_wss_client(self):
-        with self.peer(2) as (peer, proc):
+        self.wss_client()
+        self.wss_client(version=V12, kind="ec", curve="secp384r1")
+
+    def wss_client(self, **options):
+        with self.peer(2, **options) as (peer, proc):
             request = headers(peer)
             key = request.split(b"Sec-WebSocket-Key: ")[1].split(b"\r\n")[0]
             self.assertEqual(len(base64.b64decode(key, validate=True)), 16)

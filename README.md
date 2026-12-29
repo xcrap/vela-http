@@ -19,19 +19,21 @@ written in Vela. The same `import http` works on Apple Silicon, GNU/Linux
 ARM64 and freestanding Linux ARM64. There is no HTTP archive to install,
 no native manifest and no external HTTP or crypto library.
 
-For a **static Linux ARM64 executable with no linked C or Rust code**,
-build an ordinary application with the freestanding target.
+On Linux, build a **hosted ARM64 executable** with the ordinary command.
 
 ```sh
 mkdir -p .build/http
-./vela build packages/vela-http/examples/secure.vel --target aarch64-linux-freestanding -o .build/http/secure
+./vela build packages/vela-http/examples/secure.vel -o .build/http/secure
 ```
 
-The executable uses Vela and the compiler's ARM64 startup, memory and
-system call adapters. Ordinary macOS and GNU/Linux executables still use
-the platform runtime. Other imports can add dependencies. Building the
-compiler itself requires the Vela toolchain, including Rust. For the
-lower-level buffer APIs see [freestanding HTTP](FREESTANDING.md).
+With a prepared compiler, the hosted HTTP examples need only GNU binutils
+to assemble and link. They are static position-independent executables
+with Vela code and ARM64 startup, memory and system call adapters. They
+have no dynamic loader or linked C or Rust runtime. A clean checkout still
+needs Rust and a host linker to build the compiler. Native links and
+services such as SQLite can select the C runtime. macOS uses system libraries.
+For a fixed-address static executable, add `--target aarch64-linux-freestanding`.
+See [freestanding HTTP](FREESTANDING.md) for lower-level buffer APIs.
 
 **TLS and QUIC are experimental and have no independent security audit.**
 HTTPS and WSS look for a system CA bundle on the first connection. Vela
@@ -51,8 +53,12 @@ up to 512 certificates in 1 MiB. Vela reads files on macOS and leaves the Keycha
 source fails the connection. Vela verifies Ed25519, P-256, P-384 and
 2048–4096-bit RSA with the rsaEncryption identifier. RSA signatures
 use SHA-256, SHA-384 or SHA-512. TLS 1.3 uses RSA-PSS for CertificateVerify.
-Outbound HTTPS and WSS use TLS 1.3 with X25519. The client can answer
-a cookie-only HelloRetryRequest on TCP. It requires the requested HTTP
+Outbound HTTPS and WSS negotiate TLS 1.3 or 1.2 on the same TCP connection.
+The client offers X25519, P-256 and P-384. For TLS 1.3 it sends X25519 first
+and accepts one HelloRetryRequest for a cookie, a different offered group
+or both. TLS 1.2 requires extended master secret and secure negotiation.
+The client checks the certificate path, hostname and handshake signatures
+for both versions. It requires the requested HTTP
 version and reports a negotiation failure if the peer cannot provide it.
 Local signing identities support Ed25519, P-256, P-384 and RSA. Chain building
 uses exact DER issuer names, at most eight intermediate CAs and a budget of
@@ -427,9 +433,20 @@ python3 packages/vela-http/tests/static_api.py --build-only .build/http/examples
 `security_h3_streams.py`, `security_quic_core.py` and `hostile.py` need the
 `aioquic` package for Python. `./vela test` leaves them out if it is missing.
 
-On Linux ARM64, run `python3 packages/vela-http/tests/static_api.py` to
+On x86-64 Linux, install `binutils-aarch64-linux-gnu` and `qemu-user`.
+The following commands execute ARM64 programs under QEMU. The hosted
+runner makes a temporary copy of the test scripts and wraps each built
+ARM64 executable. It needs no system-wide binfmt registration.
+
+```sh
+python3 -B packages/vela/tests/hosted_http.py
+python3 -B packages/vela-http/tests/arm64.py modern concurrent_ops quic_recovery quic_migration
+python3 -B packages/vela-http/tests/pure.py --interop
+```
+
+On Linux, run `python3 packages/vela-http/tests/static_api.py` to
 audit the seven static examples and exercise the client and server together.
-Add `--full` to run the ordinary HTTP suites with both builds and runs targeting
+On native Linux ARM64 add `--full` to run the ordinary HTTP suites with both builds and runs targeting
 static Linux ARM64 executables in an isolated temporary directory.
 The [matched HTTP workloads](https://github.com/xcrap/vela-httpbench/blob/main/README.md) use the
 same Vela transport for each native counter.

@@ -3,9 +3,9 @@
 // with its 1-byte type and 3-byte big-endian length. The caller wraps
 // these bytes in TLS records or QUIC CRYPTO frames.
 //
-// The profile uses TLS 1.3 only, TLS_AES_128_GCM_SHA256 (0x1301),
-// X25519 and Ed25519, P-256, P-384 or RSA-PSS signatures. The
-// helloread module parses exactly these layouts.
+// The full TCP offer also permits ECDHE-AES128-GCM-SHA256 with
+// TLS 1.2. QUIC stays on TLS 1.3. The minimal client() writer preserves
+// the X25519 and Ed25519 wire profile for low-level callers.
 //
 // Every writer checks its inputs and the room in out before writing, puts
 // the message at out[0] and returns its total length. It returns 0 and
@@ -15,6 +15,7 @@
 // 4096 bytes and a legacy session id at most 32 bytes. An empty host,
 // empty alpn or zero pn omits that extension.
 import helloread
+import kex
 
 // Fixed extension sizes in a ClientHello, including their 4-byte headers:
 // supported_groups 8, signature_algorithms 8, key_share 42 and
@@ -53,9 +54,14 @@ fn putText(mut out: u8[], at: u64, text: string) -> u64 {
 
 // KeyShareEntry for x25519: group 0x001d, key length 0x0020, 32 key bytes.
 fn putShare(mut out: u8[], at: u64, share: u8[]) -> u64 {
-    pos = put16(mut out, at, 29)
-    pos = put16(mut out, pos, 32)
-    return putBytes(mut out, pos, share, 32)
+    return putGroup(mut out, at, 29, share)
+}
+
+fn putGroup(mut out: u8[], at: u64, group: u64, share: u8[]) -> u64 {
+    size = kex.size(group)
+    pos = put16(mut out, at, group)
+    pos = put16(mut out, pos, size)
+    return putBytes(mut out, pos, share, size)
 }
 
 // application_layer_protocol_negotiation (0x0010) with one protocol name:
@@ -76,10 +82,7 @@ fn putParams(mut out: u8[], at: u64, params: u8[], pn: u64) -> u64 {
     return putBytes(mut out, pos, params, pn)
 }
 
-// ClientHello with an empty legacy_session_id, one cipher suite and the
-// null compression method. Extensions in order: server_name (if host),
-// supported_groups, signature_algorithms, ALPN (if alpn), key_share,
-// supported_versions and quic_transport_parameters (if pn > 0).
+// Minimal TLS 1.3 ClientHello with an empty legacy_session_id.
 fn client(random: u8[], share: u8[], host: string, alpn: string, params: u8[], pn: u64,
     mut out: u8[]) -> u64 {
     return offer(random, share, host, alpn, params, pn, false, mut out)
@@ -87,11 +90,38 @@ fn client(random: u8[], share: u8[], host: string, alpn: string, params: u8[], p
 
 fn offer(random: u8[], share: u8[], host: string, alpn: string, params: u8[], pn: u64, ec: bool,
     mut out: u8[]) -> u64 {
+    empty = heap(0)
+    return multiOffer(random, share, host, alpn, params, pn, ec, empty, empty, mut out)
+}
+
+// TCP starts with one share. A peer can request a different advertised
+// group once. QUIC can include all three in the initial CRYPTO flight.
+fn multiOffer(random: u8[], share: u8[], host: string, alpn: string, params: u8[], pn: u64,
+    ec: bool, p256Share: u8[], p384Share: u8[], mut out: u8[]) -> u64 {
     h = host.len
     a = alpn.len
     if random.len < 32 || share.len < 32 || h > 255 || a > 255 || pn > 4096 ||
         pn > params.len { return 0 }
     ext = clientFixed()
+    more = 0
+    tcp = ec && pn == 0
+    if p256Share.len != 0 || p384Share.len != 0 {
+        if !ec || pn == 0 || p256Share.len < 65 || p384Share.len < 97 { return 0 }
+        more = 69 + 101
+        ext = ext + more
+    }
+    groups = 0
+    if tcp || more != 0 {
+        groups = 4
+        ext = ext + groups
+    }
+    legacy = 0
+    if tcp {
+        // Two additional suites, one additional supported_versions entry,
+        // extended_master_secret, ec_point_formats and renegotiation_info.
+        legacy = 4
+        ext = ext + 2 + 4 + 6 + 5
+    }
     extra = 0
     if ec {
         extra = 16
@@ -101,7 +131,7 @@ fn offer(random: u8[], share: u8[], host: string, alpn: string, params: u8[], pn
     if a > 0 { ext = ext + a + 7 }
     if pn > 0 { ext = ext + pn + 4 }
     // version 2, random 32, session id 1, suites 4, compression 2, ext length 2
-    body = 43 + ext
+    body = 43 + legacy + ext
     total = 4 + body
     if total > out.len { return 0 }
 
@@ -110,8 +140,12 @@ fn offer(random: u8[], share: u8[], host: string, alpn: string, params: u8[], pn
     pos = put16(mut out, pos, 771)        // legacy_version 0x0303
     pos = putBytes(mut out, pos, random, 32)
     pos = put8(mut out, pos, 0)           // empty legacy_session_id
-    pos = put16(mut out, pos, 2)          // cipher_suites length
+    pos = put16(mut out, pos, 2 + legacy)
     pos = put16(mut out, pos, 4865)       // TLS_AES_128_GCM_SHA256 0x1301
+    if tcp {
+        pos = put16(mut out, pos, 49195)  // ECDHE_ECDSA
+        pos = put16(mut out, pos, 49199)  // ECDHE_RSA
+    }
     pos = put8(mut out, pos, 1)           // one compression method
     pos = put8(mut out, pos, 0)           // null
     pos = put16(mut out, pos, ext)
@@ -125,9 +159,17 @@ fn offer(random: u8[], share: u8[], host: string, alpn: string, params: u8[], pn
         pos = putText(mut out, pos, host)
     }
     pos = put16(mut out, pos, 10)         // supported_groups 0x000a
-    pos = put16(mut out, pos, 4)
-    pos = put16(mut out, pos, 2)
+    pos = put16(mut out, pos, 4 + groups)
+    pos = put16(mut out, pos, 2 + groups)
     pos = put16(mut out, pos, 29)         // x25519 0x001d
+    if groups != 0 {
+        pos = put16(mut out, pos, 23)
+        pos = put16(mut out, pos, 24)
+    }
+    if tcp {
+        legacyExtensions = [0,23,0,0, 0,11,0,2,1,0, 255,1,0,1,0]
+        pos = putBytes(mut out, pos, legacyExtensions, legacyExtensions.len)
+    }
     pos = put16(mut out, pos, 13)         // signature_algorithms 0x000d
     pos = put16(mut out, pos, 4 + extra)
     pos = put16(mut out, pos, 2 + extra)
@@ -145,13 +187,18 @@ fn offer(random: u8[], share: u8[], host: string, alpn: string, params: u8[], pn
     }
     if a > 0 { pos = putAlpn(mut out, pos, alpn) }
     pos = put16(mut out, pos, 51)         // key_share 0x0033
-    pos = put16(mut out, pos, 38)
-    pos = put16(mut out, pos, 36)         // client_shares length
+    pos = put16(mut out, pos, 38 + more)
+    pos = put16(mut out, pos, 36 + more)
     pos = putShare(mut out, pos, share)
+    if more != 0 {
+        pos = putGroup(mut out, pos, 23, p256Share)
+        pos = putGroup(mut out, pos, 24, p384Share)
+    }
     pos = put16(mut out, pos, 43)         // supported_versions 0x002b
-    pos = put16(mut out, pos, 3)
-    pos = put8(mut out, pos, 2)
+    pos = put16(mut out, pos, 3 + legacy / 2)
+    pos = put8(mut out, pos, 2 + legacy / 2)
     pos = put16(mut out, pos, 772)        // TLS 1.3 0x0304
+    if tcp { pos = put16(mut out, pos, 771) }
     if pn > 0 { pos = putParams(mut out, pos, params, pn) }
     if pos != total { return 0 }
     return total
@@ -161,10 +208,13 @@ fn offer(random: u8[], share: u8[], host: string, alpn: string, params: u8[], pn
 // TLS_AES_128_GCM_SHA256 and the null compression method, with key_share
 // then supported_versions (the order of RFC 9001 appendix A.3).
 fn server(random: u8[], share: u8[], session: u8[], sn: u64, mut out: u8[]) -> u64 {
-    if random.len < 32 || share.len < 32 || sn > 32 || sn > session.len { return 0 }
-    // version 2, random 32, session id 1 + sn, suite 2, compression 1,
-    // ext length 2, key_share 40 and supported_versions 6.
-    body = 86 + sn
+    return serverGroup(random, 29, share, session, sn, mut out)
+}
+
+fn serverGroup(random: u8[], group: u64, share: u8[], session: u8[], sn: u64, mut out: u8[]) -> u64 {
+    size = kex.size(group)
+    if size == 0 || random.len < 32 || share.len < size || sn > 32 || sn > session.len { return 0 }
+    body = 54 + size + sn
     total = 4 + body
     if total > out.len { return 0 }
 
@@ -176,10 +226,10 @@ fn server(random: u8[], share: u8[], session: u8[], sn: u64, mut out: u8[]) -> u
     pos = putBytes(mut out, pos, session, sn)
     pos = put16(mut out, pos, 4865)       // TLS_AES_128_GCM_SHA256 0x1301
     pos = put8(mut out, pos, 0)           // null compression
-    pos = put16(mut out, pos, 46)         // extensions length
-    pos = put16(mut out, pos, 51)         // key_share 0x0033
-    pos = put16(mut out, pos, 36)
-    pos = putShare(mut out, pos, share)
+    pos = put16(mut out, pos, 14 + size)
+    pos = put16(mut out, pos, 51)
+    pos = put16(mut out, pos, 4 + size)
+    pos = putGroup(mut out, pos, group, share)
     pos = put16(mut out, pos, 43)         // supported_versions 0x002b
     pos = put16(mut out, pos, 2)
     pos = put16(mut out, pos, 772)        // TLS 1.3 0x0304
@@ -189,7 +239,11 @@ fn server(random: u8[], share: u8[], session: u8[], sn: u64, mut out: u8[]) -> u
 
 // HelloRetryRequest asks for X25519 and echoes the original session ID.
 fn retry(session: u8[], sn: u64, mut out: u8[]) -> u64 {
-    if sn > 32 || sn > session.len || out.len < 56 + sn { return 0 }
+    return retryFor(session, sn, 29, mut out)
+}
+
+fn retryFor(session: u8[], sn: u64, group: u64, mut out: u8[]) -> u64 {
+    if kex.size(group) == 0 || sn > 32 || sn > session.len || out.len < 56 + sn { return 0 }
     magic = [207,33,173,116,229,154,97,17,190,29,140,2,30,101,184,145,
              194,162,17,22,122,187,140,94,7,158,9,226,200,168,51,156]
     put8(mut out, 0, 2)
@@ -198,7 +252,7 @@ fn retry(session: u8[], sn: u64, mut out: u8[]) -> u64 {
     putBytes(mut out, 6, magic, 32)
     put8(mut out, 38, sn)
     pos = putBytes(mut out, 39, session, sn)
-    tail = [19,1,0,0,12,0,43,0,2,3,4,0,51,0,2,0,29]
+    tail = [19,1,0,0,12,0,43,0,2,3,4,0,51,0,2,0,group]
     return putBytes(mut out, pos, tail, tail.len)
 }
 
@@ -255,9 +309,9 @@ fn pskOffer(mut out: u8[], n: u64, ticket: u8[], tn: u64, age: u64) -> u64 {
     return at + 32
 }
 
-// Select the first (and only) PSK identity together with X25519.
+// Select the first (and only) PSK identity together with a key share.
 fn pskSelect(mut out: u8[], n: u64, sn: u64) -> u64 {
-    if sn > 32 || n != 90 + sn || out.len < n + 6 { return 0 }
+    if sn > 32 || (n != 90 + sn && n != 123 + sn && n != 155 + sn) || out.len < n + 6 { return 0 }
     if out[0] != 2 || out[38] != sn || helloread.be24(out, 1) != n - 4 { return 0 }
     first = 44 + out[38]
     if helloread.be16(out, first - 2) != n - first { return 0 }

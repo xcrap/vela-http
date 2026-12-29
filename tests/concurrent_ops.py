@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 # This directory also contains a script called http.py.
@@ -476,7 +477,16 @@ class ServerOps(unittest.TestCase):
             reply.begin()
             self.assertEqual((reply.status, reply.read()), (408, b""))
             sock.close()
-            stats = json.loads(self.request("/stats")[1])
+            # A 408 reaches the peer before the worker returns its
+            # counters. A new handler inherits a snapshot at dispatch.
+            deadline = time.monotonic() + 1
+            while True:
+                stats = json.loads(self.request("/stats")[1])
+                if stats["rejected"] >= 2 and stats["timeouts"] >= 1:
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(.01)
             self.assertGreaterEqual(stats["rejected"], 2)
             self.assertGreaterEqual(stats["timeouts"], 1)
 
@@ -592,11 +602,23 @@ class ServerOps(unittest.TestCase):
             self.request("/reload", context=ctx, expected=409)
             shutil.copyfile(renewal / "server.pem", self.work / "server.pem")
             self.request("/reload", context=ctx)
-            with self.assertRaises(ssl.SSLError):
-                self.request("/stats", context=ctx)
+            # reloadTLS validates the pair in the handler. The supervisor
+            # installs it from the completion report, after the 200 can be
+            # on the wire. Require the exact new CA before testing removal
+            # of the old one. Never disable peer or hostname verification.
             fresh = ssl.create_default_context(cafile=str(renewal / "ca.pem"))
             fresh.load_cert_chain(self.work / "client.pem", self.work / "client.key")
-            self.request("/stats", context=fresh)
+            deadline = time.monotonic() + 2
+            while True:
+                try:
+                    self.request("/stats", context=fresh)
+                    break
+                except ssl.SSLCertVerificationError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(.01)
+            with self.assertRaises(ssl.SSLCertVerificationError):
+                self.request("/stats", context=ctx)
             if self.http3:
                 cmd = [self.curl, "--disable", "--noproxy", "*", "--silent", "--show-error",
                        "--max-time", "8", "--http3-only", "--cacert", renewal / "ca.pem",

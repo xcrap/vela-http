@@ -5,6 +5,7 @@ import sock
 import linuxsys
 import tls
 import tls12
+import tls12client
 import hello
 import helloread
 import hkdf
@@ -195,12 +196,22 @@ fn readHello(fd: u64, deadline: u64, afterClientHello: bool, mut msg: u8[]) -> u
 }
 
 fn readHelloDetail(fd: u64, deadline: u64, afterClientHello: bool, mut msg: u8[], mut detail: u64[]) -> u64 {
+    noTail = array(0)
+    return readOpening(fd, deadline, afterClientHello, mut msg, mut detail, mut noTail)
+}
+
+// Only an initial ServerHello for TLS 1.2 can share its record with
+// Certificate. All other hello messages end at a record boundary.
+fn readOpening(fd: u64, deadline: u64, afterClientHello: bool, mut msg: u8[], mut detail: u64[],
+    mut tail: u64[]) -> u64 {
     if detail.len == 0 { return 0 }
+    if tail.len > 0 { tail[0] = 0 }
     head = bytes(5)
     used = 0
     while used < msg.len {
         if !helloHeader(fd, deadline, afterClientHello, mut head, mut detail) { return 0 }
         n = be16(head, 3)
+        if tail.len > 0 && be16(head, 1) != 771 { return 0 }
         if n == 0 || n > 16384 || n > msg.len - used { return 0 }
         at = used
         used = used + n
@@ -211,7 +222,12 @@ fn readHelloDetail(fd: u64, deadline: u64, afterClientHello: bool, mut msg: u8[]
         }
         if used >= 4 {
             size = messageSize(msg, 0)
-            if size > msg.len || used > size { return 0 }
+            if size > msg.len { return 0 }
+            if used > size && tail.len > 0 {
+                tail[0] = used - size
+                return size
+            }
+            if used > size { return 0 }
             if used == size { return size }
         }
     }
@@ -733,8 +749,19 @@ fn clientOpen(fd: u64, host: string, alpn: string, pin: u8[], seed: u8[], der: u
     empty = bytes(1)
     msg = heap(32768)
     sent = tls.clientHello(mut state, host, alpn, empty, 0, mut msg)
-    if !sendFlight(fd, deadline, mut tx, false, msg, 0, sent) { return unavailable() }
-    n = readHelloDetail(fd, deadline, true, mut msg, mut detail)
+    if sent == 0 || !sendFlight(fd, deadline, mut tx, false, msg, 0, sent) { return unavailable() }
+    tail = array(1)
+    n = readOpening(fd, deadline, false, mut msg, mut detail, mut tail)
+    if tls12client.suite(msg, n) != 0 {
+        channel = tls12client.connect(fd, deadline, alive, host, alpn, pin, seed, der,
+            mut state, msg, n, tail[0], mut detail)
+        return Channel(channel.fd, channel.pid)
+    }
+    if tail[0] != 0 {
+        detail[0] = 10
+        alert(fd, 10, false, mut tx)
+        return unavailable()
+    }
     if n >= 44 && msg[0] == 2 && helloread.retryRandom(msg, 6) {
         second = heap(65536)
         size = tls.clientRetry(mut state, msg, n, mut second)
@@ -788,10 +815,10 @@ fn negotiate(fd: u64, protocol: string, seed: u8[], der: u8[], dn: u64, mut sele
 // HTTP/1.1. A hello that is unusable for any other reason keeps alert 40.
 fn refusal(msg: u8[], n: u64, alpn: string, scheme: u64) -> u64 {
     if n >= 6 && n <= msg.len && msg[0] == 1 && be16(msg, 4) < 771 { return 70 }
-    share = bytes(32)
+    share = bytes(97)
     session = bytes(32)
     peer = bytes(4096)
-    parsed = array(2)
+    parsed = array(4)
     if !helloread.accepts(msg, n, alpn, scheme, mut share, mut session, mut peer, mut parsed) &&
         helloread.accepts(msg, n, "", scheme, mut share, mut session, mut peer, mut parsed) &&
         helloread.carries(msg, n, 16) { return 120 }
@@ -829,29 +856,30 @@ fn serverOpen(fd: u64, protocol: string, seed: u8[], der: u8[], dn: u64, mut sel
     h2 = protocol == "http" || protocol == "h2"
     scheme = tls.identityScheme(seed, der, dn)
     if h1 || h2 {
-        chosen = array(1)
+        chosen = array(2)
         choice = tls12.offerFor(msg, n, scheme, mut chosen, h2)
         if choice != 0 {
             if !h1 && (choice == 1 || choice == 3) { choice = 120 }
             fallback = tls12.acceptChoice(fd, deadline, msg, n, seed, der, dn, mut selected,
-                issuer, mut peerDer, choice, chosen[0])
+                issuer, mut peerDer, choice, chosen[0], chosen[1])
             return Channel(fallback.fd, fallback.pid)
         }
-        share = bytes(32)
+        share = bytes(97)
         session = bytes(32)
-        parsed = array(2)
+        parsed = array(4)
         // A full TCP handshake can request a supported group when the
         // first offer included a different share or an empty share list.
         if !helloread.carries(msg, n, 41) && !helloread.carries(msg, n, 57) &&
             helloread.checkOffer(msg, n, "", scheme, mut share, mut session, mut peer, mut parsed, true) {
             retry = bytes(88)
-            size = hello.retry(session, parsed[0], mut retry)
+            requested = parsed[3]
+            size = hello.retryFor(session, parsed[0], requested, mut retry)
             if !tls.retryTranscript(mut state, msg, n, retry, size) ||
                 !sendFlight(fd, deadline, mut tx, false, retry, 0, size) { return unavailable() }
             second = heap(65536)
             count = readHello(fd, deadline, true, mut second)
             if !helloread.accepts(second, count, "", scheme, mut share, mut session, mut peer, mut parsed) ||
-                !helloread.consistentRetry(msg, n, second, count) ||
+                !helloread.consistentRetry(msg, n, second, count, requested) ||
                 !linuxsys.copy(mut msg, 0, second, 0, count) {
                 if count > 0 { alert(fd, 47, false, mut tx) }
                 return unavailable()

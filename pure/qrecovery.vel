@@ -1,0 +1,338 @@
+// QUIC loss detection and NewReno (RFC 9002 sections 5–7).
+// Times are monotonic milliseconds. The three packet number spaces share
+// one congestion window and PTO backoff. No allocation depends on a peer.
+import qupdate
+
+// The final 64 words after qupdate's key material hold the wire sizes of
+// the four retained transmissions of each of the 16 frame bundles.
+// A zero size removes a copy from bytes in flight but leaves its packet
+// number eligible for a late ACK. Slot+2 is the PTO deadline, or zero
+// when awaiting transmission. Slot+3 is ~0 until first sent.
+const sizes = 3510
+const cwnd = 4563
+const threshold = 4564
+const flight = 4565
+const largest = 4566  // plus one, three spaces
+const recovery = 4569 // first PN after the most recent reduction, per space
+const backoff = 4572
+const minimum = 4573
+const latest = 4574
+const exponent = 4575 // negotiated values plus one, zero means RFC default
+const maxDelay = 4576
+const allowance = 4577
+const nextSend = 4578 // pacing time in microseconds
+const firstLoss = 4579
+const lastAck = 4580
+const firstSample = 4581
+const cancelled = 4592 // bundles retired by ACK or RESET_STREAM, still in flight
+const ackStart = 4593
+const ackEnd = 4594
+const lastLoss = 4595
+const mtu = 1200
+
+fn slot(j: u64) -> u64 { return 32 + j * 150 }
+fn sizeWord(at: u64) -> u64 { return sizes + 4 * ((at - 32) / 150) }
+
+fn window(io: u64[]) -> u64 {
+    if io[cwnd] == 0 { return 10 * mtu }
+    return io[cwnd]
+}
+
+fn parameters(mut io: u64[], id: u64, value: u64) {
+    if id == 10 { io[exponent] = value + 1 }
+    if id == 11 { io[maxDelay] = value + 1 }
+}
+
+fn delayLimit(io: u64[]) -> u64 {
+    if io[maxDelay] == 0 { return 25 }
+    return io[maxDelay] - 1
+}
+
+fn pto(io: u64[], level: u64) -> u64 {
+    if io[3467] == 0 { return 999 }
+    spread = io[3468] * 4
+    if spread == 0 { spread = 1 }
+    base = io[3467] + spread
+    if level == 2 && io[3436] != 0 { base = base + delayLimit(io) }
+    // Timers are millisecond-resolution, including on busy worker pools.
+    if base < 10 { base = 10 }
+    return base
+}
+
+fn lossDelay(io: u64[]) -> u64 {
+    elapsed = io[3467]
+    if elapsed < io[latest] { elapsed = io[latest] }
+    if elapsed == 0 { elapsed = 333 }
+    return (elapsed * 9 + 7) / 8
+}
+
+fn rtt(mut io: u64[], now: u64, sent: u64, level: u64, encoded: u64) {
+    if sent > now || now - sent > 60000 { return }
+    elapsed = now - sent
+    if elapsed == 0 { elapsed = 1 }
+    io[latest] = elapsed
+    if io[minimum] == 0 { io[firstSample] = now }
+    if io[minimum] == 0 || elapsed < io[minimum] { io[minimum] = elapsed }
+    if level == 2 && io[3436] != 0 {
+        shift = 3
+        if io[exponent] != 0 { shift = io[exponent] - 1 }
+        // Cap before shifting. ACK Delay can be a 62-bit integer.
+        delay = delayLimit(io)
+        if encoded < delay * 1000 { delay = (encoded << shift) / 1000 }
+        if delay > delayLimit(io) { delay = delayLimit(io) }
+        if elapsed >= io[minimum] + delay { elapsed = elapsed - delay }
+    }
+    qupdate.sample(mut io, elapsed)
+}
+
+// Rate 1.25 * cwnd / smoothed_rtt. Allow two datagrams together, so
+// rounding to the next tick does not turn a fast link into stop-and-wait.
+fn ready(io: u64[], now: u64) -> u64 {
+    if io[flight] + mtu > window(io) { return ~0 }
+    if io[3467] == 0 || io[flight] == 0 { return now }
+    spacing = 800 * mtu * io[3467] / window(io)
+    if io[nextSend] <= now * 1000 + spacing { return now }
+    return (io[nextSend] - spacing + 999) / 1000
+}
+
+fn pace(mut io: u64[], now: u64, n: u64) {
+    if io[3467] == 0 { return }
+    if io[nextSend] < now * 1000 || io[flight] == 0 { io[nextSend] = now * 1000 }
+    io[nextSend] = io[nextSend] + (800 * n * io[3467]) / window(io)
+}
+
+fn release(mut io: u64[], index: u64) {
+    io[flight] = io[flight] - io[index]
+    io[index] = 0
+}
+
+fn obsolete(io: u64[], at: u64) -> bool {
+    return (io[cancelled] & (1 << ((at - 32) / 150))) != 0
+}
+
+fn clearSlot(mut io: u64[], at: u64) {
+    io[cancelled] = io[cancelled] & ~(1 << ((at - 32) / 150))
+    base = sizeWord(at)
+    for k in 0..4 { release(mut io, base + k) }
+    io[at] = 0
+}
+
+// Do not transmit a frame again after it has been acknowledged or the
+// stream was reset. Other copies still consume congestion credit until
+// their own ACK, loss or timer expiry.
+fn retire(mut io: u64[], at: u64) {
+    base = sizeWord(at)
+    for k in 0..4 {
+        if io[base + k] != 0 {
+            io[cancelled] = io[cancelled] | (1 << ((at - 32) / 150))
+            return
+        }
+    }
+    clearSlot(mut io, at)
+}
+
+fn discard(mut io: u64[], level: u64) {
+    for j in 0..16 {
+        at = slot(j)
+        if io[at] != 0 && io[at + 1] == level { clearSlot(mut io, at) }
+    }
+    io[backoff] = 0
+}
+
+fn deadline(io: u64[], level: u64, now: u64) -> u64 {
+    return now + (pto(io, level) << io[backoff])
+}
+
+// After a PTO the other bundles must wait too. One expired timer sends
+// one probe, even if a full congestion window was sent in a single tick.
+fn arm(mut io: u64[], now: u64) {
+    for j in 0..16 {
+        at = slot(j)
+        if io[at] != 0 && io[at + 2] != 0 && !obsolete(io, at) {
+            io[at + 2] = deadline(io, io[at + 1], now)
+        }
+    }
+}
+
+fn sent(mut io: u64[], at: u64, pn: u64, n: u64, now: u64, probe: bool) {
+    level = io[at + 1]
+    count = io[at + 3] + 1
+    base = sizeWord(at)
+    if count == 4 {
+        release(mut io, base)
+        for k in 0..3 {
+            io[at + 4 + k] = io[at + 5 + k]
+            io[at + 146 + k] = io[at + 147 + k]
+            io[base + k] = io[base + k + 1]
+        }
+        count = 3
+    }
+    io[at + 3] = count
+    io[at + 4 + count] = pn
+    io[at + 146 + count] = now
+    io[base + count] = n
+    pace(mut io, now, n)
+    io[flight] = io[flight] + n
+    if probe && io[backoff] < 8 { io[backoff] = io[backoff] + 1 }
+    io[at + 2] = deadline(io, level, now)
+    if probe { arm(mut io, now) }
+}
+
+fn grow(mut io: u64[], n: u64) {
+    current = window(io)
+    if io[threshold] == 0 || current < io[threshold] {
+        current = current + n
+    } else {
+        io[allowance] = io[allowance] + mtu * n
+        increment = io[allowance] / current
+        io[allowance] = io[allowance] % current
+        current = current + increment
+    }
+    // Retransmission storage cannot support more than sixteen datagrams.
+    if current > 16 * mtu { current = 16 * mtu }
+    io[cwnd] = current
+}
+
+// Only the frame containing the largest newly acknowledged number gives
+// an RTT sample. Any copy of a delivered bundle cancels its pending retry.
+fn acknowledge(mut io: u64[], level: u64, first: u64, last: u64, top: u64, delay: u64, now: u64) -> bool {
+    progress = false
+    for j in 0..16 {
+        at = slot(j)
+        if io[at] != 0 && io[at + 1] == level && io[at + 3] != ~0 {
+            delivered = false
+            for k in 0..io[at + 3] + 1 {
+                pn = io[at + 4 + k]
+                index = sizeWord(at) + k
+                n = io[index]
+                if pn >= first && pn <= last && (n != 0 || !obsolete(io, at)) {
+                    stamp = io[at + 146 + k]
+                    if n != 0 && pn == top && pn + 1 > io[largest + level] {
+                        rtt(mut io, now, stamp, level, delay)
+                    }
+                    if n != 0 && pn >= io[recovery + level] && io[flight] + mtu >= window(io) {
+                        grow(mut io, n)
+                    }
+                    if stamp > io[ackEnd] { io[ackEnd] = stamp }
+                    if io[ackStart] == 0 || stamp < io[ackStart] { io[ackStart] = stamp }
+                    if level == 2 && io[3440] != 0 { io[3445] = now }
+                    release(mut io, index)
+                    delivered = true
+                    progress = true
+                }
+            }
+            if delivered { retire(mut io, at) }
+        }
+    }
+    return progress
+}
+
+fn congestion(mut io: u64[], level: u64, pn: u64, stamp: u64) {
+    if pn >= io[recovery + level] {
+        current = window(io) / 2
+        if current < 2 * mtu { current = 2 * mtu }
+        io[cwnd] = current
+        io[threshold] = current
+        io[allowance] = 0
+        for space in 0..3 { io[recovery + space] = io[6 + space] }
+    }
+    // Bound a continuous run of losses by the previous ACK and the
+    // earliest packet acknowledged by the ACK that revealed these losses.
+    if io[firstSample] == 0 || stamp < io[firstSample] || stamp <= io[lastAck] ||
+        (io[ackStart] != 0 && stamp >= io[ackStart]) { return }
+    if io[firstLoss] <= io[lastAck] || stamp < io[firstLoss] { io[firstLoss] = stamp }
+    if stamp > io[lastLoss] { io[lastLoss] = stamp }
+    if io[lastLoss] > io[firstLoss] + 3 * pto(io, 2) {
+        io[cwnd] = 2 * mtu
+        io[minimum] = 0
+        io[firstLoss] = 0
+    }
+}
+
+fn lossTime(io: u64[], at: u64, k: u64) -> u64 {
+    level = io[at + 1]
+    pn = io[at + 4 + k]
+    high = io[largest + level]
+    if high <= pn + 1 { return ~0 }
+    if high >= pn + 4 { return 0 }
+    return io[at + 146 + k] + lossDelay(io)
+}
+
+fn detect(mut io: u64[], now: u64) {
+    for j in 0..16 {
+        at = slot(j)
+        if io[at] != 0 && io[at + 2] != 0 {
+            base = sizeWord(at)
+            pending = false
+            for k in 0..io[at + 3] + 1 {
+                if io[base + k] != 0 {
+                    if lossTime(io, at, k) <= now {
+                        congestion(mut io, io[at + 1], io[at + 4 + k], io[at + 146 + k])
+                        release(mut io, base + k)
+                    } else { pending = true }
+                }
+            }
+            if obsolete(io, at) {
+                if !pending || now >= io[at + 2] { clearSlot(mut io, at) }
+            } else if !pending { io[at + 2] = 0 }
+        }
+    }
+}
+
+fn finishAck(mut io: u64[], level: u64, top: u64, progress: bool, now: u64) {
+    if top + 1 > io[largest + level] { io[largest + level] = top + 1 }
+    if progress {
+        io[backoff] = 0
+        arm(mut io, now)
+    }
+    detect(mut io, now)
+    if io[ackEnd] > io[lastAck] { io[lastAck] = io[ackEnd] }
+    io[ackStart] = 0
+    io[ackEnd] = 0
+}
+
+fn next(io: u64[], now: u64, limit: u64) -> u64 {
+    timer = limit
+    for j in 0..16 {
+        at = slot(j)
+        if io[at] != 0 {
+            due = io[at + 2]
+            if due == 0 { due = ready(io, now) }
+            else {
+                base = sizeWord(at)
+                for k in 0..io[at + 3] + 1 {
+                    if io[base + k] != 0 {
+                        loss = lossTime(io, at, k)
+                        if loss < due { due = loss }
+                    }
+                }
+            }
+            if due < timer { timer = due }
+        }
+    }
+    return timer
+}
+
+// The previous address's RTT and window say nothing about a new path.
+// Retain packet numbers for late ACKs. Retransmit under the new budget.
+fn migrate(mut io: u64[]) {
+    if io.len < 4608 { return }
+    for j in 0..16 {
+        at = slot(j)
+        if obsolete(io, at) { clearSlot(mut io, at) }
+    }
+    io[lastLoss] = 0
+    for i in cwnd..firstSample + 1 {
+        if i != exponent && i != maxDelay { io[i] = 0 }
+    }
+    io[3467] = 0
+    io[3468] = 0
+    for j in 0..16 {
+        at = slot(j)
+        if io[at] != 0 {
+            io[at + 2] = 0
+            base = sizeWord(at)
+            for k in 0..4 { io[base + k] = 0 }
+        }
+    }
+}

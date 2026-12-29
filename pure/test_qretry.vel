@@ -52,6 +52,12 @@ fn admission() {
     server[10] = 1
     server[1] = 1200
     server[3720] = 1
+    for invalid in 0..2 {
+        data[29] = 7 + 14 * invalid
+        expect(!qretry.restore(mut server, mut ids, data) && server[22] == 0 &&
+            server[11] == 0 && server[3584] == 0, "invalid original CID changed Retry state")
+    }
+    data[29] = 8
     expect(qretry.restore(mut server, mut ids, data) && server[22] == 1 && server[11] == 8 &&
         qretry.same(original, 0, ids, 0, 8), "original CID after Retry")
     for required in 0..2 {
@@ -144,6 +150,26 @@ fn main() {
     retry[14] = 8
     retry[15] = 99
     retry[23] = 7
+    expect(qretry.tag(ids, 8, retry, 24, mut tag) && linuxsys.copy(mut retry, 24, tag, 0, 16), "Retry tag")
+    io[3221] = 7
+    expect(!qretry.accept(mut io, mut ids, retry, 40) && io[3584] == 0, "Retry from another address")
+    io[3221] = 0
+    io[3] = 1
+    expect(!qretry.accept(mut io, mut ids, retry, 40) && io[3584] == 0, "Retry after Initial")
+    io[3] = 0
+    shortIDs = bytes(40)
+    expect(!qretry.accept(mut io, mut shortIDs, retry, 40) && io[3584] == 0, "atomic Retry admission")
+    packetMax = bytes(1064)
+    for j in 0..23 { packetMax[j] = retry[j] }
+    for k in 0..2 {
+        size = 1048 - k
+        maxIO = array(4608)
+        maxIO[11] = 8
+        maxIDs = bytes(60)
+        expect(qretry.tag(maxIDs, 8, packetMax, size, mut tag) &&
+            linuxsys.copy(mut packetMax, size, tag, 0, 16), "long token integrity")
+        expect(qretry.accept(mut maxIO, mut maxIDs, packetMax, size + 16) == (k == 1), "1024 byte Retry limit")
+    }
     expect(qretry.tag(ids, 8, retry, 24, mut tag) &&
         linuxsys.copy(mut retry, 24, tag, 0, 16) &&
         qretry.accept(mut io, mut ids, retry, 40) && ids[40] == 99 &&

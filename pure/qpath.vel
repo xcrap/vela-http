@@ -4,6 +4,8 @@
 import linuxsys
 import sock
 import qupdate
+import qrecovery
+import hkdf
 import h3
 
 // Words 3216..3455 of the QUIC connection:
@@ -24,6 +26,14 @@ import h3
 // 3440..3444 hosted client's resolved server address, 3445 last ACK progress
 // time, 3446 replacement descriptor plus one (zero keeps the original).
 // 3447 presence of the initial reset token, 3448 path frame error.
+// Hosted listeners additionally reserve 3574..3579 for the reset key,
+// 3733..3749 for local CID sequence numbers and 4599 for the routing
+// channel. Word 4600 stores a same-IP preferred port until confirmation.
+const localSequence = 3733
+const resetKey = 3574
+const router = 4599
+const preferredPort = 4600
+
 fn pack(mut io: u64[], base: u64, addr: u8[], start: u64, length: u64) {
     for k in 0..length {
         slot = base + k / 8
@@ -43,19 +53,21 @@ fn equal(io: u64[], a: u64, b: u64) -> bool {
 
 // Frame bundle layout shared by Initial Retry, early data and 1-RTT.
 // The final four words hold send times alongside the four packet numbers.
-fn flightSlot(j: u64) -> u64 { return 32 + j * 150 }
+fn flightSlot(j: u64) -> u64 { return qrecovery.slot(j) }
 
-fn rememberFlight(mut io: u64[], at: u64, level: u64, number: u64, data: u8[], n: u64) {
+fn queueFlight(mut io: u64[], at: u64, level: u64, data: u8[], n: u64) {
     io[at] = n
     io[at + 1] = level
-    now = sock.now()
-    timeout = 300
-    if io[3467] != 0 { timeout = qupdate.probeInterval(io) }
-    io[at + 2] = now + timeout
-    io[at + 3] = 0
-    io[at + 4] = number
-    io[at + 146] = now
+    io[at + 2] = 0
+    io[at + 3] = ~0
     pack(mut io, at + 8, data, 0, n)
+}
+
+// The client retains an early request for 1-RTT loss recovery only after
+// the server accepts it. Its 0-RTT long header and tag occupy 43 bytes.
+fn rememberFlight(mut io: u64[], at: u64, level: u64, number: u64, data: u8[], n: u64) {
+    queueFlight(mut io, at, level, data, n)
+    qrecovery.sent(mut io, at, number, n + 43, sock.now(), false)
 }
 
 fn setup(mut io: u64[], mut ids: u8[], pool: u8[]) -> bool {
@@ -171,11 +183,74 @@ fn send(fd: u64, io: u64[], packet: u8[], n: u64, path: u64) -> bool {
     return linuxsys.osSendTo(fd, packet, n, peer) == n
 }
 
+fn localCount(io: u64[]) -> u64 {
+    if io[3434] > 16 { return 16 }
+    return io[3434]
+}
+
 fn local(io: u64[], packet: u8[]) -> u64 {
     if packet.len < 9 { return ~0 }
     cid = sock.unpack(packet, 1)
-    for i in 0..io[3434] {
+    for i in 0..localCount(io) {
         if io[3257 + i] == cid && (io[3233] & (1 << i)) == 0 { return i }
+    }
+    return ~0
+}
+
+// Listener-local, domain-separated reset tokens. The key never travels to
+// a remote peer. It is erased before the connection forks a user handler.
+fn routing(mut io: u64[], fd: u64, secret: u8[]) -> bool {
+    if io.len < 4608 || secret.len != 32 || fd > 2147483647 { return false }
+    io[router] = fd + 1
+    pack(mut io, resetKey, secret, 0, 32)
+    io[resetKey + 4] = 1
+    return true
+}
+
+fn token(secret: u8[], cid: u64, mut out: u8[], offset: u64) -> bool {
+    context = bytes(8)
+    sock.pack(mut context, 0, cid, 8)
+    tag = bytes(16)
+    ok = secret.len == 32 && hkdf.label(secret, "vela quic reset", context, 8, mut tag, 16) &&
+        linuxsys.copy(mut out, offset, tag, 0, 16)
+    hkdf.wipe(mut tag)
+    return ok
+}
+
+fn localToken(io: u64[], i: u64, mut out: u8[], offset: u64) -> bool {
+    if io.len <= resetKey + 4 || io[resetKey + 4] == 0 {
+        fresh = bytes(16)
+        return linuxsys.osRandom(mut fresh, 0) == 16 && linuxsys.copy(mut out, offset, fresh, 0, 16)
+    }
+    secret = bytes(32)
+    unpack(io, resetKey, mut secret, 0, 32)
+    ok = token(secret, io[3257 + i], mut out, offset)
+    hkdf.wipe(mut secret)
+    return ok
+}
+
+// At most 16 slots are needed regardless of the number of rotations.
+// The supervisor gets the replacement before the packet advertising it,
+// in order on the same local datagram channel. Never reuse a sequence.
+fn replace(mut io: u64[]) -> u64 {
+    if io.len < 4608 || io[3434] >= (1 << 62) { return ~0 }
+    for i in 0..16 {
+        if (io[3233] & (1 << i)) != 0 {
+            random = bytes(8)
+            if linuxsys.osRandom(mut random, 0) != 8 { return ~0 }
+            value = sock.unpack(random, 0)
+            for k in 0..16 { if io[3257 + k] == value { return ~0 } }
+            if io[router] != 0 {
+                notice = bytes(16)
+                notice[0] = i
+                sock.pack(mut notice, 8, value, 8)
+                if sock.send(io[router] - 1, notice, 0, 16, 1000) != 16 { return ~0 }
+            }
+            io[3257 + i] = value
+            io[localSequence + i] = io[3434]
+            io[3233] = io[3233] & ~(1 << i)
+            return i
+        }
     }
     return ~0
 }
@@ -228,17 +303,71 @@ fn statelessReset(io: u64[], data: u8[], n: u64) -> bool {
     return false
 }
 
-// A preferred address is a suggestion. Keep the connected socket and
-// retire sequence 1 when we decline the advertised alternate endpoint.
+// A hosted client can validate a preferred port on the very same IP it
+// resolved. Never let a peer redirect a connected socket to an unrelated
+// address or address family. Declining a suggestion retires its CID.
 fn preferred(mut io: u64[], data: u8[], pos: u64, size: u64) -> bool {
     if io[10] != 0 || pos > data.len || size > data.len - pos || size < 42 ||
-        size > 61 || data[pos + 24] + 41 != size || io[3274] == 0 { return false }
+        size > 61 || data[pos + 24] + 41 != size || io[3274] == 0 || io[3433] != 1 { return false }
+    port = 0
+    present = false
+    for family in 0..2 {
+        start = pos + 6 * family
+        count = 4 + 12 * family
+        value = data[start + count] * 256 + data[start + count + 1]
+        address = 0
+        for i in 0..count { address = address | data[start + i] }
+        if (value == 0) != (address == 0) { return false }
+        if value != 0 {
+            present = true
+            if io[3440] == 16 + 12 * family {
+                original = bytes(28)
+                unpack(io, 3441, mut original, 0, io[3440])
+                same = true
+                for i in 0..count {
+                    if data[start + i] != original[4 + 4 * family + i] { same = false }
+                }
+                if same && value != original[2] * 256 + original[3] { port = value }
+            }
+        }
+    }
     fields = bytes(39)
     fields[0] = 1
-    if !linuxsys.copy(mut fields, 2, data, pos + 24, size - 24) ||
+    if !present || !linuxsys.copy(mut fields, 2, data, pos + 24, size - 24) ||
         accept(mut io, fields, size - 22, 0) != size - 22 { return false }
-    retire(mut io, 1)
+    if port == 0 || io.len < 4608 { retire(mut io, 1) }
+    else { io[preferredPort] = port }
     return true
+}
+
+fn tryPreferred(mut io: u64[], key: u8[]) {
+    if io[10] != 0 || io[preferredPort] == 0 || io[3436] == 0 || io[3238] != 0 { return }
+    port = io[preferredPort]
+    io[preferredPort] = 0
+    if io[3433] < 2 || io[3288] != 0 || io[3234] == 1 { return }
+    now = sock.now()
+    // Leave time to fall back before the caller's deadline.
+    if io[3440] == 0 || io[3446] != 0 || now + 1500 >= io[2] {
+        retire(mut io, 1)
+        return
+    }
+    addr = heap(io[3440])
+    unpack(io, 3441, mut addr, 0, addr.len)
+    addr[2] = port / 256
+    addr[3] = port % 256
+    next = sock.socketDescriptor(linuxsys.osSocket(addr[0], 2 + 2048 + 524288, 0))
+    if next == ~0 {
+        retire(mut io, 1)
+        return
+    }
+    if linuxsys.osConnect(next, addr) != 0 || !beginPath(next, mut io, key, 1) {
+        abandon(mut io)
+        retire(mut io, 1)
+        sock.close(next)
+        return
+    }
+    io[3446] = next + 1
+    if io[3243] + 700 > io[2] { io[3243] = io[2] - 700 }
 }
 
 fn accept(mut io: u64[], data: u8[], n: u64, start: u64) -> u64 {
@@ -267,7 +396,8 @@ fn accept(mut io: u64[], data: u8[], n: u64, start: u64) -> u64 {
         if io[at] == seq.value {
             if !matching || j == 0 || io[at + 5] != record[5] || io[at + 6] != record[6] { return 0 }
             duplicate = true
-        } else if matching { return 0 }
+        } else if matching || ((j != 0 || io[3447] != 0) &&
+            io[at + 5] == record[5] && io[at + 6] == record[6]) { return 0 }
     }
     if prior.value > io[3255] { io[3255] = prior.value }
     if !duplicate {
@@ -300,8 +430,15 @@ fn frame(mut io: u64[], data: u8[], n: u64, i: u64, kind: u64) -> u64 {
     if kind == 24 { return accept(mut io, data, n, i) }
     if kind == 25 {
         seq = h3.varint_field(data, n, i)
-        if seq.size == 0 || seq.value >= io[3434] || seq.value == io[3230] { return 0 }
-        io[3233] = io[3233] | (1 << seq.value)
+        if seq.size == 0 || seq.value >= io[3434] { return 0 }
+        for j in 0..localCount(io) {
+            number = j
+            if io.len >= 4608 && io[localSequence + j] != 0 { number = io[localSequence + j] }
+            if seq.value == number {
+                if j == io[3230] { return 0 }
+                io[3233] = io[3233] | (1 << j)
+            }
+        }
         return i + seq.size
     }
     if n - i < 8 { return 0 }
@@ -325,20 +462,22 @@ fn frame(mut io: u64[], data: u8[], n: u64, i: u64, kind: u64) -> u64 {
 fn advertise(mut io: u64[], mut out: u8[], start: u64) -> u64 {
     n = start
     active = 0
-    for i in 0..io[3434] { if (io[3233] & (1 << i)) == 0 { active = active + 1 } }
-    while active < io[3231] && io[3434] < 16 {
-        i = io[3434]
-        if n + 28 > out.len { return ~0 }
-        token = bytes(16)
-        if linuxsys.osRandom(mut token, 0) != token.len { return ~0 }
+    for i in 0..localCount(io) { if (io[3233] & (1 << i)) == 0 { active = active + 1 } }
+    while active < io[3231] {
+        seq = io[3434]
+        width = h3.varint_size(seq)
+        if width == 0 || n + 27 + width > out.len { return ~0 }
+        i = seq
+        if seq >= 16 { i = replace(mut io) }
+        if i == ~0 { return ~0 }
         out[n] = 24
-        out[n + 1] = i
-        out[n + 2] = 0
-        out[n + 3] = 8
-        sock.pack(mut out, n + 4, io[3257 + i], 8)
-        if !linuxsys.copy(mut out, n + 12, token, 0, 16) { return ~0 }
-        n = n + 28
-        io[3434] = i + 1
+        n = n + 1 + h3.varint_write(seq, mut out, n + 1)
+        out[n] = 0
+        out[n + 1] = 8
+        sock.pack(mut out, n + 2, io[3257 + i], 8)
+        if !localToken(io, i, mut out, n + 10) { return ~0 }
+        n = n + 26
+        io[3434] = seq + 1
         active = active + 1
     }
     for i in 0..io[3433] {
@@ -456,6 +595,7 @@ fn retry(fd: u64, mut io: u64[], key: u8[]) -> bool {
         if io[3238] == 2 { io[3438] = 1 }
         abandon(mut io)
         if io[3446] != 0 {
+            io[3438] = 1
             release(mut io)
             return true
         }
@@ -475,6 +615,10 @@ fn begin(fd: u64, mut io: u64[], key: u8[]) -> bool {
     if io[10] != 0 || io[3436] == 0 || io[3435] != 0 || io[3238] != 0 { return false }
     fresh = unused(io)
     if fresh == ~0 { return false }
+    return beginPath(fd, mut io, key, fresh)
+}
+
+fn beginPath(fd: u64, mut io: u64[], key: u8[], fresh: u64) -> bool {
     io[3235] = fresh
     io[3238] = 1
     io[3243] = sock.now() + 4 * qupdate.probeInterval(io)
@@ -483,6 +627,7 @@ fn begin(fd: u64, mut io: u64[], key: u8[]) -> bool {
 }
 
 fn commit(mut io: u64[]) {
+    qrecovery.migrate(mut io)
     if io[3234] != io[3235] { retire(mut io, io[3234]) }
     io[3234] = io[3235]
     io[3229] = io[3236]

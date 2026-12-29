@@ -215,7 +215,7 @@ fn retryCookie() {
     empty = heap(0)
     n = tls.clientHello(mut state, "localhost", "h2", empty, 0, mut first)
     if n == 0 || hello.retry(empty, 0, mut retry) != 56 { fail("retry headers") }
-    // A client that already offered X25519 can only be asked for a cookie.
+    // A cookie-only retry preserves the original X25519 share.
     retry[3] = 54
     retry[43] = 14
     cookie = [0,44,0,4,0,2,65,66]
@@ -248,6 +248,39 @@ fn retryCookie() {
     if size != 10 || !tls.equal(second, 0, expected, 10) { fail("early data signal") }
 }
 
+fn groupRetry() {
+    empty = heap(0)
+    retry = bytes(88)
+    first = bytes(1024)
+    second = bytes(1024)
+    params = bytes(1)
+    session = bytes(32)
+    pub = bytes(97)
+    info = array(4)
+    for group in 23..26 {
+        state = heap(131072)
+        n = tls.clientHello(mut state, "localhost", "h2", empty, 0, mut first)
+        if n == 0 || hello.retry(empty, 0, mut retry) != 56 { fail("retry headers") }
+        retry[55] = group
+        size = tls.clientRetry(mut state, retry, 56, mut second)
+        if group == 25 {
+            if size != 0 { fail("accepted unadvertised group") }
+        } else {
+            if size == 0 || !helloread.accepts(second, size, "h2", 2055, mut pub, mut session, mut params, mut info) ||
+                info[3] != group || !helloread.consistentRetry(first, n, second, size, group) ||
+                helloread.consistentRetry(first, n, second, size, 29) { fail("group retry") }
+            second[6] = second[6] ^ 1
+            if helloread.consistentRetry(first, n, second, size, group) { fail("changed client random") }
+            if tls.clientRetry(mut state, retry, 56, mut second) != 0 { fail("repeated group retry") }
+        }
+    }
+    state = heap(131072)
+    if tls.clientHello(mut state, "localhost", "h2", empty, 0, mut first) == 0 ||
+        hello.retry(empty, 0, mut retry) != 56 || tls.clientRetry(mut state, retry, 56, mut second) != 0 {
+        fail("retry for an existing share")
+    }
+}
+
 fn credentials(seed: u8[], der: u8[]) {
     // A P-256-only request cannot use the test identity's Ed25519 key.
     request = [13,0,0,11,0,0,8,0,13,0,4,0,2,4,3]
@@ -266,6 +299,7 @@ fn main() {
     retirement()
     relayLimits()
     retryCookie()
+    groupRetry()
     empty = heap(0)
     credentials(empty, empty)
     if sock.argNumber(1, 0) == 1 {

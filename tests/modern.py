@@ -529,11 +529,11 @@ class Modern(unittest.TestCase):
                 self.assertNotIn(b"alt-svc:", headers.read_bytes().lower())
 
     def test_tls13_retries_for_supported_group(self):
-        # Send a P-256 share first while also advertising X25519. The server
-        # must request the latter before either side can finish the handshake.
+        # Send an unsupported P-521 share first while also advertising X25519.
+        # The server must request the latter to finish the handshake.
         with self.server(1):
             cmd = self.curl_args("2", "/retry")
-            cmd.extend(["--tlsv1.3", "--curves", "P-256:X25519"])
+            cmd.extend(["--tlsv1.3", "--curves", "P-521:X25519"])
             result = subprocess.run(cmd, capture_output=True, timeout=12)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout, b"GET /retry Pico \n2 200")

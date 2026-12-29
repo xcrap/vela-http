@@ -203,9 +203,10 @@ class Paths(unittest.TestCase):
                 if proc.poll() is None:
                     proc.kill()
 
-    def client(self, name="server.chain", trust="roots.pem", key="server", accepted=True, mutual=False):
+    def client(self, name="server.chain", trust="roots.pem", key="server", accepted=True, mutual=False,
+               version=ssl.TLSVersion.TLSv1_3):
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        ctx.minimum_version = ctx.maximum_version = version
         ctx.load_cert_chain(self.folder / name, self.folder / (key + ".key"))
         if mutual:
             ctx.load_verify_locations(self.folder / "root.pem")
@@ -242,6 +243,16 @@ class Paths(unittest.TestCase):
         self.client()
         self.client("extra.chain")
         self.client("ec.chain", key="ec")
+
+    def test_tls12_client_chain(self):
+        # The TLS 1.2 Certificate wire format differs, but the client must
+        # enforce the same chain, peer identity, purpose and name constraints.
+        version = ssl.TLSVersion.TLSv1_2
+        self.client(version=version, mutual=True)
+        self.client("wide.chain", "wideroot.pem", key="wide", version=version)
+        self.client("missing.chain", accepted=False, version=version)
+        self.client("wrong.chain", key="client", accepted=False, version=version)
+        self.client(trust="excludeip.pem", accepted=False, version=version)
 
     def test_local_identity_chain(self):
         for name, key, expected in (("server.chain", "server", b""), ("server.pem", "server", b""),

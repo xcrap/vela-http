@@ -28,6 +28,7 @@ fn ticketRoundTrip() {
     if size != 65 || tickets.receive(master, ticket, size, mut client) != 1 {
         fail("NewSessionTicket")
     }
+    postHandshake(ticket)
     when = sock.unpack(server, 302)
     if !tickets.valid(server, when) || tickets.valid(server, when + 60000) ||
         tickets.valid(server, when - 1) { fail("ticket lifetime") }
@@ -80,6 +81,39 @@ fn ticketRoundTrip() {
     fallback = helloread.offered(ch, n)
     if n == 0 || !fallback.modes || fallback.early || fallback.psk != 0 ||
         tls.offeredPsk(state) { fail("expired while generating ClientHello") }
+}
+
+// A later ticket may be usable even when the first is not. Keep
+// validating messages and gaps after the reassembly window turns over.
+fn postHandshake(ticket: u8[]) {
+    io = array(4608)
+    io[3840] = 1
+    old = bytes(65)
+    for i in 0..65 { old[i] = ticket[i] }
+    old[7] = 0
+    if !qearly.crypto(mut io, 0, old, 0, 65) || io[3852] != 0 { fail("zero lifetime selected") }
+    for i in 1..36 {
+        if !qearly.crypto(mut io, 65 * i + 30, ticket, 30, 35) ||
+            !qearly.crypto(mut io, 65 * i, ticket, 0, 30) { fail("ticket crosses ring boundary") }
+    }
+    if io[3848] != 36 * 65 || io[3852] != 65 { fail("ticket selection") }
+    copy = bytes(65)
+    qpath.unpack(io, 3856, mut copy, 0, 65)
+    if !tls.equal(ticket, 0, copy, 65) { fail("ticket overwritten") }
+    update = [24,0,0,1,0]
+    if qearly.crypto(mut io, 36 * 65, update, 0, 5) || io[3849] != 266 {
+        fail("post-window TLS KeyUpdate")
+    }
+    gap = array(4608)
+    if qearly.crypto(mut gap, 1024, ticket, 0, 1) || gap[3849] != 13 { fail("CRYPTO gap") }
+    large = array(4608)
+    header = [4,0,3,253]
+    if qearly.crypto(mut large, 0, header, 0, 4) || large[3849] != 13 { fail("oversized ticket") }
+    cache = bytes(512)
+    master = bytes(32)
+    old[7] = 1
+    if tickets.receiveAt(master, old, 65, mut cache, 15) != 1 ||
+        !tickets.valid(cache, 1014) || tickets.valid(cache, 1015) { fail("age from ticket receipt") }
 }
 
 fn requests() {

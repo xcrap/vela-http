@@ -141,6 +141,12 @@ fn validate(input: u8[], n: u64) -> u64 {
 }
 
 fn receive(secret: u8[], input: u8[], n: u64, mut cache: u8[]) -> u64 {
+    return receiveAt(secret, input, n, mut cache, sock.now())
+}
+
+// Ticket age starts at receipt, even when the response or peer SETTINGS
+// delay collection. A delayed response cannot renew a short-lived ticket.
+fn receiveAt(secret: u8[], input: u8[], n: u64, mut cache: u8[], now: u64) -> u64 {
     if cache.len != 512 { return 0 }
     status = validate(input, n)
     if status != 1 { return status }
@@ -149,7 +155,6 @@ fn receive(secret: u8[], input: u8[], n: u64, mut cache: u8[]) -> u64 {
     width = input[12]
     first = 15 + width
     size = helloread.be16(input, first - 2)
-    now = sock.now()
     limit = remaining(cache, now)
     if limit == 0 { return 2 }
     if lifetime * 1000 < limit { limit = lifetime * 1000 }

@@ -18,7 +18,7 @@ from aioquic.quic.connection import QuicConnection
 from aioquic.quic.events import ConnectionTerminated, HandshakeCompleted
 from aioquic.quic.packet import pull_quic_header, QuicProtocolVersion
 from aioquic.buffer import Buffer
-from aioquic.tls import CipherSuite
+from aioquic.tls import CipherSuite, Group
 
 from secure_fixture import identity
 from quic_pure import EXE, LOCAL, listening
@@ -43,11 +43,19 @@ def config(folder, client):
     return conf
 
 
-def exchange(udp, conf, address=None):
+def exchange(udp, conf, address=None, group=None):
+    class Peer(QuicConnection):
+        # aioquic creates the TLS context lazily in both roles. Restrict
+        # only this peer, before it creates or consumes the first flight.
+        def _initialize(self, *args, **kwargs):
+            super()._initialize(*args, **kwargs)
+            if group is not None:
+                self.tls._supported_groups = [group]
+
     client = conf.is_client
     quic = http = None
     if client:
-        quic = QuicConnection(configuration=conf)
+        quic = Peer(configuration=conf)
         quic.connect(address, now=time.monotonic())
     udp.settimeout(.05)
     end = time.monotonic() + 8
@@ -66,7 +74,7 @@ def exchange(udp, conf, address=None):
             continue
         if quic is None:
             header = pull_quic_header(Buffer(data=packet), host_cid_length=8)
-            quic = QuicConnection(configuration=conf, original_destination_connection_id=header.destination_cid)
+            quic = Peer(configuration=conf, original_destination_connection_id=header.destination_cid)
         quic.receive_datagram(packet, source, now=time.monotonic())
         # Serve until the client closes with H3_NO_ERROR. The pacer may hold
         # back part of the response, and packets can be lost.
@@ -115,6 +123,11 @@ class IndependentHttp3(unittest.TestCase):
         self.identity, self.pin = identity(self.folder)
 
     def test_vela_client(self):
+        for group in (None, Group.SECP256R1, Group.SECP384R1):
+            with self.subTest(group=group):
+                self.vela_client(group)
+
+    def vela_client(self, group):
         with socket.socket(type=socket.SOCK_DGRAM) as udp:
             udp.bind((LOCAL, 0))
             with subprocess.Popen([EXE, str(udp.getsockname()[1]), "3"],
@@ -122,7 +135,7 @@ class IndependentHttp3(unittest.TestCase):
                 try:
                     proc.stdin.write(self.pin)
                     proc.stdin.close()
-                    fields, body = exchange(udp, config(self.folder, False))
+                    fields, body = exchange(udp, config(self.folder, False), group=group)
                     self.assertEqual(fields[b":method"], b"GET")
                     self.assertEqual(fields[b":path"], b"/")
                     self.assertEqual(fields[b":scheme"], b"https")
@@ -135,6 +148,11 @@ class IndependentHttp3(unittest.TestCase):
                         proc.kill()
 
     def test_vela_server(self):
+        for group in (None, Group.SECP256R1, Group.SECP384R1):
+            with self.subTest(group=group):
+                self.vela_server(group)
+
+    def vela_server(self, group):
         with socket.socket(type=socket.SOCK_DGRAM) as reserve:
             reserve.bind((LOCAL, 0))
             port = reserve.getsockname()[1]
@@ -149,7 +167,7 @@ class IndependentHttp3(unittest.TestCase):
                         time.sleep(.01)
                     with socket.socket(type=socket.SOCK_DGRAM) as udp:
                         udp.bind((LOCAL, 0))
-                        fields, body = exchange(udp, config(self.folder, True), (LOCAL, port))
+                        fields, body = exchange(udp, config(self.folder, True), (LOCAL, port), group)
                     self.assertEqual(fields[b":status"], b"200")
                     self.assertEqual(body, b"\x00\xffA\r\n")
                     self.assertEqual(proc.wait(timeout=5), 0)

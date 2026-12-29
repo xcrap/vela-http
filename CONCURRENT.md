@@ -64,18 +64,17 @@ and 16 KiB of DER in total. The client must already trust the root.
 Prefer a P-256 or Ed25519 key. The server signs every new handshake before
 it knows the client. That takes about 2 ms of CPU with Ed25519, 3 ms with
 P-256 or RSA-2048, 7 ms with RSA-3072 and 13 ms with RSA-4096 on an Apple
-M4 Pro. Ed25519 server certificates work with TLS 1.3 only.
+M4 Pro.
 TCP and UDP share a port on either address family. A failed bind releases
 both sockets. Allow UDP for HTTP/3.
 
 TCP uses ALPN for HTTP/2 and accepts HTTP/1.1 with or without ALPN.
 A client that offers only other protocols is refused. Direct `http.accept`
-serves HTTP/1.1 and does not advertise an HTTP/3 port. On TCP, a TLS 1.3
-server can request an X25519 key share if the client advertised the group
-but omitted the share.
-TLS 1.3 uses X25519, AES-128-GCM and SHA-256 with Ed25519, P-256, P-384 or
-RSA-PSS signatures. TLS 1.2 requires X25519, extended master secret and
-`ECDHE-ECDSA-AES128-GCM-SHA256` or `ECDHE-RSA-AES128-GCM-SHA256`.
+serves HTTP/1.1 and does not advertise an HTTP/3 port. Both TCP roles
+support X25519, P-256 and P-384 key exchange. A TLS 1.3 server may request
+a missing share for an advertised group. TLS 1.3 uses AES-128-GCM and
+SHA-256 with Ed25519, P-256, P-384 or RSA-PSS signatures. TLS 1.2 uses
+extended master secret with `ECDHE-ECDSA-AES128-GCM-SHA256` or `ECDHE-RSA-AES128-GCM-SHA256`.
 Both versions support mutual TLS. QUIC uses TLS 1.3
 with `h3`.
 
@@ -91,13 +90,16 @@ a connection. Retry starts by itself when four clients without a token
 have not finished their handshake, or when every place for a QUIC peer is
 taken. Those clients need one more round trip. To ask every new client
 for a token, call `http.quicRetry(server, true)?` before `http.run`.
-Clients handle Retry automatically. Server tokens expire after ten seconds. Clients accept
-tokens up to 1,024 bytes. QUIC updates traffic keys automatically after
+Clients accept one authenticated Retry on the original path before a
+server Initial. A token can hold up to 1,024 bytes. Server tokens expire
+after ten seconds. The client resets its Initial keys and congestion state
+while keeping packet numbers monotonic. QUIC updates traffic keys automatically after
 1,024 packets once the current phase has been acknowledged and the
 interval of three probe timeouts between local updates has elapsed.
 The receiver retains the previous keys for three probe timeouts to handle
 reordered packets. Each timeout starts at one second and adjusts to the
-measured round-trip time.
+measured round-trip time. A sender stops at 2²³ packets under a single
+traffic key if it cannot update safely.
 
 HTTP/3 early data (0-RTT) is opt-in. Call `http.quicEarlyData(server, true)?`
 before starting the listener. On the client, create a session with
@@ -109,7 +111,8 @@ peer accepted early data during the handshake. In a server handler,
 `http.quicEarlyAccepted(req)` is true only for the request delivered
 from early data. A peer can also resume without sending early data.
 Clearing the session cookies discards the ticket. Rotating the listener identity
-invalidates outstanding tickets.
+invalidates outstanding tickets. The client uses a sliding 1 KiB window
+for post-handshake CRYPTO data and measures ticket age from receipt.
 
 Only enable early data where repeating a read is safe. The client can send
 one GET or HEAD with no query, extra fields or body and at most 1,024
@@ -176,7 +179,7 @@ unlimited run. A positive limit starts draining after that many admissions.
 TCP and QUIC share this count. Calling `http.shutdown(req)?` from a handler starts draining the server. Finish the
 current response and return. Protect any endpoint that initiates shutdown.
 
-At the connection limit, the listener processes ready worker reports and closing sockets before rejecting a waiting client. It can defer acceptance for at most two polling turns per slot. Idle connections still count toward the limit.
+At the connection limit, the listener processes ready worker reports and closing sockets before rejecting a waiting client. It can defer acceptance for one worker scheduling interval of up to 2 ms and two polling turns per slot. Idle connections still count toward the limit.
 
 - Pass a named Vela function of type `fn handle(req: string) -> Result`.
   A sibling function such as `routes.handle` also works. The compiler checks
@@ -391,10 +394,30 @@ validation succeeds. Each connection tracks one candidate path at a time.
 If an acknowledged handshake is followed by a stalled request, the client can
 try one new local socket with a spare connection ID when the peer permits
 migration. It retransmits pending stream bytes on the same connection.
-Vela validates a server’s preferred address parameter but keeps the
-original destination. It tracks up to eight active connection IDs.
-QUIC v1 uses datagrams of up to 1350 bytes. A hosted connection accepts
+After confirmation, the hosted client can validate a preferred port on
+the same resolved IP address if at least 1.5 seconds remain. It keeps the
+original destination for other IPs or a failed probe. Each connection
+allows up to eight active connection IDs, with 16 rotating local slots
+and up to 20 retained peer records.
+QUIC v1 sends datagrams of up to 1,200 bytes and accepts up to 1,350 bytes.
+A hosted connection accepts
 up to 4,194,304 packets.
+
+The retransmission queue holds 16 frame bundles, with 12 available for
+bulk transfers and four recent packet numbers per bundle. NewReno starts
+at 12,000 bytes, with a 2,400-byte minimum and a 16-datagram ceiling. A
+gap of three packets or a delay of 9/8 of the larger of the latest and
+smoothed round-trip times can trigger loss recovery. The three packet
+number spaces share a window and exponential timeout backoff. Each
+timeout permits one probe. ACKs, path probes, close packets and the
+dedicated early flight bypass the paced queue.
+
+The concurrent listener retains up to 32 closing or draining routes for
+three probe intervals after releasing their workers. It may replay a
+protected close up to three times on the validated path. A draining route
+stays silent. After release, an unmatched short-header packet larger than
+43 bytes can trigger a rate-limited 43-byte stateless reset. Reset tokens
+last for one listener lifetime. Client and one-shot sockets close on return.
 
 HTTP/3 negotiates dynamic QPACK with up to 4096 bytes per table and
 16 blocked request streams. A peer can select zero capacity for static
@@ -435,7 +458,7 @@ The following bounds apply independently of listener settings.
 | Request fields including trailers, custom response fields | 100 each |
 | Custom response headers | 8192 bytes |
 | Fixed reply or individual response chunk | 16 MiB each |
-| QUIC retransmission queue per peer | 16 packets |
+| QUIC retransmission queue per peer | 16 frame bundles |
 
 When request slots fill, the server can reply 503 before invoking the handler.
 HTTP/2 and QUIC also enforce their own flow control. With signal handling
@@ -469,7 +492,8 @@ python3 packages/vela-http/tests/early_data.py
 ```
 
 For independent HTTP/3 checks, install `aioquic` and `pylsqpack` in a
-test environment. Run `python3 packages/vela-http/tests/quic_migration.py`
+test environment. Run `python3 packages/vela-http/tests/quic_migration.py`,
+`python3 packages/vela-http/tests/quic_recovery.py`
 and `python3 packages/vela-http/tests/qpack_interop.py`. These peers exercise
 connection ID changes, probe loss, Retry, key updates and out-of-order
 compressed fields. Run `python3 packages/vela-http/tests/quic_limits.py` for

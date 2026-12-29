@@ -308,9 +308,9 @@ fn publicKey(der: u8[], n: u64, mut key: u8[]) -> bool {
 }
 
 // Private-key operations. Scalar bits only select between the doubled
-// point and its sum with G. Neither addresses nor loop counts depend on
+// point and its sum with a validated point. No address or loop count depends on
 // those bits. The doubled prefix is an even integer below the group order,
-// so it cannot be 1. Adding G can reach infinity at order - 1 only when
+// so it cannot be 1. Addition can reach infinity at order - 1 only when
 // the current bit is zero, in which case that sum is discarded.
 fn choose(mut w: u64[], out: u64, source: u64, count: u64, mask: u64) {
     for i in 0..count {
@@ -319,7 +319,10 @@ fn choose(mut w: u64[], out: u64, source: u64, count: u64, mask: u64) {
 }
 
 fn basePoint(mut w: u64[], scalarAt: u64) -> bool {
-    if !setupField(mut w) || !setupGenerator(mut w) { return false }
+    return setupField(mut w) && setupGenerator(mut w) && multiply(mut w, scalarAt, generator())
+}
+
+fn multiply(mut w: u64[], scalarAt: u64, point: u64) -> bool {
     x = acc()
     y = acc() + 12
     z = acc() + 24
@@ -332,8 +335,8 @@ fn basePoint(mut w: u64[], scalarAt: u64) -> bool {
         bits = 0
         for j in 0..12 { bits = bits | w[z + j] }
         infinity = 0 - ((bits - 1) >> 63)
-        plus(mut w, generator(), true)
-        choose(mut w, x, generator(), 24, infinity)
+        plus(mut w, point, true)
+        choose(mut w, x, point, 24, infinity)
         choose(mut w, z, rsaops.slot(10), 12, infinity)
         bit = (w[scalarAt + (i >> 5)] >> (i & 31)) & 1
         choose(mut w, x, saved, 36, bit - 1)
@@ -367,6 +370,17 @@ fn derive(seed: u8[], mut key: u8[]) -> bool {
             key[1 + i] = (w[index] >> (24 - (i & 3) * 8)) & 255
         }
     }
+    rsaops.clearWords(mut w, 0, w.len)
+    return ok
+}
+
+// Use the full-width affine X coordinate, including any leading zero.
+fn exchange(seed: u8[], key: u8[], mut shared: u8[]) -> bool {
+    if key.len != 97 || shared.len < 48 { return false }
+    w = array(1632)
+    ok = setupOrder(mut w) && readSecret(mut w, firstScalar(), seed) &&
+        loadPoint(mut w, key) && multiply(mut w, firstScalar(), peer())
+    if ok { rsaops.writeWords(w, acc(), mut shared, 48) }
     rsaops.clearWords(mut w, 0, w.len)
     return ok
 }

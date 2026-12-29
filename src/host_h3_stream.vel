@@ -530,6 +530,10 @@ fn hqDrive(s: u64, fd: u64, mut io: u64[], mut ids: u8[], mut datagram: u8[], mu
     if streams == 0 || streams > 32 || !quic.keys(state, io, ids, 2, false, mut rx) { return 0 }
     lanes = array(streams * hqLane())
     calls = hqLoop(s, fd, mut io, mut ids, mut datagram, mut state, mut key, mut rx, mut lanes, handle)
+    // Transfer only public routing metadata and the encrypted close.
+    // 1380 lies outside the wire envelope and the ticket message sizes.
+    record = bytes(1380)
+    if quic.closing(io, mut record) { sock.send(fd, record, 0, record.len, 1000) }
     hqErase(mut io, mut state, mut key, mut rx)
     return hqEnd(s, mut lanes, calls)
 }

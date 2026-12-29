@@ -108,6 +108,9 @@ fn start(mut io: u64[]) -> bool {
 fn seal(mut io: u64[], pn: u64, mut head: u8[], hn: u64, data: u8[], n: u64, mut out: u8[]) -> u64 {
     if io[3456] == 0 || head.len == 0 || n == 0 || n > data.len { return 0 }
     if pn >= io[3459] + updateInterval() && io[3460] != 0 { start(mut io) }
+    // RFC 9001 section 6.6 caps AES-GCM at 2^23 protected packets
+    // per key, even when no ACK arrived to permit the next update.
+    if pn < io[3459] || pn - io[3459] >= (1 << 23) { return 0 }
     head[0] = (head[0] & 251) | ((io[3457] & 1) << 2)
     key = bytes(44)
     load(io, 3480, mut key, 0, key.len)
@@ -131,14 +134,19 @@ fn promote(mut io: u64[], pn: u64) -> bool {
     return derive(mut io, 3476, 3492)
 }
 
+// Retire old keys even when no further packet arrives.
+fn expire(mut io: u64[], now: u64) {
+    if io[3461] != 0 && now >= io[3461] {
+        for j in 0..6 { io[3498 + j] = io[3504 + j] }
+        io[3461] = 0
+    }
+}
+
 // Select a key after header unmasking but modify state only after AEAD
 // authentication. Invalid packets cannot induce a key derivation.
 fn open(mut io: u64[], packet: u8[], n: u64, offset: u64, mut out: u8[], mut info: u64[]) -> u64 {
     if io[3456] == 0 || info.len < 3 { return 0 }
-    if io[3461] != 0 && sock.now() >= io[3461] {
-        for j in 0..6 { io[3498 + j] = io[3504 + j] }
-        io[3461] = 0
-    }
+    expire(mut io, sock.now())
     ring = bytes(132)
     load(io, 3486, mut ring, 0, 44)
     load(io, 3498, mut ring, 44, 44)

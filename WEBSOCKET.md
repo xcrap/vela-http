@@ -26,7 +26,7 @@ Use a `ws://` or `wss://` URL with a percent-encoded path and query.
 The client rejects URL credentials and fragments. It connects directly
 without proxy discovery or redirects.
 
-WSS uses TLS 1.3 and verifies the server name, certificate dates and chain.
+WSS negotiates TLS 1.3 or 1.2 and verifies the server name, certificate dates and chain.
 Vela reads a system CA bundle by default. To trust a private CA or exact
 leaf, call `http.defaultTrust(path)?` before connecting. A bundle can hold
 up to 512 certificates in 1 MiB. Vela verifies Ed25519, P-256, P-384 and RSA keys.

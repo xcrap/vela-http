@@ -20,6 +20,23 @@ def open_connection(port, host="127.0.0.1"):
     raise AssertionError("listener failed to start")
 
 
+def child_pids(pid):
+    # The per-task children file is optional (CONFIG_PROC_CHILDREN).
+    # Kernels without it still publish the parent of each live process.
+    try:
+        return Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
+    except FileNotFoundError:
+        children = []
+        for path in Path("/proc").glob("[0-9]*/status"):
+            try:
+                status = path.read_bytes().splitlines()
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                continue
+            if b"PPid:\t" + str(pid).encode() in status:
+                children.append(path.parent.name)
+        return children
+
+
 @unittest.skipUnless(PROGRAM, "set PURE_CONCURRENCY to the built concurrency_example")
 class Workers(unittest.TestCase):
     def test_bounds(self):
@@ -68,9 +85,8 @@ class Workers(unittest.TestCase):
             port = reserve.getsockname()[1]
         with subprocess.Popen([PROGRAM, str(port), "2"]) as proc:
             try:
-                children = Path(f"/proc/{proc.pid}/task/{proc.pid}/children")
                 for _ in range(100):
-                    pids = children.read_text().split()
+                    pids = child_pids(proc.pid)
                     if len(pids) == 2:
                         break
                     time.sleep(.01)

@@ -24,6 +24,7 @@ fn hostQuicFD(s: u64) -> u64 {
 
 fn hostQuicClose(s: u64) {
     while hqPeers(s) != 0 { hqRemove(s, hqPeers(s)) }
+    hqExpire(s, ~0)
     sock.close(hostQuicFD(s))
     slotPut(s, 9, "")
 }
@@ -71,7 +72,8 @@ fn hqConnect(s: u64, fd: u64, peer: u8[], pool: u8[], initial: u8[], n: u64, pro
     mut io: u64[], mut state: u8[], mut key: u8[], handle: fn(string) -> Result) -> u64 {
     ids = bytes(60)
     data = heap(23000)
-    if !quic.listener(mut io, mut ids, pool, peer) { return 0 }
+    secret = slotBlob(s, 2)
+    if !quic.listener(mut io, mut ids, pool, peer) || !quic.routing(mut io, fd, secret) { return 0 }
     // Only a peer that used a token may see the Retry transport parameters.
     if proven { io[3720] = 1 }
     if !linuxsys.copy(mut data, 0, initial, 0, n) { return 0 }
@@ -261,7 +263,76 @@ fn hqRemove(s: u64, id: u64) {
     result = linuxsys.osWait(pid, mut status)
     while result == 0 - 4 { result = linuxsys.osWait(pid, mut status) }
     slotSet(s, 13, slotGet(s, 13) - 1)
-    slotFree(id)
+    if slotGet(id, 9) > sock.now() {
+        slotSet(id, 11, slotGet(s, 41))
+        slotSet(s, 41, id)
+        hqExpire(s, sock.now())
+    } else { slotFree(id) }
+}
+
+// After releasing a connection's process, descriptors and reservations,
+// retain only a bounded set of routes. A draining connection stays silent.
+// A locally closed connection may replay its already encrypted close packet
+// at increasing intervals, only on the last validated path. A peer can
+// never extend this lifetime by sending more packets.
+fn hqExpire(s: u64, now: u64) {
+    previous = 0
+    id = slotGet(s, 41)
+    count = 0
+    while id != 0 {
+        next = slotGet(id, 11)
+        until = slotGet(id, 9)
+        if until <= now || count >= 32 {
+            // Eviction cannot turn a draining route into a reset oracle.
+            if until > now && until > slotGet(s, 42) { slotSet(s, 42, until) }
+            if previous == 0 { slotSet(s, 41, next) }
+            else { slotSet(previous, 11, next) }
+            slotFree(id)
+        } else {
+            count = count + 1
+            previous = id
+        }
+        id = next
+    }
+}
+
+fn hqClosed(s: u64, fd: u64, addr: u8[], data: u8[], n: u64) -> bool {
+    now = sock.now()
+    hqExpire(s, now)
+    id = slotGet(s, 41)
+    while id != 0 {
+        if hqRoute(id, data, n, addr) {
+            record = slotBlob(id, 4)
+            count = slotGet(id, 13)
+            if data[0] < 128 && count < 3 && now >= slotGet(id, 12) && record.len == 110 &&
+                record[16] == addr.len && tls.equal(record, 17, addr, addr.len) &&
+                record[45] > 0 && record[45] <= 64 && record[45] <= 3 * n {
+                pool = slotBlob(id, 1)
+                enabled = sock.unpack(record, 8)
+                for j in 0..16 {
+                    if (enabled & (1 << j)) != 0 && sock.unpack(pool, 8 * j) == sock.unpack(data, 1) {
+                        linuxsys.osSendTo(fd, view(record, 46, record[45]), record[45], addr)
+                        slotSet(id, 12, now + (100 << count))
+                        slotSet(id, 13, count + 1)
+                        break
+                    }
+                }
+            }
+            return true
+        }
+        id = slotGet(id, 11)
+    }
+    // A listener can reconstruct reset tokens after losing a connection.
+    // Unknown traffic costs at most one short reply every ten milliseconds.
+    if n > 43 && (data[0] & 192) == 64 && now >= slotGet(s, 42) {
+        slotSet(s, 42, now + 10)
+        packet = bytes(43)
+        secret = slotBlob(s, 2)
+        if quic.resetPacket(secret, data, n, mut packet) {
+            linuxsys.osSendTo(fd, packet, packet.len, addr)
+        }
+    }
+    return false
 }
 
 fn hqSpawn(s: u64, peer: u8[], initial: u8[], n: u64, proven: bool, handle: fn(string) -> Result) {
@@ -423,7 +494,7 @@ fn hqAdmit(s: u64, fd: u64, addr: u8[], data: u8[], n: u64, handle: fn(string) -
 
 fn hostQuicDispatch(s: u64, fd: u64, handle: fn(string) -> Result) -> Result<u64> {
     outgoing = slotID(slotText(s, 10), "", 22)
-    data = bytes(1379)
+    data = bytes(1380)
     if outgoing != 0 {
         original = slotBlob(outgoing, 0)
         peer = heap(original.len)
@@ -431,8 +502,22 @@ fn hostQuicDispatch(s: u64, fd: u64, handle: fn(string) -> Result) -> Result<u64
         for i in 0..16 {
             n = sock.kRead(local, mut data, 0, data.len)
             if n == sock.error() - 1 { return success(0) }
+            if n == 1380 {
+                duration = sock.unpack(data, 0)
+                if duration <= 180000 && slotGet(outgoing, 9) == 0 {
+                    slotSet(outgoing, 9, sock.now() + duration)
+                    slotSave(outgoing, 4, view(data, 0, 110))
+                }
+                return success(0)
+            }
+            if n == 16 && data[0] < 16 {
+                current = slotBlob(outgoing, 1)
+                ids = thaw(current)
+                if linuxsys.copy(mut ids, data[0] * 8, data, 8, 8) { slotSave(outgoing, 1, ids) }
+                return success(0)
+            }
             if n == 1379 {
-                hqTicketDispatch(s, outgoing, data)
+                hqTicketDispatch(s, outgoing, view(data, 0, n))
                 return success(0)
             }
             if n == 3 {
@@ -484,6 +569,7 @@ fn hqReceive(s: u64, fd: u64, addr: u8[], mut data: u8[], n: u64, handle: fn(str
         }
         id = slotGet(id, 11)
     }
+    if hqClosed(s, fd, addr, data, n) { return }
     if slotGet(s, 25) == 0 && n >= 1200 && (data[0] & 240) == 192 &&
         data[1] == 0 && data[2] == 0 && data[3] == 0 && data[4] == 1 {
         hqAdmit(s, fd, addr, data, n, handle)

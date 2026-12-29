@@ -164,8 +164,10 @@ class SlowClients(unittest.TestCase):
             self.skipTest("no way to count processes")
         with self.server("plain", writeTimeout=60000, maxConnections=100) as proc:
             held = []
+            # Linux can buffer a full 2 MB response in the sending socket,
+            # even with a small receive window. Keep the handlers blocked.
             for _ in range(80):
-                conn = self.ask(b"/slow", "plain")
+                conn = self.ask(b"/big", "plain")
                 self.begun(conn)
                 held.append(conn)
             def handlers():

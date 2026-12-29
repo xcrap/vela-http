@@ -55,7 +55,9 @@ class Signing(unittest.TestCase):
                             self.assertIn(b"accepted", peer.makefile("rb").read())
 
     def test_client(self):
-        self.client(mutual=True)
+        for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
+            with self.subTest(version=version):
+                self.client(mutual=True, version=version)
 
     def test_mutual(self):
         for version in ("HTTP/1.1", "HTTP/2", "HTTP/3"):

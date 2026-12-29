@@ -96,6 +96,40 @@ fn publicKey(seed: u8[], mut key: u8[]) -> bool {
     return ok
 }
 
+fn loadPoint(mut w: u64[], key: u8[]) -> bool {
+    if key.len < 65 || key[0] != 4 { return false }
+    x = scalar(0)
+    y = scalar(1)
+    loadLimbs(mut w, x, key, 1)
+    loadLimbs(mut w, y, key, 33)
+    if below(w, x, modP()) == 0 || below(w, y, modP()) == 0 { return false }
+    q = pointQ()
+    mmul(mut w, q, x, r2P(), modP())
+    mmul(mut w, q + 8, y, r2P(), modP())
+    fcopy(mut w, q + 16, oneP())
+    return onCurve(mut w, q, q + 8)
+}
+
+// RFC 8422. The point must be finite, uncompressed, in the field and
+// on the curve. The cofactor is one. Slot 7 remains the zero scalar.
+fn exchange(seed: u8[], key: u8[], mut shared: u8[]) -> bool {
+    if seed.len != 32 || key.len != 65 || shared.len < 32 { return false }
+    w = array(workWords())
+    d = scalar(2)
+    ok = setup(mut w) && loadPoint(mut w, key)
+    if ok {
+        loadLimbs(mut w, d, seed, 0)
+        ok = scalarValid(w, d)
+    }
+    if ok {
+        mul2(mut w, d, scalar(7), pointQ(), pointQ())
+        ok = affine(mut w, pointAcc(), scalar(0), scalar(1))
+    }
+    if ok { storeLimbs(w, scalar(0), mut shared, 0) }
+    wipeWords(mut w)
+    return ok
+}
+
 fn sign(seed: u8[], message: u8[], n: u64, mut out: u8[]) -> u64 {
     if seed.len < 32 || n > message.len { return 0 }
     digest = bytes(32)
@@ -136,15 +170,8 @@ fn verifyHash(key: u8[], message: u8[], n: u64, signature: u8[], sn: u64, size: 
     loadLimbs(mut w, s, sb, 0)
     if !scalarValid(w, r) || !scalarValid(w, s) { return false }
 
-    // Q from 04 || X || Y with X, Y < p and Q on the curve.
-    loadLimbs(mut w, x, key, 1)
-    loadLimbs(mut w, y, key, 33)
-    if below(w, x, modP()) == 0 || below(w, y, modP()) == 0 { return false }
+    if !loadPoint(mut w, key) { return false }
     q = pointQ()
-    mmul(mut w, q, x, r2P(), modP())
-    mmul(mut w, q + 8, y, r2P(), modP())
-    fcopy(mut w, q + 16, oneP())
-    if !onCurve(mut w, q, q + 8) { return false }
 
     digest = bytes(64)
     if !rsapad.hash(message, n, size, mut digest) { return false }

@@ -3,7 +3,6 @@
 import argparse
 import os
 from pathlib import Path
-import platform
 import re
 import struct
 import socket
@@ -11,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 import time
+
+from arm64 import executables
 
 
 TESTS = Path(__file__).resolve().parent
@@ -106,8 +107,11 @@ def suite(folder, compile_only=False, run_only=False, interop=False):
     print(f"Checked {len(sources)} standalone ELF executables", flush=True)
     if compile_only:
         return
-    if platform.system() != "Linux" or platform.machine() != "aarch64":
-        raise SystemExit("Execution requires Linux ARM64. Use --build-only DIR to cross-compile.")
+    with executables(folder, [source.stem for source in sources]) as programs:
+        execute(programs, sources, interop)
+
+
+def execute(folder, sources, interop):
     for source in sources:
         if source.stem.startswith("test_"):
             command = [folder / source.stem]

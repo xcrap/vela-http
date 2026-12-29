@@ -12,6 +12,7 @@ import random
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -93,9 +94,14 @@ class Rsa(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(temp.cleanup)
         cls.work = work = Path(temp.name)
-        subprocess.run(["clang", "-arch", "arm64", "-c", ROOT / "packages/vela/src/hostsys_darwin.s",
-                        "-o", work / "host.o"], check=True)
-        (work / "host.link").write_text("input host.o\n")
+        if sys.platform == "linux":
+            # The freestanding target already supplies the Linux syscall ABI.
+            cls.target = ["--target", "aarch64-linux-freestanding"]
+        else:
+            subprocess.run(["clang", "-arch", "arm64", "-c", ROOT / "packages/vela/src/hostsys_darwin.s",
+                            "-o", work / "host.o"], check=True)
+            (work / "host.link").write_text("input host.o\n")
+            cls.target = ["--native", work / "host.link"]
         cls.source = (HTTP / "pure/rsaops.vel").read_text()
         cls.probe = cls.build("probe", cls.source)
 
@@ -107,7 +113,7 @@ class Rsa(unittest.TestCase):
             shutil.copy(HTTP / "pure" / (module + ".vel"), folder)
         (folder / "rsaops.vel").write_text(source)
         (folder / "main.vel").write_text(PROBE)
-        subprocess.run([ROOT / "vela", "build", folder / "main.vel", "--native", cls.work / "host.link",
+        subprocess.run([ROOT / "vela", "build", folder / "main.vel", *cls.target,
                         "-o", folder / "probe"], check=True, stdout=subprocess.DEVNULL)
         return folder / "probe"
 

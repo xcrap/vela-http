@@ -1,0 +1,52 @@
+// Named groups shared by TLS 1.2 and 1.3. Only the exact wire encodings
+// below may enter the scalar multiplication routines.
+import linuxsys
+import x25519
+import p256
+import p384
+import hkdf
+
+fn size(group: u64) -> u64 {
+    if group == 29 { return 32 }
+    if group == 23 { return 65 }
+    if group == 24 { return 97 }
+    return 0
+}
+
+fn width(group: u64) -> u64 {
+    if group == 24 { return 48 }
+    return 32
+}
+
+// Rejection sampling for NIST curves. Never reduce a random integer modulo
+// the group order. A bad entropy source must not cause an unbounded loop.
+fn fresh(group: u64, mut scalar: u8[], mut public: u8[]) -> bool {
+    n = width(group)
+    if size(group) == 0 || scalar.len < n || public.len < size(group) { return false }
+    hkdf.wipe(mut scalar)
+    seed = heap(n)
+    base = bytes(32)
+    base[0] = 9
+    ok = false
+    for attempt in 0..8 {
+        if linuxsys.osRandom(mut seed, 0) != n { break }
+        if group == 29 { ok = x25519.exchange(seed, base, mut public) }
+        if group == 23 { ok = p256.publicKey(seed, mut public) }
+        if group == 24 { ok = p384.derive(seed, mut public) }
+        if ok {
+            ok = linuxsys.copy(mut scalar, 0, seed, 0, n)
+            break
+        }
+    }
+    hkdf.wipe(mut seed)
+    return ok
+}
+
+fn agree(group: u64, scalar: u8[], peer: u8[], mut secret: u8[]) -> u64 {
+    n = width(group)
+    if size(group) == 0 || peer.len != size(group) || scalar.len < n || secret.len < n { return 0 }
+    if group == 29 && x25519.exchange(scalar, peer, mut secret) { return n }
+    if group == 23 && p256.exchange(view(scalar, 0, n), peer, mut secret) { return n }
+    if group == 24 && p384.exchange(view(scalar, 0, n), peer, mut secret) { return n }
+    return 0
+}

@@ -146,8 +146,11 @@ fn remember(mut io: u64[], data: u8[], start: u64, dn: u64, pos: u64, n: u64) ->
     key = bytes(44)
     if !linuxsys.copy(mut cid, 0, data, start, dn) { return false }
     for i in 0..2 {
-        if !qpacket.initial(cid, dn, io[10] != i, mut secret) || !qpacket.keys(secret, mut key) { return false }
-        qpath.pack(mut io, 3721 + i * 6, key, 0, 44)
+        ok = qpacket.initial(cid, dn, io[10] != i, mut secret) && qpacket.keys(secret, mut key)
+        hkdf.wipe(mut secret)
+        if ok { qpath.pack(mut io, 3721 + i * 6, key, 0, 44) }
+        hkdf.wipe(mut key)
+        if !ok { return false }
     }
     io[3584] = n
     io[3585] = dn
@@ -173,20 +176,28 @@ fn tokenMatches(io: u64[], data: u8[], at: u64, n: u64) -> bool {
 }
 
 fn restore(mut io: u64[], mut ids: u8[], datagram: u8[]) -> bool {
+    if io.len < 3840 || ids.len < 60 { return false }
     if io[3720] == 0 { return true }
-    if io[10] == 0 || io[1] > datagram.len || io[1] < 1200 || datagram[5] != 8 { return false }
+    if io[10] == 0 || io[1] > datagram.len || io[1] < 1200 || io[1] > 1350 ||
+        datagram[5] != 8 || datagram[14] > 20 { return false }
     pos = 15 + datagram[14]
     token = h3.varint_field(datagram, io[1], pos)
     pos = pos + token.size
+    // Validate the entire routing record before changing the Initial keys
+    // or marking the address as validated.
     if token.size == 0 || token.value != 45 || token.value > io[1] - pos ||
+        datagram[pos + 8] < 8 || datagram[pos + 8] > 20 ||
         !remember(mut io, datagram, 6, 8, pos, token.value) { return false }
     io[11] = datagram[pos + 8]
     io[22] = 1
-    return io[11] >= 8 && io[11] <= 20 && linuxsys.copy(mut ids, 0, datagram, pos + 9, io[11])
+    return linuxsys.copy(mut ids, 0, datagram, pos + 9, io[11])
 }
 
 fn accept(mut io: u64[], mut ids: u8[], packet: u8[], n: u64) -> bool {
-    if io[10] != 0 || io[12] != 0 || io[3584] != 0 || n < 32 || n > packet.len || n > 1350 ||
+    // RFC 9000 section 17.2.5.2. Only a Retry on the original path,
+    // before processing a server Initial, can change the Initial keys.
+    if io.len < 3840 || ids.len < 60 || !qpath.equal(io, 3217, 3221) ||
+        io[10] != 0 || io[12] != 0 || io[3] != 0 || io[3584] != 0 || n < 32 || n > packet.len || n > 1350 ||
         packet[0] < 240 || packet[1] != 0 || packet[2] != 0 || packet[3] != 0 || packet[4] != 1 ||
         packet[5] != 8 || !same(packet, 6, ids, 20, 8) { return false }
     sn = packet[14]

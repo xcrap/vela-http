@@ -346,7 +346,20 @@ class SecurityH2Server(unittest.TestCase):
 
             thread = threading.Thread(target=flood, daemon=True)
             thread.start()
-            self.prompt(server, lambda: not closed.is_set())
+
+            def pending():
+                if closed.is_set():
+                    return False
+                if thread.is_alive():
+                    return True
+                # Linux can buffer all writes and queue the server's FIN
+                # behind unread TLS records. Keep the peer unread until
+                # the listener reports only the metrics connection.
+                return json.loads(server.get("/stats")[2])["connections"] != 1
+
+            self.prompt(server, pending)
+            if not closed.is_set():
+                self.assertIn(peer.until_closed(), (None, CALM))
             thread.join(10)
 
     def test_unread_ping_flood(self):

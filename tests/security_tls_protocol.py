@@ -201,11 +201,11 @@ class TLSProtocol(unittest.TestCase):
                 "-set_serial", "7", "-days", "2", "-extfile", "test.cnf", "-extensions", kind, "-out", name + ".pem")
 
     @contextmanager
-    def serve(self, ca="", env=None):
+    def serve(self, ca="", env=None, identity="server"):
         with tempfile.TemporaryDirectory(dir=self.folder) as name:
             work = Path(name)
             log = (work / "log").open("wb")
-            process = subprocess.Popen([self.app, "serve", "port", "../server.pem", "../server.key", ca], cwd=work,
+            process = subprocess.Popen([self.app, "serve", "port", f"../{identity}.pem", f"../{identity}.key", ca], cwd=work,
                                        stdout=log, stderr=log, env=dict(os.environ, **(env or {})))
             try:
                 until = time.monotonic() + 15
@@ -278,13 +278,25 @@ class TLSProtocol(unittest.TestCase):
                         self.assertTrue(self.fetch(self.context(version, names), port).startswith(b"HTTP/1.1 200"))
                 with self.connect(self.context(version, ["http/1.1", "h2"]), port) as peer:
                     self.assertEqual(peer.selected_alpn_protocol(), "h2")
-            # A hello without our group is unusable whatever it offers.
+            # Unsupported groups cannot be rescued by fallback or ALPN.
             for names in (["ftp"], ["http/1.1"], None):
                 context = self.context(V13, names)
-                context.set_ecdh_curve("prime256v1")
-                with self.subTest(curve="P-256", names=names), self.assertRaises(ssl.SSLError) as error:
+                context.set_ecdh_curve("secp521r1")
+                with self.subTest(curve="P-521", names=names), self.assertRaises(ssl.SSLError) as error:
                     self.fetch(context, port)
                 self.assertIn("handshake failure", str(error.exception).replace("_", " ").lower())
+
+    def test_nist_groups(self):
+        # Before TLS 1.3, OpenSSL also checks the signing certificate's
+        # curve against supported_groups. Match signing and ECDHE groups.
+        self.issue("server384", "server", "ca", "secp384r1")
+        for curve, identity in (("prime256v1", "server"), ("secp384r1", "server384")):
+            with self.serve(identity=identity) as (port, _, _):
+                for version in (V12, V13):
+                    with self.subTest(version=version, curve=curve):
+                        context = self.context(version, ["http/1.1"])
+                        context.set_ecdh_curve(curve)
+                        self.assertTrue(self.fetch(context, port).startswith(b"HTTP/1.1 200"))
 
     @contextmanager
     def foreign_ticket(self, limit):
@@ -437,6 +449,17 @@ class TLSProtocol(unittest.TestCase):
 
     def test_quiet_connections(self):
         """Silence longer than the old limit, on every kind of connection."""
+        # A TLS record boundary may separate the headers and body. Drain
+        # the complete first response while keeping the connection open.
+        def first_response(peer):
+            response = bytearray()
+            while not response.endswith(b"\r\n\r\n/one"):
+                chunk = peer.recv(4096 - len(response))
+                self.assertTrue(chunk, bytes(response))
+                response.extend(chunk)
+                self.assertLess(len(response), 4096)
+            return bytes(response)
+
         def slow(port, work, version):
             name = f"wait{version.value}"
             os.mkfifo(work / name)
@@ -452,7 +475,7 @@ class TLSProtocol(unittest.TestCase):
         def reused(port, work, version):
             with self.connect(self.context(version), port, 50) as peer:
                 peer.sendall(request("/one", False))
-                first = peer.recv(4096)
+                first = first_response(peer)
                 time.sleep(QUIET)
                 peer.sendall(request("/two"))
                 return first + peer.makefile("rb").read()
@@ -468,11 +491,13 @@ class TLSProtocol(unittest.TestCase):
 
         def client(port, work, version):
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.minimum_version = context.maximum_version = version
+            reply = work / f"reply{version.value}"
             context.load_cert_chain(self.folder / "server.pem", self.folder / "server.key")
             with socket.create_server((LOCAL, 0)) as listener:
                 listener.settimeout(10)
                 process = subprocess.Popen([self.app, "get", f"https://localhost:{listener.getsockname()[1]}/",
-                                            self.folder / "ca.pem", "HTTP/1.1", work / "reply"],
+                                            self.folder / "ca.pem", "HTTP/1.1", reply],
                                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                 raw, _ = listener.accept()
                 raw.settimeout(50)
@@ -485,17 +510,17 @@ class TLSProtocol(unittest.TestCase):
                     except OSError:
                         pass
                 output = process.communicate(timeout=20)[0]
-                return (work / "reply").read_bytes() if (work / "reply").exists() else output
+                return reply.read_bytes() if reply.exists() else output
 
         expected = {slow: b"\r\n\r\nlate", reused: b"\r\n\r\n/two", chat: b"\x81\x08echo hey", client: b"200 late"}
         with self.serve() as (port, process, work), ThreadPoolExecutor(8) as pool:
             idle = len(descendants(process.pid))
             jobs = {(kind.__name__, version.name): (expected[kind], pool.submit(kind, port, work, version))
-                    for kind in expected for version in ((V13,) if kind is client else (V13, V12))}
+                    for kind in expected for version in (V13, V12)}
             # One more stays open, to be orphaned below.
             orphan = self.connect(self.context(V13), port, 50)
             orphan.sendall(request("/one", False))
-            self.assertIn(b"/one", orphan.recv(4096))
+            self.assertIn(b"/one", first_response(orphan))
             for name, (end, job) in jobs.items():
                 with self.subTest(name=name):
                     try:

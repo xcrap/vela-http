@@ -1,5 +1,6 @@
-// Server-only TLS 1.2 for HTTP. ECDHE with X25519, AES-128-GCM and
-// SHA-256, authenticated by a P-256, P-384 or RSA certificate.
+// TLS 1.2 server and shared record/handshake operations. ECDHE with
+// X25519, P-256 or P-384, AES-128-GCM and SHA-256, authenticated
+// by an Ed25519, P-256, P-384 or RSA certificate.
 // Require RFC 7627 extended master secret. No resumption,
 // renegotiation, TLS compression or changes to a TLS 1.3 negotiation.
 import linuxsys
@@ -8,11 +9,10 @@ import tls
 import helloread
 import cert
 import p384
-import chain
 import ed25519
 import p256
 import rsa
-import x25519
+import kex
 import sha256
 import hkdf
 import gcm
@@ -53,7 +53,7 @@ fn offerFor(data: u8[], n: u64, identity: u64, mut chosen: u64[], allowH2: bool)
     if data[end] != 1 || data[end + 1] != 0 || helloread.be16(data, end + 2) != n - end - 4 { return 0 }
     renegotiation = helloread.hasPair(data, start, end, 0, 255)
     ems = false
-    group = false
+    group = 0
     signature = 0
     selected = 3
     seen = array(64)
@@ -81,7 +81,9 @@ fn offerFor(data: u8[], n: u64, identity: u64, mut chosen: u64[], allowH2: bool)
             if size != 0 { return 0 }
             ems = true
         } else if kind == 10 {
-            group = helloread.list16(data, pos, stop) && helloread.hasPair(data, pos + 2, stop, 0, 29)
+            group = helloread.preferred(helloread.groupMask(data, pos, stop))
+        } else if kind == 11 {
+            if !uncompressed(data, pos, stop) { return 0 }
         } else if kind == 13 {
             if !helloread.list16(data, pos, stop) { return 0 }
             if identity == 2052 {
@@ -91,6 +93,9 @@ fn offerFor(data: u8[], n: u64, identity: u64, mut chosen: u64[], allowH2: bool)
                 else if helloread.hasPair(data, pos + 2, stop, 4, 1) { signature = 1025 }
                 else if helloread.hasPair(data, pos + 2, stop, 5, 1) { signature = 1281 }
                 else if helloread.hasPair(data, pos + 2, stop, 6, 1) { signature = 1537 }
+            } else if identity == 2055 {
+                // RFC 8422 section 5.3 permits EdDSA with ECDHE_ECDSA.
+                if helloread.hasPair(data, pos + 2, stop, 8, 7) { signature = 2055 }
             } else if identity == 1283 {
                 if helloread.hasPair(data, pos + 2, stop, 5, 3) { signature = 1283 }
                 else if helloread.hasPair(data, pos + 2, stop, 4, 3) { signature = 1027 }
@@ -107,13 +112,20 @@ fn offerFor(data: u8[], n: u64, identity: u64, mut chosen: u64[], allowH2: bool)
         pos = stop
     }
     if fallback { return 86 }
-    if !ems || !group || signature == 0 || !renegotiation || chosen.len == 0 { return 0 }
+    if !ems || group == 0 || signature == 0 || !renegotiation || chosen.len == 0 { return 0 }
     chosen[0] = signature
+    if chosen.len > 1 { chosen[1] = group }
     return selected
 }
 
+fn uncompressed(data: u8[], pos: u64, stop: u64) -> bool {
+    if stop > data.len || pos >= stop || data[pos] != stop - pos - 1 { return false }
+    for i in pos + 1..stop { if data[i] == 0 { return true } }
+    return false
+}
+
 fn offered(data: u8[], n: u64, identity: u64) -> bool {
-    chosen = array(1)
+    chosen = array(2)
     return offer(data, n, identity, mut chosen) != 0
 }
 
@@ -265,34 +277,37 @@ fn sendFlight(fd: u64, deadline: u64, data: u8[], start: u64, end: u64) -> bool 
 // The signed input is client_random || server_random || ServerECDHParams.
 // The key expansion PRF consumes the two randoms in the reverse order.
 fn flight(mut data: u8[], start: u64, alpn: u64, scheme: u64, seed: u8[], der: u8[], dn: u64,
-    mut scalar: u8[], mut randoms: u8[]) -> u64 {
+    group: u64, mut scalar: u8[], mut randoms: u8[]) -> u64 {
     random = bytes(32)
-    public = bytes(32)
-    if !tls.fresh(mut random, mut scalar, mut public) { return 0 }
+    public = bytes(97)
+    width = kex.size(group)
+    if linuxsys.osRandom(mut random, 0) != 32 || !kex.fresh(group, mut scalar, mut public) { return 0 }
     // A TLS 1.3 capable server must mark its TLS 1.2 ServerHello.
     putText(mut random, 24, "DOWNGRD")
     random[31] = 1
-    signed = bytes(100)
+    signed = bytes(165)
     for i in 0..32 {
         signed[i] = data[6 + i]
         signed[32 + i] = random[i]
         randoms[i] = random[i]
         randoms[32 + i] = data[6 + i]
-        signed[68 + i] = public[i]
         data[start + 6 + i] = random[i]
     }
     signed[64] = 3
-    put16(mut signed, 65, 29)
-    signed[67] = 32
+    put16(mut signed, 65, group)
+    signed[67] = width
+    if !linuxsys.copy(mut signed, 68, public, 0, width) { return 0 }
     signature = bytes(512)
     sn = 0
     suite = 49195
-    if scheme == 1027 || scheme == 1283 {
-        if seed.len == 48 { sn = p384.signFor(seed, signed, 100, scheme, mut signature) }
-        else if scheme == 1027 { sn = p256.sign(seed, signed, 100, mut signature) }
+    if scheme == 2055 {
+        if ed25519.sign(seed, signed, 68 + width, mut signature) { sn = 64 }
+    } else if scheme == 1027 || scheme == 1283 {
+        if seed.len == 48 { sn = p384.signFor(seed, signed, 68 + width, scheme, mut signature) }
+        else if scheme == 1027 { sn = p256.sign(seed, signed, 68 + width, mut signature) }
     } else {
         suite = 49199
-        sn = rsa.sign(seed, signed, 100, scheme, mut signature)
+        sn = rsa.sign(seed, signed, 68 + width, scheme, mut signature)
     }
     if sn == 0 { return 0 }
     data[start] = 2
@@ -318,8 +333,25 @@ fn flight(mut data: u8[], start: u64, alpn: u64, scheme: u64, seed: u8[], der: u
     }
     put16(mut data, start + 42, pos - start - 44)
     tls.put24(mut data, start + 1, pos - start - 4)
+    pos = writeChain(mut data, pos, der, dn)
+    if pos == 0 { return 0 }
+    data[pos] = 12
+    tls.put24(mut data, pos + 1, 8 + width + sn)
+    if !linuxsys.copy(mut data, pos + 4, signed, 64, 4 + width) { return 0 }
+    pos = pos + 8 + width
+    put16(mut data, pos, scheme)
+    put16(mut data, pos + 2, sn)
+    if !linuxsys.copy(mut data, pos + 4, signature, 0, sn) { return 0 }
+    pos = pos + 4 + sn
+    data[pos] = 14
+    tls.put24(mut data, pos + 1, 0)
+    return pos + 4
+}
+
+fn writeChain(mut data: u8[], certStart: u64, der: u8[], dn: u64) -> u64 {
     // TLS 1.2 prefixes each DER certificate with a three-byte length.
-    certStart = pos
+    pos = certStart
+    if dn > der.len || dn > 16384 || certStart > data.len || data.len - certStart < 37 + dn { return 0 }
     data[pos] = 11
     pos = pos + 7
     first = 0
@@ -336,16 +368,7 @@ fn flight(mut data: u8[], start: u64, alpn: u64, scheme: u64, seed: u8[], der: u
     }
     tls.put24(mut data, certStart + 1, pos - certStart - 4)
     tls.put24(mut data, certStart + 4, pos - certStart - 7)
-    data[pos] = 12
-    tls.put24(mut data, pos + 1, 40 + sn)
-    if !linuxsys.copy(mut data, pos + 4, signed, 64, 36) { return 0 }
-    put16(mut data, pos + 40, scheme)
-    put16(mut data, pos + 42, sn)
-    if !linuxsys.copy(mut data, pos + 44, signature, 0, sn) { return 0 }
-    pos = pos + 44 + sn
-    data[pos] = 14
-    tls.put24(mut data, pos + 1, 0)
-    return pos + 4
+    return pos
 }
 
 fn record(fd: u64, deadline: u64, kind: u64) -> u64 {
@@ -358,8 +381,8 @@ fn record(fd: u64, deadline: u64, kind: u64) -> u64 {
 // Read either ClientKeyExchange alone, or Certificate, ClientKeyExchange
 // and CertificateVerify. A record may split or coalesce messages, but may
 // never cross the change of cipher state. Offsets point into the transcript.
-fn readClient(fd: u64, deadline: u64, mut data: u8[], first: u64, mutual: bool, mut offsets: u64[]) -> bool {
-    if offsets.len < 4 || data.len < first || data.len - first < 66100 { return false }
+fn readClient(fd: u64, deadline: u64, mut data: u8[], first: u64, mutual: bool, width: u64, mut offsets: u64[]) -> bool {
+    if offsets.len < 4 || data.len < first || data.len - first < 66200 { return false }
     kinds = [11,16,15]
     slot = 0
     last = 3
@@ -374,7 +397,7 @@ fn readClient(fd: u64, deadline: u64, mut data: u8[], first: u64, mutual: bool, 
         if used - start >= 4 {
             n = 4 + tls.length(data, start + 1)
             if data[start] != kinds[slot] || (slot == 0 && n > 65536) ||
-                (slot == 1 && n != 37) || (slot == 2 && n > 520) { return false }
+                (slot == 1 && n != 5 + width) || (slot == 2 && n > 520) { return false }
             if used - start >= n {
                 // An empty Certificate omits CertificateVerify. A server
                 // requiring a client identity rejects it immediately.
@@ -391,7 +414,7 @@ fn readClient(fd: u64, deadline: u64, mut data: u8[], first: u64, mutual: bool, 
         }
         if need {
             size = record(fd, deadline, 22)
-            if size == 0 || size > 16384 || size > 66100 - (used - first) ||
+            if size == 0 || size > 16384 || size > 66200 - (used - first) ||
                 !exact(fd, deadline, mut data, used, size) { return false }
             used = used + size
         }
@@ -410,6 +433,18 @@ fn clientProof(data: u8[], marks: u64[], issuer: u8[], mut peerDer: u8[]) -> boo
     sn = helloread.be16(data, proof + 6)
     if sn > 512 || sn != stop - proof - 8 { return false }
     scheme = helloread.be16(data, proof + 4)
+    peer = heap(16387)
+    if !readChain(data, pos, end, issuer, "", true, mut peer) { return false }
+    dn = tls.length(peer, 0)
+    return verifySignature(view(peer, 3, dn), scheme, data, proof, view(data, proof + 8, sn), sn) &&
+        linuxsys.copy(mut peerDer, 0, peer, 0, 3 + dn)
+}
+
+fn readChain(data: u8[], pos: u64, end: u64, issuer: u8[], host: string, client: bool,
+    mut peerDer: u8[]) -> bool {
+    if end > data.len || pos > end || end - pos < 11 || end - pos > 65536 ||
+        data[pos] != 11 || tls.length(data, pos + 1) != end - pos - 4 ||
+        tls.length(data, pos + 4) != end - pos - 7 { return false }
     start = pos + 7
     count = 0
     used = 0
@@ -429,10 +464,15 @@ fn clientProof(data: u8[], marks: u64[], issuer: u8[], mut peerDer: u8[]) -> boo
     }
     n = tls.length(data, pos + 7)
     leaf = heap(n)
-    signature = bytes(512)
     if !linuxsys.copy(mut leaf, 0, data, pos + 10, n) ||
-        !linuxsys.copy(mut signature, 0, data, proof + 8, sn) ||
-        !chain.path(leaf, peers, used, issuer, "", cert.utcNow(), true) { return false }
+        !tls.trustedLeaf(leaf, peers, used, issuer, host, client) ||
+        !linuxsys.copy(mut peerDer, 3, leaf, 0, n) { return false }
+    tls.put24(mut peerDer, 0, n)
+    return true
+}
+
+fn verifySignature(leaf: u8[], scheme: u64, data: u8[], proof: u64, signature: u8[], sn: u64) -> bool {
+    n = leaf.len
     key = bytes(520)
     ok = false
     if scheme == 1027 {
@@ -448,18 +488,17 @@ fn clientProof(data: u8[], marks: u64[], issuer: u8[], mut peerDer: u8[]) -> boo
     } else if (scheme >= 2052 && scheme <= 2054) || scheme == 1025 || scheme == 1281 || scheme == 1537 {
         ok = rsa.publicKey(leaf, n, mut key) && rsa.verify(key, data, proof, signature, sn, scheme)
     }
-    if !ok || !linuxsys.copy(mut peerDer, 3, leaf, 0, n) { return false }
-    tls.put24(mut peerDer, 0, n)
-    return true
+    return ok
 }
 
 fn handshake(fd: u64, deadline: u64, msg: u8[], n: u64, alpn: u64, scheme: u64, seed: u8[],
-    der: u8[], dn: u64, mut scalar: u8[], mut shared: u8[], mut master: u8[],
+    der: u8[], dn: u64, group: u64, mut scalar: u8[], mut shared: u8[], mut master: u8[],
     mut rx: u8[], mut tx: u8[], issuer: u8[], mut peerDer: u8[]) -> u64 {
     transcript = heap(163840)
     randoms = bytes(64)
     if !linuxsys.copy(mut transcript, 0, msg, 0, n) { return 80 }
-    pos = flight(mut transcript, n, alpn, scheme, seed, der, dn, mut scalar, mut randoms)
+    width = kex.size(group)
+    pos = flight(mut transcript, n, alpn, scheme, seed, der, dn, group, mut scalar, mut randoms)
     if pos == 0 { return 80 }
     if issuer.len != 0 {
         // Request RSA or ECDSA client signing keys. The empty CA name
@@ -472,19 +511,25 @@ fn handshake(fd: u64, deadline: u64, msg: u8[], n: u64, alpn: u64, scheme: u64, 
     }
     if !sendFlight(fd, deadline, transcript, n, pos) { return 256 }
     marks = array(4)
-    if !readClient(fd, deadline, mut transcript, pos, issuer.len != 0, mut marks) {
+    if !readClient(fd, deadline, mut transcript, pos, issuer.len != 0, width, mut marks) {
         if marks[0] == ~0 { return 40 }
         return 50
     }
     pos = marks[1]
-    if transcript[pos + 4] != 32 { return 50 }
+    if transcript[pos + 4] != width { return 50 }
     if issuer.len != 0 && !clientProof(transcript, marks, issuer, mut peerDer) { return 51 }
-    peer = bytes(32)
-    if !linuxsys.copy(mut peer, 0, transcript, pos + 5, 32) ||
-        !x25519.exchange(scalar, peer, mut shared) { return 47 }
+    size = kex.agree(group, scalar, view(transcript, pos + 5, width), mut shared)
+    if size == 0 { return 47 }
     pos = marks[2]
-    if !derive(shared, transcript, pos, randoms, mut master, mut rx, mut tx) { return 80 }
+    if !derive(view(shared, 0, size), transcript, pos, randoms, mut master, mut rx, mut tx) { return 80 }
     if issuer.len != 0 { pos = marks[3] }
+    code = readFinished(fd, deadline, mut rx, master, "client finished", mut transcript, pos)
+    if code != 0 { return code }
+    return writeFinished(fd, deadline, mut tx, master, "server finished", mut transcript, pos + 16)
+}
+
+fn readFinished(fd: u64, deadline: u64, mut rx: u8[], master: u8[], label: string,
+    mut transcript: u8[], pos: u64) -> u64 {
     change = bytes(6)
     if record(fd, deadline, 20) != 1 || !exact(fd, deadline, mut change, 5, 1) ||
         change[5] != 1 { return 10 }
@@ -500,9 +545,18 @@ fn handshake(fd: u64, deadline: u64, msg: u8[], n: u64, alpn: u64, scheme: u64, 
         if !linuxsys.copy(mut transcript, pos + used, plain, 0, size - 24) { return 80 }
         used = used + size - 24
     }
-    if !finished(master, "client finished", transcript, pos, mut expected) ||
+    if !finished(master, label, transcript, pos, mut expected) ||
         !tls.equal(transcript, pos, expected, 16) { return 51 }
-    if !finished(master, "server finished", transcript, pos + 16, mut expected) { return 80 }
+    return 0
+}
+
+fn writeFinished(fd: u64, deadline: u64, mut tx: u8[], master: u8[], label: string,
+    mut transcript: u8[], pos: u64) -> u64 {
+    change = bytes(6)
+    change[5] = 1
+    expected = bytes(16)
+    if !finished(master, label, transcript, pos, mut expected) ||
+        !linuxsys.copy(mut transcript, pos, expected, 0, 16) { return 80 }
     wire = bytes(45)
     if seal(mut tx, 22, expected, 16, mut wire) != 45 { return 80 }
     header(mut change, 20, 1)
@@ -764,6 +818,10 @@ fn attach(fd: u64, selected: u64[], peerDer: u8[], mut rx: u8[], mut tx: u8[]) -
 }
 
 fn startRelay(fd: u64, mut rx: u8[], mut tx: u8[]) -> Channel {
+    return watchedRelay(fd, ~0, mut rx, mut tx)
+}
+
+fn watchedRelay(fd: u64, alive: u64, mut rx: u8[], mut tx: u8[]) -> Channel {
     pair = bytes(8)
     if linuxsys.osSocketPair(mut pair) != 0 { return unavailable() }
     raw = sock.unpack(pair, 0)
@@ -780,7 +838,7 @@ fn startRelay(fd: u64, mut rx: u8[], mut tx: u8[]) -> Channel {
         sock.close(local)
         code = 1
         if linuxsys.osParentSignal(1, 9, 0, 0, 0) == 0 && linuxsys.osParent() == parent {
-            isolate(fd, remote, ~0)
+            isolate(fd, remote, alive)
             code = relayCode(fd, remote, mut rx, mut tx)
         }
         p256.wipe(mut rx)
@@ -806,14 +864,14 @@ fn accept(fd: u64, deadline: u64, msg: u8[], n: u64, seed: u8[], der: u8[],
 fn acceptFor(fd: u64, deadline: u64, msg: u8[], n: u64, seed: u8[], der: u8[],
     dn: u64, mut selected: u64[], issuer: u8[], mut peerDer: u8[], allowH2: bool) -> Channel {
     if dn == 0 || dn > der.len { return unavailable() }
-    chosen = array(1)
+    chosen = array(2)
     identity = tls.identityScheme(seed, der, dn)
     alpn = offerFor(msg, n, identity, mut chosen, allowH2)
-    return acceptChoice(fd, deadline, msg, n, seed, der, dn, mut selected, issuer, mut peerDer, alpn, chosen[0])
+    return acceptChoice(fd, deadline, msg, n, seed, der, dn, mut selected, issuer, mut peerDer, alpn, chosen[0], chosen[1])
 }
 
 fn acceptChoice(fd: u64, deadline: u64, msg: u8[], n: u64, seed: u8[], der: u8[],
-    dn: u64, mut selected: u64[], issuer: u8[], mut peerDer: u8[], alpn: u64, scheme: u64) -> Channel {
+    dn: u64, mut selected: u64[], issuer: u8[], mut peerDer: u8[], alpn: u64, scheme: u64, group: u64) -> Channel {
     if fd > 2147483647 || selected.len == 0 || n > 65536 || n > msg.len ||
         dn > 16384 || dn > der.len || dn == 0 || seed.len < 32 { return unavailable() }
     selected[0] = 0
@@ -827,10 +885,10 @@ fn acceptChoice(fd: u64, deadline: u64, msg: u8[], n: u64, seed: u8[], der: u8[]
         fatal(fd, 40, false, mut tx)
         return unavailable()
     }
-    scalar = bytes(32)
-    shared = bytes(32)
+    scalar = bytes(48)
+    shared = bytes(48)
     master = bytes(48)
-    code = handshake(fd, deadline, msg, n, alpn, scheme, seed, der, dn, mut scalar,
+    code = handshake(fd, deadline, msg, n, alpn, scheme, seed, der, dn, group, mut scalar,
         mut shared, mut master, mut rx, mut tx, issuer, mut peerDer)
     p256.wipe(mut scalar)
     p256.wipe(mut shared)

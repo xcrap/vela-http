@@ -641,7 +641,12 @@ class Supervisor(unittest.TestCase):
                 elif attack == "idle":
                     conn = self.tls()
                     conn.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
-                    self.assertIn(b"200", conn.recv(4096))
+                    # Header and body can arrive in separate TLS records.
+                    # Consume the entire fixed-length response before
+                    # expecting close_notify on the idle connection.
+                    reply = http.client.HTTPResponse(conn)
+                    reply.begin()
+                    self.assertEqual((reply.status, reply.read()), (200, b"HTTP/1.1"))
                 time.sleep(0.2)
                 start = time.monotonic()
                 proc.send_signal(signal.SIGTERM)

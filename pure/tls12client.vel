@@ -1,0 +1,268 @@
+// Authenticated TLS 1.2 over TCP. The first ServerHello selects a suite
+// from the original mixed-version offer. There is no reconnect, version
+// fallback, ticket, abbreviated handshake or renegotiation.
+import linuxsys
+import tls
+import tls12
+import helloread
+import kex
+import hkdf
+import rsa
+import p256
+import p384
+import ed25519
+
+fn suite(msg: u8[], n: u64) -> u64 {
+    if n < 44 || !tls.messageType(msg, n, 2) || msg[38] > 32 || 44 + msg[38] > n { return 0 }
+    id = helloread.be16(msg, 39 + msg[38])
+    if id != 49195 && id != 49199 { return 0 }
+    return id
+}
+
+// Require RFC 7627 extended master secret and RFC 5746 secure initial
+// negotiation. A TLS 1.3 capable server selecting an older version puts a
+// sentinel in its Random. Reject both sentinels (RFC 8446 section 4.1.3).
+fn serverHello(msg: u8[], n: u64, alpn: string, sni: bool) -> u64 {
+    if suite(msg, n) == 0 || helloread.be16(msg, 4) != 771 || helloread.retryRandom(msg, 6) ||
+        (helloread.sameName(msg, 30, 7, "DOWNGRD") && msg[37] <= 1) { return 47 }
+    pos = 44 + msg[38]
+    if msg[pos - 3] != 0 || helloread.be16(msg, pos - 2) != n - pos { return 50 }
+    seen = array(64)
+    count = 0
+    ems = false
+    secure = false
+    selected = false
+    while pos < n {
+        if n - pos < 4 { return 50 }
+        kind = helloread.be16(msg, pos)
+        size = helloread.be16(msg, pos + 2)
+        pos = pos + 4
+        if size > n - pos || !helloread.remember(mut seen, count, kind) { return 50 }
+        count = count + 1
+        if kind == 23 {
+            if size != 0 { return 50 }
+            ems = true
+        } else if kind == 65281 {
+            if size != 1 || msg[pos] != 0 { return 47 }
+            secure = true
+        } else if kind == 11 {
+            if !tls12.uncompressed(msg, pos, pos + size) { return 47 }
+        } else if kind == 0 {
+            if !sni || size != 0 { return 47 }
+        } else if kind == 16 {
+            if size < 4 || helloread.be16(msg, pos) != size - 2 || msg[pos + 2] != size - 3 ||
+                !helloread.sameName(msg, pos + 3, size - 3, alpn) { return 120 }
+            selected = true
+        } else { return 110 }
+        pos = pos + size
+    }
+    if !ems || !secure { return 40 }
+    if !selected && alpn != "" && alpn != "http/1.1" { return 120 }
+    return 0
+}
+
+// Consume Certificate, ServerKeyExchange, optional CertificateRequest,
+// ServerHelloDone. A record may split any of these or contain more than
+// one. Never consume a byte past the end of the plaintext flight.
+fn readServer(fd: u64, deadline: u64, mut data: u8[], first: u64, tail: u64, mut marks: u64[]) -> u64 {
+    if marks.len < 4 || first > data.len || data.len - first < 83000 || tail > 16384 { return 0 }
+    pos = first
+    used = first + tail
+    slot = 0
+    kinds = [11,12,13,14]
+    while slot < 4 {
+        if used - pos >= 4 {
+            n = 4 + tls.length(data, pos + 1)
+            if slot == 2 && data[pos] == 14 {
+                marks[2] = pos
+                slot = 3
+            }
+            if data[pos] != kinds[slot] || (slot == 0 && n > 65536) || (slot == 1 && n > 621) ||
+                (slot == 2 && n > 16384) || (slot == 3 && n != 4) { return 0 }
+            if used - pos >= n {
+                marks[slot] = pos
+                pos = pos + n
+                slot = slot + 1
+                continue
+            }
+        }
+        size = tls12.record(fd, deadline, 22)
+        if size == 0 || size > 16384 || size > 83000 - (used - first) ||
+            !tls12.exact(fd, deadline, mut data, used, size) { return 0 }
+        used = used + size
+    }
+    if pos != used { return 0 }
+    return pos
+}
+
+// Verify client_random || server_random || ServerECDHParams with the
+// validated leaf. An RSA signature is never valid for the ECDSA suite,
+// and vice versa, even when both were in signature_algorithms.
+fn serverProof(data: u8[], at: u64, stop: u64, hello: u64, id: u64, leaf: u8[]) -> u64 {
+    if stop > data.len || at > stop || stop - at < 13 || data[at + 4] != 3 ||
+        hello < 38 || hello > at || at - hello < 38 { return 0 }
+    group = helloread.be16(data, at + 5)
+    width = kex.size(group)
+    if width == 0 || data[at + 7] != width || stop - at <= 12 + width { return 0 }
+    proof = at + 8 + width
+    scheme = helloread.be16(data, proof)
+    sn = helloread.be16(data, proof + 2)
+    if sn > 512 || sn != stop - proof - 4 { return 0 }
+    ec = scheme == 1027 || scheme == 1283 || scheme == 2055
+    if (id == 49195) != ec { return 0 }
+    signed = bytes(165)
+    if !linuxsys.copy(mut signed, 0, data, 6, 32) ||
+        !linuxsys.copy(mut signed, 32, data, hello + 6, 32) ||
+        !linuxsys.copy(mut signed, 64, data, at + 4, width + 4) ||
+        !tls12.verifySignature(leaf, scheme, signed, width + 68, view(data, proof + 4, sn), sn) { return 0 }
+    return group
+}
+
+// A zero means a valid request with no matching client identity. ~0 is
+// malformed. Check both the certificate type and the signature scheme.
+fn requested(data: u8[], start: u64, stop: u64, identity: u64) -> u64 {
+    if stop > data.len || start > stop || stop - start < 12 { return ~0 }
+    types = data[start + 4]
+    pos = start + 5 + types
+    if types == 0 || pos + 6 > stop { return ~0 }
+    matches = false
+    for i in start + 5..pos {
+        if (identity == 2052 && data[i] == 1) || (identity != 2052 && data[i] == 64) { matches = true }
+    }
+    startList = pos + 2
+    end = startList + helloread.be16(data, pos)
+    if end + 2 > stop || !helloread.list16(data, pos, end) || helloread.be16(data, end) != stop - end - 2 {
+        return ~0
+    }
+    pos = end + 2
+    while pos < stop {
+        if stop - pos < 3 { return ~0 }
+        size = helloread.be16(data, pos)
+        if size == 0 || size > stop - pos - 2 { return ~0 }
+        pos = pos + 2 + size
+    }
+    if !matches || identity == 0 { return 0 }
+    if helloread.hasPair(data, startList, end, identity >> 8, identity & 255) { return identity }
+    if identity == 1283 && helloread.hasPair(data, startList, end, 4, 3) { return 1027 }
+    if identity == 2052 {
+        if helloread.hasPair(data, startList, end, 8, 5) { return 2053 }
+        if helloread.hasPair(data, startList, end, 8, 6) { return 2054 }
+        if helloread.hasPair(data, startList, end, 4, 1) { return 1025 }
+        if helloread.hasPair(data, startList, end, 5, 1) { return 1281 }
+        if helloread.hasPair(data, startList, end, 6, 1) { return 1537 }
+    }
+    return 0
+}
+
+fn writeProof(mut data: u8[], pos: u64, scheme: u64, seed: u8[]) -> u64 {
+    signature = bytes(512)
+    sn = 0
+    if scheme == 2055 {
+        if ed25519.sign(seed, data, pos, mut signature) { sn = 64 }
+    } else if scheme == 1027 || scheme == 1283 {
+        if seed.len == 48 { sn = p384.signFor(seed, data, pos, scheme, mut signature) }
+        else if scheme == 1027 { sn = p256.sign(seed, data, pos, mut signature) }
+    } else { sn = rsa.sign(seed, data, pos, scheme, mut signature) }
+    if sn == 0 || !linuxsys.copy(mut data, pos + 8, signature, 0, sn) { return 0 }
+    data[pos] = 15
+    tls.put24(mut data, pos + 1, sn + 4)
+    tls12.put16(mut data, pos + 4, scheme)
+    tls12.put16(mut data, pos + 6, sn)
+    return pos + 8 + sn
+}
+
+// Compute a fresh private key even if the group also appeared in the
+// TLS 1.3 offer. EMS covers the messages up to and including ClientKeyExchange.
+fn exchange(mut data: u8[], pos: u64, group: u64, at: u64, randoms: u8[],
+    mut master: u8[], mut rx: u8[], mut tx: u8[]) -> u64 {
+    width = kex.size(group)
+    if width == 0 || at > pos || width > pos - at || pos > data.len ||
+        5 + width > data.len - pos { return 0 }
+    scalar = bytes(48)
+    shared = bytes(48)
+    public = bytes(97)
+    size = 0
+    if kex.fresh(group, mut scalar, mut public) {
+        size = kex.agree(group, scalar, view(data, at, width), mut shared)
+    }
+    hkdf.wipe(mut scalar)
+    end = pos + 5 + width
+    data[pos] = 16
+    tls.put24(mut data, pos + 1, width + 1)
+    data[pos + 4] = width
+    // derive() takes client_write then server_write, reversed on a client.
+    ok = size != 0 && linuxsys.copy(mut data, pos + 5, public, 0, width) &&
+        tls12.derive(view(shared, 0, size), data, end, randoms, mut master, mut tx, mut rx)
+    hkdf.wipe(mut shared)
+    if !ok { return 0 }
+    return end
+}
+
+fn handshake(fd: u64, deadline: u64, host: string, pin: u8[], seed: u8[], der: u8[],
+    mut data: u8[], hello: u64, n: u64, tail: u64, id: u64,
+    mut master: u8[], mut rx: u8[], mut tx: u8[]) -> u64 {
+    marks = array(4)
+    first = readServer(fd, deadline, mut data, hello + n, tail, mut marks)
+    if first == 0 { return 50 }
+    peer = heap(16387)
+    if !tls12.readChain(data, marks[0], marks[1], pin, host, false, mut peer) { return 42 }
+    group = serverProof(data, marks[1], marks[2], hello, id, view(peer, 3, tls.length(peer, 0)))
+    if group == 0 { return 51 }
+    pos = first
+    scheme = 0
+    if marks[2] != marks[3] {
+        identity = 0
+        if der.len != 0 { identity = tls.identityScheme(seed, der, der.len) }
+        scheme = requested(data, marks[2], marks[3], identity)
+        if scheme == ~0 { return 50 }
+        size = 0
+        if scheme != 0 { size = der.len }
+        pos = tls12.writeChain(mut data, pos, der, size)
+        if pos == 0 { return 80 }
+    }
+    randoms = bytes(64)
+    if !linuxsys.copy(mut randoms, 0, data, hello + 6, 32) ||
+        !linuxsys.copy(mut randoms, 32, data, 6, 32) { return 80 }
+    pos = exchange(mut data, pos, group, marks[1] + 8, randoms, mut master, mut rx, mut tx)
+    if pos == 0 { return 47 }
+    if scheme != 0 {
+        pos = writeProof(mut data, pos, scheme, seed)
+        if pos == 0 { return 80 }
+    }
+    if !tls12.sendFlight(fd, deadline, data, first, pos) { return 256 }
+    code = tls12.writeFinished(fd, deadline, mut tx, master, "client finished", mut data, pos)
+    if code != 0 { return code }
+    return tls12.readFinished(fd, deadline, mut rx, master, "server finished", mut data, pos + 16)
+}
+
+fn connect(fd: u64, deadline: u64, alive: u64, host: string, alpn: string, pin: u8[],
+    seed: u8[], der: u8[], mut state: u8[], msg: u8[], n: u64, tail: u64, mut detail: u64[]) -> tls12.Channel {
+    result = tls12.unavailable()
+    if detail.len == 0 || state.len != 131072 || state[tls.base()] != 1 ||
+        state[0] != 1 || state[tls.base() + 6] != 0 || n > msg.len || tail > msg.len - n { return result }
+    hello = tls.length(state, tls.base() + 1)
+    if hello > 1024 || !tls.messageType(state, hello, 1) { return result }
+    code = serverHello(msg, n, alpn, state[tls.base() + 7] != 0)
+    data = heap(163840)
+    rx = bytes(28)
+    tx = bytes(28)
+    master = bytes(48)
+    if !linuxsys.copy(mut data, 0, state, 0, hello) || !linuxsys.copy(mut data, hello, msg, 0, n + tail) {
+        return result
+    }
+    tls.wipe(mut state)
+    if code == 0 {
+        code = handshake(fd, deadline, host, pin, seed, der, mut data, hello, n, tail,
+            suite(msg, n), mut master, mut rx, mut tx)
+    }
+    hkdf.wipe(mut master)
+    if code == 0 {
+        result = tls12.watchedRelay(fd, alive, mut rx, mut tx)
+    } else if code < 256 {
+        detail[0] = code
+        tls12.fatal(fd, code, tx[20] != 0, mut tx)
+    }
+    hkdf.wipe(mut rx)
+    hkdf.wipe(mut tx)
+    return result
+}

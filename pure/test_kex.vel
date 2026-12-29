@@ -1,0 +1,59 @@
+import kex
+import sha256
+
+fn decode(hex: string, mut out: u8[]) {
+    if hex.len != 2 * out.len { fail("group test fixture size") }
+    for i in 0..out.len {
+        out[i] = sha256.hexDigit(hex[i * 2]) * 16 + sha256.hexDigit(hex[i * 2 + 1])
+    }
+}
+
+// Independently computed with OpenSSL ECDH, d = 123. Both answers start
+// with zero, which must be included in the TLS key schedule.
+fn known(group: u64, point: string, expected: string) {
+    n = expected.len / 2
+    private = bytes(48)
+    private[n - 1] = 123
+    peer = heap(kex.size(group))
+    want = heap(n)
+    out = bytes(48)
+    decode(point, mut peer)
+    decode(expected, mut want)
+    if kex.agree(group, private, peer, mut out) != n { fail("ECDH size") }
+    for i in 0..n { if out[i] != want[i] { fail("ECDH answer") } }
+    if kex.agree(group, private, view(peer, 0, peer.len - 1), mut out) != 0 { fail("short point") }
+    private[n - 1] = 0
+    if kex.agree(group, private, peer, mut out) != 0 { fail("zero scalar") }
+    private[n - 1] = 123
+    peer[0] = 2
+    if kex.agree(group, private, peer, mut out) != 0 { fail("compressed point") }
+    peer[0] = 4
+    peer[1] = peer[1] ^ 1
+    if kex.agree(group, private, peer, mut out) != 0 { fail("invalid point") }
+    for i in 1..n + 1 { peer[i] = 255 }
+    if kex.agree(group, private, peer, mut out) != 0 { fail("unreduced coordinate") }
+}
+
+fn main() {
+    // Peer private scalars 20 and 192 respectively.
+    known(23, "0483a01a9378395bab9bcd6a0ad03cc56d56e6b19250465a94a234dc4c6b28da9a76e49b6de2f73234ae6a5eb9d612b75c9f2202bb6923f54ff8240aaa86f640b8",
+        "00d0b4383727610a0c652f3974ad06b97902137b5f00477c05cd4c61c61a0250")
+    known(24, "043589f99e1a251357cc0812bd76fe41b9c1f2545586167246040a00be0e78dbdd430fea946375a1a29db4e413152f9349b416706e879bba6f71be5081c5624078ed9b44a4a9c8e05f48e04d2d245d0de18971eefcec8bcd73497dca9ef939eb7e",
+        "0093dd06827713250a9d5ec5128136124b57333773c91a44ef4f3e03368083ad90735207db3ad74c36e1414c52b019af")
+    zero = bytes(32)
+    scalar = bytes(48)
+    out = bytes(48)
+    if kex.agree(29, scalar, zero, mut out) != 0 || kex.agree(99, scalar, zero, mut out) != 0 ||
+        kex.fresh(99, mut scalar, mut out) || kex.fresh(24, mut scalar, mut out) { fail("group bounds") }
+    groups = [29, 23, 24]
+    for g in groups {
+        a = heap(kex.size(g))
+        b = heap(kex.size(g))
+        other = bytes(48)
+        back = bytes(48)
+        if !kex.fresh(g, mut scalar, mut a) || !kex.fresh(g, mut other, mut b) { fail("generate") }
+        length = kex.agree(g, scalar, b, mut out)
+        if length == 0 || kex.agree(g, other, a, mut back) != length { fail("agree") }
+        for i in 0..length { if out[i] != back[i] { fail("agreement") } }
+    }
+}

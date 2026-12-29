@@ -90,21 +90,32 @@ fn hsPollReady(descriptors: u8[], i: u64) -> bool {
 // report can return a socket whose client has already closed it. Poll again
 // after reaping so the supervisor can read that EOF before refusing a peer.
 // An idle client with no input never delays the ordinary overload decision.
-// Word 40 bounds consecutive deferrals to two turns per slot (report and
-// EOF), so busy keep-alives cannot starve the listener.
+// Word 40 bounds consecutive deferrals to one scheduling grace period and
+// two turns per slot (report and EOF), so busy keep-alives cannot starve
+// the listener.
 fn hsDeferAccept(s: u64, descriptors: u8[], pending: u64[], used: u64) -> bool {
     limit = slotGet(s, 6)
-    if slotGet(s, 10) + slotGet(s, 36) < limit || slotGet(s, 40) >= limit * 2 { return false }
+    if slotGet(s, 10) + slotGet(s, 36) < limit || slotGet(s, 40) >= limit * 2 + 1 { return false }
+    worker = false
     for i in 0..used {
+        id = pending[i]
+        mode = slotGet(id, 2)
+        if mode == 2 && !hhStream(id) { worker = true }
         if hsPollReady(descriptors, i) {
-            id = pending[i]
-            mode = slotGet(id, 2)
             if mode == 8 || mode == 5 || (mode == 0 && slotGet(id, 4) != 0) ||
                 (mode == 2 && !hhStream(id)) {
                 hsCount(s, 40)
                 return true
             }
         }
+    }
+    // A client can receive the last byte before the worker gets CPU time
+    // to send its report. Poll the workers once without the listener. The
+    // existing pause mechanism still services other sockets and deadlines.
+    if worker && slotGet(s, 40) == 0 {
+        hsCount(s, 40)
+        slotSet(s, 35, sock.now() + 2)
+        return true
     }
     return false
 }

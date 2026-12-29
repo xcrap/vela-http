@@ -37,6 +37,15 @@ def symbols_for(source):
     for path in (HTTP.parent / "vela-json/src").glob("*.vel"):
         names.update(declarations(path, "_json."))
     names.update(declarations(RUNTIME / "runtime/scan.vel", "_scan."))
+    # Managed functions are lowered under reserved ABI names. Only accept
+    # a mapping with a corresponding implementation in the Vela runtime.
+    helpers = (RUNTIME / "freestanding/managed.rs").read_text()
+    implemented = set()
+    for module in ("managed", "maps", "format"):
+        implemented.update(declarations(RUNTIME / f"runtime/{module}.vel", ""))
+    for symbol, function in re.findall(r'"(vx_\w+)" => "(\w+)"', helpers):
+        if function in implemented:
+            names.add("_" + symbol)
     for filename in ("freestanding.s", "hostsys_linux.s"):
         code = (RUNTIME / filename).read_text()
         names.update("_vx_host_os" + suffix for suffix in re.findall(r"^entry _vx_ext_os(\w+)", code, re.M))
@@ -95,9 +104,8 @@ def suite(folder, *, build_only=False, run_only=False):
             raise ValueError(f"{source.name} does not exercise import http")
     print(f"Checked {len(sources)} static HTTP executables", flush=True)
     if not build_only:
-        if platform.system() != "Linux" or platform.machine() != "aarch64":
-            raise SystemExit("Execution requires Linux ARM64. Use --build-only DIR to cross-compile.")
-        loopback(folder)
+        with PURE["executables"](folder, ["client", "server"]) as programs:
+            loopback(programs)
 
 
 def full_suite():
@@ -109,7 +117,7 @@ def full_suite():
               "host_server", "https_proxy", "certificate_paths", "p384_sign", "cert_fetch", "ocsp", "early_data",
               "session_reuse", "h1_increment", "h2_increment", "h3_increment")
     if find_spec("aioquic") is not None:
-        suites += ("h3_reuse", "quic_limits", "quic_migration", "qpack_interop", "early_interop")
+        suites += ("h3_reuse", "quic_limits", "quic_recovery", "quic_migration", "qpack_interop", "early_interop")
     else:
         print("Skipping HTTP/3 peer interoperability suites because aioquic is unavailable", flush=True)
     with tempfile.TemporaryDirectory() as work:

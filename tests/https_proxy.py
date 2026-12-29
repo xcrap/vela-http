@@ -31,6 +31,12 @@ fn main() {
     if arg(3) == "cancel" {
         id = http.submit(q)?
         if http.poll(id, 250)? != "0" { fail("unexpected complete response") }
+        // Cancel a request stalled at the origin, after both TLS handshakes.
+        ready = readFile("origin.ready")
+        while !ready.ok {
+            if http.poll(id, 25)? != "0" { fail("tunnel ended before the origin received the request") }
+            ready = readFile("origin.ready")
+        }
         http.cancel(id)?
         print("cancelled")
         return
@@ -174,7 +180,10 @@ class HttpsProxy(unittest.TestCase):
             self.assertTrue(request.startswith(b"CONNECT origin.test:443 HTTP/1.1\r\n"), request)
             self.assertNotIn(b"X-Private", request)
             proxy.sendall(CONNECTED)
-            channel = Tunnel(proxy, self.context(True, required=True))
+            ctx = self.context(True, required=True)
+            ctx.minimum_version = ctx.maximum_version = version
+            ctx.set_ecdh_curve("prime256v1")
+            channel = Tunnel(proxy, ctx)
             channel.call(channel.tls.do_handshake)
             self.assertEqual(channel.tls.getpeercert(binary_form=True),
                              ssl.PEM_cert_to_DER_cert((self.work / "client.pem").read_text()))
@@ -182,7 +191,9 @@ class HttpsProxy(unittest.TestCase):
             channel.call(channel.tls.write, OK)
             while channel.read(8192):
                 pass
-        self.request(SECURE, "identity", handle)
+        for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
+            with self.subTest(version=version):
+                self.request(SECURE, "identity", handle)
 
     def test_http2(self):
         def handle(proxy, request):
@@ -217,6 +228,7 @@ class HttpsProxy(unittest.TestCase):
             channel = Tunnel(proxy, self.context(True))
             channel.call(channel.tls.do_handshake)
             self.assertIn(b"GET /path ", headers(channel.read))
+            (self.work / "origin.ready").touch()
             # The proxy should see the transport close on cancellation
             # even though its origin has sent no response at all. The
             # client may still end the origin's TLS session before that.

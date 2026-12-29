@@ -32,7 +32,7 @@ regular HTTP API.
 
 From the repository root, build both programs on Linux ARM64 or Apple Silicon.
 On macOS, the assembler is Clang and the linker is `ld.lld`. On Linux the
-compiler uses `as` and `ld`.
+compiler uses GNU `as` and `ld`, prefixed with `aarch64-linux-gnu-` on x86-64.
 
 ```sh
 mkdir -p .build/http
@@ -57,7 +57,7 @@ first uploaded file on `POST /upload` and negotiates gzip on `/gzip`.
 
 ## Encrypted connections
 
-The TLS 1.3 client requires the **32 raw bytes of the SHA-256 digest of the
+The pinned TLS example requires the **32 raw bytes of the SHA-256 digest of the
 trusted leaf certificate in DER form**. Associate each pin with its intended
 host ahead of time. The client matches the exact leaf, verifies its validity
 period against the Linux wall clock, checks its subject alternative names
@@ -111,15 +111,15 @@ return `00 ff 41 0d 0a`.
 
 ### Transport limits
 
-* [tls](pure/tls.vel) supports X25519, Ed25519, P-256, P-384 signing and verification, RSA-PSS and
-  TLS_AES_128_GCM_SHA256. The application selects one ALPN protocol per
+* [tls](pure/tls.vel) and [tls12client](pure/tls12client.vel) support
+  TLS 1.3 and TLS 1.2 over TCP with X25519, P-256 or P-384 key exchange,
+  AES-128-GCM and SHA-256. The application selects one ALPN protocol per
   connection. A leaf may contain up to 16 KiB, 64 extensions and 128 subject
-  alternative names. The authenticated client and server entry points support
-  mutual TLS. TCP handshakes do not offer resumption or early data.
-  QUIC uses [tickets](pure/tickets.vel) and [qearly](pure/qearly.vel) for
-  opt-in resumption. On TCP, a TLS 1.3 server can request an advertised
-  X25519 share and a client can answer a cookie-only HelloRetryRequest.
-  QUIC uses its own Retry mechanism. Outbound TLS requires version 1.3.
+  alternative names. The authenticated entry points support mutual TLS.
+  TCP accepts one TLS 1.3 retry for a cookie or missing share. TCP has no
+  resumption or early data. QUIC uses TLS 1.3, offers all three key shares
+  together and uses QUIC Retry for address validation. [tickets](pure/tickets.vel)
+  and [qearly](pure/qearly.vel) implement opt-in QUIC resumption.
 * [tlsio](pure/tlsio.vel) handles TCP records, post-handshake key updates and
   close alerts in a relay process. A successful handshake returns a plaintext
   channel over a local socket pair. Call `tlsio.finish` once and check its
@@ -140,8 +140,8 @@ return `00 ff 41 0d 0a`.
   confirmation. The low-level `clientHandshakeEarly`, `serverHandshakeEarly`
   and `collectTicket` calls require application-owned ticket storage.
   See [the server guide](CONCURRENT.md#quic-retry-key-updates-and-early-data)
-  for the standard API. Keep QUIC on controlled test networks while it
-  lacks a general congestion controller.
+  for the standard API. [qrecovery](pure/qrecovery.vel) implements
+  bounded NewReno congestion control, pacing, loss detection and probe timers.
 
 ## Use the modules in your own project
 
@@ -194,11 +194,12 @@ currently dial numeric IPv4 addresses.
 
 ## Verify the binaries
 
-On Linux ARM64, the baseline tests use Python 3 with TLS 1.3 and the OpenSSL
+On Linux ARM64 and x86-64, the baseline tests use Python 3 with TLS 1.3 and the OpenSSL
 CLI with Ed25519 support. Install curl with HTTP/2 support for both curl
 tests. Add `--interop` with Python packages `aioquic` and `cryptography` for
 independent QUIC peers and random cryptographic test fixtures. These
-dependencies are confined to the test driver.
+dependencies are confined to the test driver. On x86-64 Linux the driver runs
+audited binaries with `qemu-aarch64`. Install `qemu-user` for execution.
 
 ```sh
 python3 -B packages/vela-http/tests/pure.py

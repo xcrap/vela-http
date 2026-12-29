@@ -1,0 +1,160 @@
+// Fixed timestamps exercise the actual connection's timers and packet
+// accounting without sleeping or depending on scheduler timing.
+import qrecovery
+import qpath
+import quic
+import qupdate
+import linuxsys
+
+fn packet(mut io: u64[], j: u64, level: u64, now: u64) {
+    data = [1]
+    at = qrecovery.slot(j)
+    qpath.queueFlight(mut io, at, level, data, 1)
+    qrecovery.sent(mut io, at, io[6 + level], 1200, now, false)
+    io[6 + level] = io[6 + level] + 1
+}
+
+fn ack(mut io: u64[], pn: u64, now: u64) {
+    advanced = qrecovery.acknowledge(mut io, 2, pn, pn, pn, 0, now)
+    qrecovery.finishAck(mut io, 2, pn, advanced, now)
+}
+
+fn thresholds() {
+    io = array(4608)
+    for j in 0..10 { packet(mut io, j, 2, 100) }
+    if qrecovery.window(io) != 12000 || io[4565] != 12000 ||
+        qrecovery.ready(io, 100) != ~0 { fail("initial congestion window") }
+    // Packet 4 reveals two packet-threshold losses. They reduce the window
+    // only once even when packets 2 and 3 time out a few ticks later.
+    ack(mut io, 4, 140)
+    if io[3467] != 40 || io[4565] != 8400 || qrecovery.window(io) != 6600 ||
+        io[34] != 0 || io[184] != 0 || qrecovery.next(io, 140, 400) != 145 {
+        fail("packet loss and recovery epoch")
+    }
+    qrecovery.detect(mut io, 144)
+    if io[4565] != 8400 { fail("premature time loss") }
+    qrecovery.detect(mut io, 145)
+    if io[4565] != 6000 || qrecovery.window(io) != 6600 || io[334] != 0 { fail("time threshold") }
+    ack(mut io, 0, 150)
+    if io[32] != 0 || io[4565] != 6000 || qrecovery.window(io) != 6600 { fail("late ACK") }
+    packet(mut io, 0, 1, 150)
+    qrecovery.detect(mut io, 700)
+    if io[34] == 0 { fail("ACK leaked across number spaces") }
+    qrecovery.discard(mut io, 1)
+    if io[4565] != 6000 || io[32] != 0 { fail("discarded space grew the window") }
+    packet(mut io, 0, 2, 750)
+    ack(mut io, 10, 760)
+    if qrecovery.window(io) <= 6600 || qrecovery.window(io) >= 7800 { fail("congestion avoidance") }
+    qrecovery.migrate(mut io)
+    if io[3467] != 0 || io[4565] != 0 || qrecovery.window(io) != 12000 ||
+        io[182] == 0 || io[184] != 0 { fail("migration budget") }
+}
+
+fn probes() {
+    io = array(4608)
+    packet(mut io, 0, 2, 200)
+    packet(mut io, 1, 2, 200)
+    if qrecovery.next(io, 200, 2000) != 1199 { fail("initial probe timeout") }
+    qrecovery.sent(mut io, 32, 2, 1200, 1199, true)
+    io[8] = 3
+    if io[4565] != 3600 || io[34] != 3197 || io[184] != 3197 ||
+        qrecovery.window(io) != 12000 { fail("probe backoff") }
+    ack(mut io, 0, 1220)
+    if !qrecovery.obsolete(io, 32) || io[4565] != 2400 || io[4572] != 0 { fail("ACK of prior copy") }
+    ack(mut io, 2, 1221)
+    if io[32] != 0 { fail("last copy not retired") }
+    for k in 0..12 {
+        qrecovery.sent(mut io, 182, k + 3, 1200, 2000 + k, true)
+        io[8] = io[8] + 1
+    }
+    if io[185] != 3 || io[4565] != 4800 || io[4572] != 8 { fail("bounded packet history") }
+    ack(mut io, 14, 2012)
+    if !qrecovery.obsolete(io, 182) { fail("probe packet not retired") }
+    qrecovery.detect(mut io, 60000)
+    if io[182] != 0 || io[4565] != 0 { fail("retired probe still in flight") }
+    io[3436] = 1
+    qrecovery.parameters(mut io, 10, 20)
+    qrecovery.parameters(mut io, 11, 12)
+    io[4573] = 10
+    io[3467] = 0
+    qrecovery.rtt(mut io, 3050, 3000, 2, (1 << 62) - 1)
+    if io[3467] != 38 || io[4574] != 50 || qrecovery.pto(io, 2) != qrecovery.pto(io, 1) + 12 {
+        fail("bounded ACK delay")
+    }
+    packet(mut io, 0, 2, 3100)
+    if qrecovery.ready(io, 3100) != 3100 { fail("first burst") }
+    packet(mut io, 1, 2, 3100)
+    if qrecovery.ready(io, 3100) <= 3100 { fail("pacing deadline") }
+}
+
+fn boundaries() {
+    io = array(4608)
+    packet(mut io, 0, 2, 20)
+    packet(mut io, 1, 2, 21)
+    bad = [1,0,1,0,0,1]
+    if quic.ackEnd(bad, bad.len, 0, 2, false, mut io) != 0 ||
+        io[4565] != 2400 || io[3467] != 0 { fail("partial ACK mutation") }
+    ack(mut io, 0, 25)
+    packet(mut io, 2, 2, 100)
+    packet(mut io, 3, 2, 500)
+    // An ACK-only packet has no retained frame and supplies no RTT sample.
+    io[8] = 7
+    ack(mut io, 6, 510)
+    if qrecovery.window(io) != 2400 { fail("persistent congestion") }
+}
+
+fn tokens() {
+    secret = bytes(32)
+    ids = bytes(60)
+    pool = bytes(128)
+    wire = bytes(512)
+    io = array(4608)
+    for j in 0..16 { pool[8 * j] = j + 1 }
+    if !qpath.setup(mut io, mut ids, pool) { fail("setup") }
+    retired = bytes(8)
+    for i in 1..96 {
+        n = qpath.advertise(mut io, mut wire, 0)
+        if n == ~0 || wire[0] != 24 || io[3434] != i + 1 { fail("CID limit became a lifetime limit") }
+        size = 1
+        retired[0] = i
+        if i >= 64 {
+            retired[0] = 64
+            retired[1] = i
+            size = 2
+        }
+        if qpath.frame(mut io, retired, size, 0, 25) != size { fail("retire new CID") }
+    }
+    peer = array(4608)
+    peer[9] = 8
+    qpath.first(mut peer, ids)
+    peer[3447] = 1
+    reset = bytes(43)
+    short = bytes(44)
+    short[0] = 65
+    short[1] = 1
+    token = bytes(16)
+    if !qpath.token(secret, 1, mut token, 0) { fail("reset token") }
+    qpath.pack(mut peer, 3278, token, 0, 16)
+    if quic.resetPacket(secret, short, 43, mut reset) ||
+        !quic.resetPacket(secret, short, 44, mut reset) || !qpath.statelessReset(peer, reset, 43) {
+        fail("bounded reset")
+    }
+    reset[42] = reset[42] ^ 1
+    if qpath.statelessReset(peer, reset, 43) { fail("unrelated reset") }
+    // Even when the peer withholds ACKs forever, AES-GCM keys have a
+    // hard per-generation confidentiality limit.
+    if !qupdate.install(mut io, secret, secret) { fail("install") }
+    head = bytes(11)
+    data = [1,0,0,0]
+    head[0] = 65
+    io[8] = 1 << 23
+    if qupdate.seal(mut io, io[8], mut head, 11, data, 4, mut wire) != 0 { fail("AES-GCM limit") }
+}
+
+fn main() {
+    thresholds()
+    probes()
+    boundaries()
+    tokens()
+    linuxsys.osExit(0)
+}

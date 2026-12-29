@@ -1,4 +1,4 @@
-// TLS 1.3 handshake messages for AES-128-GCM/SHA-256, X25519 and signed certificates.
+// TLS 1.3 handshake messages for AES-128-GCM/SHA-256, ECDHE and signed certificates.
 // The transport supplies exactly one handshake message with its four-byte
 // header. Never include a record header or QUIC frame in the transcript.
 // Start each connection with a fresh, zeroed heap(131072). A failed
@@ -6,7 +6,7 @@
 import linuxsys
 import sha256
 import hkdf
-import x25519
+import kex
 import ed25519
 import hello
 import helloread
@@ -24,6 +24,7 @@ import rsa
 // the client's original ALPN. Offsets 6..14 hold the transport flag, SNI
 // flag, leaf algorithm, requested client signature mask, client certificate
 // step, ticket support, PSK selection, early acceptance and PSK availability.
+// Offset 15 holds the client key share mask until ServerHello.
 // Keeping the transcript at zero permits hashing
 // the used prefix directly without copying it between handshake steps.
 fn base() -> u64 { return 129920 }
@@ -130,7 +131,7 @@ fn secret(state: u8[], server: bool, app: bool, mut out: u8[]) -> bool {
 // "derived" is Hash(""), while Extract receives a full zero hash-length
 // string at each missing input. The first transcript ends at ServerHello.
 fn schedule(mut state: u8[], shared: u8[], digest: u8[]) -> bool {
-    if state.len != 131072 || shared.len < 32 || digest.len < 32 { return false }
+    if state.len != 131072 || (shared.len != 32 && shared.len != 48) || digest.len < 32 { return false }
     zero = bytes(32)
     emptyHash = bytes(32)
     early = bytes(32)
@@ -145,7 +146,7 @@ fn schedule(mut state: u8[], shared: u8[], digest: u8[]) -> bool {
         sha256.hash(zero, 0, mut emptyHash) &&
         hkdf.hmac(zero, 32, psk, 32, mut early) &&
         hkdf.label(early, "derived", emptyHash, 32, mut salt, 32) &&
-        hkdf.hmac(salt, 32, shared, 32, mut hs) &&
+        hkdf.hmac(salt, 32, shared, shared.len, mut hs) &&
         hkdf.label(hs, "c hs traffic", digest, 32, mut result, 32) && save(mut state, 3, result) &&
         hkdf.label(hs, "s hs traffic", digest, 32, mut result, 32) && save(mut state, 4, result) &&
         hkdf.label(hs, "derived", emptyHash, 32, mut salt, 32) &&
@@ -158,11 +159,12 @@ fn schedule(mut state: u8[], shared: u8[], digest: u8[]) -> bool {
     return ok
 }
 
-fn keys(mut state: u8[], scalar: u8[], peer: u8[]) -> bool {
-    shared = bytes(32)
+fn keys(mut state: u8[], group: u64, scalar: u8[], peer: u8[]) -> bool {
+    shared = bytes(48)
     digest = bytes(32)
-    ok = x25519.exchange(scalar, peer, mut shared) &&
-        transcript(state, mut digest) && schedule(mut state, shared, digest)
+    if peer.len < kex.size(group) { return false }
+    size = kex.agree(group, scalar, view(peer, 0, kex.size(group)), mut shared)
+    ok = size != 0 && transcript(state, mut digest) && schedule(mut state, view(shared, 0, size), digest)
     hkdf.wipe(mut shared)
     return ok
 }
@@ -385,13 +387,20 @@ fn authenticate(mut state: u8[], message: u8[], n: u64, host: string, pin: u8[],
     dn = length(message, 8)
     der = heap(dn)
     if !linuxsys.copy(mut der, 0, message, 11, dn) { return false }
+    return trustedLeaf(der, peers, used, pin, host, client) && peerKey(mut state, der, dn)
+}
+
+// Both TLS versions use the same path, name, pin and validity checks.
+fn trustedLeaf(der: u8[], peers: u8[], used: u64, pin: u8[], host: string, client: bool) -> bool {
+    dn = der.len
     now = cert.utcNow()
+    if pin.len < 32 { return false }
     if pin.len == 32 {
         digest = bytes(32)
         if client || !sha256.hash(der, dn, mut digest) || !equal(digest, 0, pin, 32) ||
             !certnames.valid(der, dn, host, now) { return false }
     } else if !chain.path(der, peers, used, pin, host, now, client) { return false }
-    return peerKey(mut state, der, dn)
+    return true
 }
 
 fn peerKey(mut state: u8[], der: u8[], dn: u64) -> bool {
@@ -451,14 +460,6 @@ fn keyMatches(seed: u8[], der: u8[], size: u64) -> bool {
         equal(key, 0, expected, 32)
 }
 
-fn fresh(mut random: u8[], mut scalar: u8[], mut public: u8[]) -> bool {
-    generator = bytes(32)
-    generator[0] = 9
-    return random.len == 32 && scalar.len == 32 &&
-        linuxsys.osRandom(mut random, 0) == 32 && linuxsys.osRandom(mut scalar, 0) == 32 &&
-        x25519.exchange(scalar, generator, mut public)
-}
-
 fn configure(mut state: u8[], alpn: string, params: u8[], pn: u64) -> bool {
     if state.len != 131072 || alpn.len > 255 || pn > params.len || pn > 4096 { return false }
     quic = helloread.isH3(alpn)
@@ -482,7 +483,7 @@ fn sameProtocol(state: u8[], alpn: string) -> bool {
 // selected PSK, 13 accepted early data and 14 an offered PSK. Keep the
 // 32-byte PSK at 1032 and the early traffic secret at 1064, beyond all
 // certificate keys. Bytes 1096..1128 bind the lookup to the ClientHello
-// used by serverFlight. Every resumption performs a fresh X25519 exchange.
+// used by serverFlight. Every resumption performs a fresh ECDHE exchange.
 fn earlyTraffic(state: u8[], mut out: u8[]) -> bool {
     return state.len == 131072 && state[base() + 14] == 1 &&
         linuxsys.copy(mut out, 0, state, base() + 1064, 32)
@@ -596,17 +597,70 @@ fn retryTranscript(mut state: u8[], first: u8[], n: u64, retry: u8[], size: u64)
     return append(mut state, synthetic, 36) && append(mut state, retry, size)
 }
 
+// Before ServerHello, the space for the master and handshake secrets
+// is free. Store separate X25519, P-256 and P-384 scalars at 32,64,96.
+// Erase every scalar before installing any derived traffic secrets.
+fn scalarAt(group: u64) -> u64 {
+    if group == 29 { return base() + 32 }
+    if group == 23 { return base() + 64 }
+    return base() + 96
+}
+
+fn forgetShares(mut state: u8[]) {
+    for i in base() + 32..base() + 144 { state[i] = 0 }
+    state[base() + 15] = 0
+}
+
+fn clientShare(mut state: u8[], group: u64, mut public: u8[]) -> bool {
+    scalar = bytes(48)
+    ok = kex.fresh(group, mut scalar, mut public) &&
+        linuxsys.copy(mut state, scalarAt(group), scalar, 0, kex.width(group))
+    hkdf.wipe(mut scalar)
+    if ok { state[base() + 15] = state[base() + 15] | helloread.groupBit(group) }
+    return ok
+}
+
+// Copy ClientHello1 verbatim apart from the one requested key share,
+// the optional opaque cookie and the corresponding length fields.
 fn clientRetry(mut state: u8[], retry: u8[], size: u64, mut out: u8[]) -> u64 {
     if !begin(mut state, 1) || state[base() + 6] != 0 || state[0] != 1 { return 0 }
-    cookie = helloread.retryCookie(retry, size)
-    if cookie == 0 { return 0 }
+    request = array(2)
+    if helloread.retryRequest(retry, size, mut request) == 0 { return 0 }
+    cookie = request[0]
+    group = request[1]
     n = length(state, base() + 1)
     start = helloread.extensionsAt(state, n)
-    total = n + 4 + helloread.be16(retry, cookie + 2)
-    if start == 0 || total > out.len || total - start > 65535 ||
-        !linuxsys.copy(mut out, 0, state, 0, n) { return 0 }
-    if !retryTranscript(mut state, out, n, retry, size) ||
-        !linuxsys.copy(mut out, n, retry, cookie, total - n) { return 0 }
+    if start == 0 || n > out.len { return 0 }
+    first = heap(n)
+    if !linuxsys.copy(mut first, 0, state, 0, n) ||
+        !retryTranscript(mut state, first, n, retry, size) { return 0 }
+    total = n
+    if group == 0 {
+        if !linuxsys.copy(mut out, 0, first, 0, n) { return 0 }
+    } else {
+        pos = start
+        while pos + 4 <= n && helloread.be16(first, pos) != 51 {
+            pos = pos + 4 + helloread.be16(first, pos + 2)
+        }
+        if pos + 42 > n || helloread.be16(first, pos + 2) != 38 { return 0 }
+        length = kex.size(group)
+        total = n + length - 32
+        if total > out.len || !linuxsys.copy(mut out, 0, first, 0, pos) { return 0 }
+        forgetShares(mut state)
+        public = bytes(97)
+        if !clientShare(mut state, group, mut public) { return 0 }
+        hello.put16(mut out, pos, 51)
+        hello.put16(mut out, pos + 2, length + 6)
+        hello.put16(mut out, pos + 4, length + 4)
+        after = hello.putGroup(mut out, pos + 6, group, public)
+        if !linuxsys.copy(mut out, after, first, pos + 42, n - pos - 42) { return 0 }
+    }
+    if cookie != 0 {
+        sizeOfCookie = 4 + helloread.be16(retry, cookie + 2)
+        if !linuxsys.copy(mut out, total, retry, cookie, sizeOfCookie) { return 0 }
+        total = total + sizeOfCookie
+    }
+    if total - start > 65535 { return 0 }
     put24(mut out, 1, total - 4)
     hello.put16(mut out, start - 2, total - start)
     if !append(mut state, out, total) { return 0 }
@@ -620,23 +674,26 @@ fn clientRetry(mut state: u8[], retry: u8[], size: u64, mut out: u8[]) -> u64 {
 fn clientHello(mut state: u8[], host: string, alpn: string, params: u8[], pn: u64, mut out: u8[]) -> u64 {
     if !begin(mut state, 0) || !configure(mut state, alpn, params, pn) { return 0 }
     random = bytes(32)
-    scalar = bytes(32)
-    public = bytes(32)
-    ready = fresh(mut random, mut scalar, mut public) && save(mut state, 1, scalar)
-    hkdf.wipe(mut scalar)
-    if !ready { return 0 }
+    public = bytes(97)
+    if linuxsys.osRandom(mut random, 0) != 32 || !clientShare(mut state, 29, mut public) { return 0 }
     state[base() + 7] = 0
     reference = bytes(253)
     kind = certnames.reference(host, mut reference)
     if kind == 0 { return 0 }
     // TLS server_name carries DNS labels only. IP literals are authenticated
     // against the subjectAltName iPAddress entry without sending an SNI.
-    n = 0
+    name = ""
     if kind == 130 {
         state[base() + 7] = 1
-        n = hello.offer(random, public, host, alpn, params, pn, true, mut out)
-    } else {
-        n = hello.offer(random, public, "", alpn, params, pn, true, mut out)
+        name = host
+    }
+    n = 0
+    if pn == 0 { n = hello.offer(random, public, name, alpn, params, pn, true, mut out) }
+    else {
+        p = bytes(97)
+        q = bytes(97)
+        if !clientShare(mut state, 23, mut p) || !clientShare(mut state, 24, mut q) { return 0 }
+        n = hello.multiOffer(random, public, name, alpn, params, pn, true, p, q, mut out)
     }
     if !append(mut state, out, n) { return 0 }
     state[base()] = 1
@@ -644,15 +701,18 @@ fn clientHello(mut state: u8[], host: string, alpn: string, params: u8[], pn: u6
 }
 
 fn clientServerHello(mut state: u8[], message: u8[], n: u64) -> bool {
-    peer = bytes(32)
-    scalar = bytes(32)
-    zero = bytes(32)
-    choice = array(1)
+    peer = bytes(97)
+    scalar = bytes(48)
+    choice = array(2)
     if !begin(mut state, 1) || !messageType(message, n, 2) ||
         !helloread.serverChoice(message, n, mut peer, state[base() + 14] == 1, mut choice) ||
+        (helloread.groupBit(choice[1]) & state[base() + 15]) == 0 ||
         !append(mut state, message, n) { return false }
     state[base() + 12] = choice[0]
-    ready = load(state, 1, mut scalar) && save(mut state, 1, zero) && keys(mut state, scalar, peer)
+    group = choice[1]
+    loaded = linuxsys.copy(mut scalar, 0, state, scalarAt(group), kex.width(group))
+    forgetShares(mut state)
+    ready = loaded && keys(mut state, group, scalar, peer)
     hkdf.wipe(mut scalar)
     if !ready { return false }
     state[base()] = 2
@@ -703,9 +763,9 @@ fn serverFlight(mut state: u8[], message: u8[], n: u64, alpn: string, params: u8
                 seed: u8[], der: u8[], dn: u64, mut peerParams: u8[], mut out: u8[], mut info: u64[]) -> u64 {
     if !begin(mut state, 0) || info.len == 0 || seed.len < 32 || dn == 0 || dn > 16384 ||
         dn > der.len || !configure(mut state, alpn, params, pn) || !messageType(message, n, 1) { return 0 }
-    peer = bytes(32)
+    peer = bytes(97)
     session = bytes(32)
-    parsed = array(3)
+    parsed = array(4)
     scheme = identityScheme(seed, der, dn)
     if !helloread.accepts(message, n, alpn, scheme, mut peer, mut session, mut peerParams, mut parsed) ||
         parsed[0] > 32 || !parameters(mut state, parsed[1], peerParams.len) ||
@@ -717,15 +777,16 @@ fn serverFlight(mut state: u8[], message: u8[], n: u64, alpn: string, params: u8
             !transcript(state, mut digest) || !equal(state, base() + 1096, digest, 32) { return 0 }
     } else if !keyMatches(seed, der, dn) { return 0 }
     random = bytes(32)
-    scalar = bytes(32)
-    public = bytes(32)
-    ready = fresh(mut random, mut scalar, mut public)
+    scalar = bytes(48)
+    public = bytes(97)
+    group = parsed[3]
+    ready = linuxsys.osRandom(mut random, 0) == 32 && kex.fresh(group, mut scalar, mut public)
     part = heap(16384 + 58)
     size = 0
-    if ready { size = hello.server(random, public, session, parsed[0], mut part) }
+    if ready { size = hello.serverGroup(random, group, public, session, parsed[0], mut part) }
     if resumed { size = hello.pskSelect(mut part, size, parsed[0]) }
     pos = emit(mut state, mut out, 0, part, size)
-    ready = ready && pos != 0 && keys(mut state, scalar, peer)
+    ready = ready && pos != 0 && keys(mut state, group, scalar, peer)
     hkdf.wipe(mut scalar)
     if !ready { return 0 }
     split = pos

@@ -17,9 +17,10 @@ import h3
 // [3843..3845] staged packet length, PN offset and consumed flag,
 // [3846] contiguous post-handshake CRYPTO length, [3847] settings seen,
 // [3848] bytes validated as complete NewSessionTicket messages,
-// [3849] invalid post-handshake CRYPTO.
-// [3856..4025] first candidate packet. [4026..4154] first KiB of
-// CRYPTO, [4154..4170] presence bitmap. [4176..4240] current cache
+// [3849] pending CRYPTO error, [3850..3851] admission and scan flags,
+// [3852..3854] selected ticket length, ring origin and receipt time.
+// [3856..4025] server candidate packet or client ticket. [4026..4154]
+// sliding KiB of CRYPTO, [4154..4170] bitmap. [4176..4240] current cache
 // metadata, [4240..4304] previous cache metadata.
 fn stash(mut io: u64[], packet: u8[], n: u64, offset: u64) {
     if io.len < 4608 || io[10] == 0 || io[3843] != 0 || n > 1350 ||
@@ -209,63 +210,99 @@ fn arm(mut io: u64[], request: u8[], n: u64) -> bool {
     return false
 }
 
-// Only the first KiB of the post-handshake CRYPTO stream is retained.
-// Reject conflicting duplicates and wait for a complete contiguous body.
-fn crypto(mut io: u64[], off: u64, data: u8[], start: u64, n: u64) -> bool {
-    if io.len < 4608 || start > data.len || n > data.len - start { return false }
-    if n == 0 { return true }
-    if io[10] != 0 { return false }
-    if off >= 1024 { return true }
-    size = n
-    if size > 1024 - off { size = 1024 - off }
-    for j in 0..size {
-        k = off + j
-        i = 4026 + k / 8
-        shift = (k % 8) * 8
-        word = 4154 + k / 64
-        bit = 1 << (k % 64)
-        if (io[word] & bit) != 0 && ((io[i] >> shift) & 255) != data[start + j] { return false }
-        io[word] = io[word] | bit
-        io[i] = io[i] | (data[start + j] << shift)
+// RFC 9000 section 7.5. Retain one KiB for reordering, irrespective of
+// the number of tickets. Do not silently ACK unexamined messages past
+// the first KiB. A single oversized message or gap is a transport error.
+fn cryptoByte(io: u64[], pos: u64) -> u64 {
+    return (io[4026 + (pos % 1024) / 8] >> (8 * (pos % 8))) & 255
+}
+
+fn consume(mut io: u64[]) -> bool {
+    end = io[3846]
+    while end < io[3853] + 1024 && (io[4154 + (end % 1024) / 64] & (1 << (end % 64))) != 0 {
+        end = end + 1
     }
-    count = io[3846]
-    while count < 1024 && (io[4154 + count / 64] & (1 << (count % 64))) != 0 { count = count + 1 }
-    io[3846] = count
-    // Validate before the HTTP response is delivered, independently of
-    // whether the application opted into retaining a ticket.
-    if count >= io[3848] + 4 {
-        block = bytes(1024)
-        ticket = bytes(1024)
-        qpath.unpack(io, 4026, mut block, 0, count)
-        while count >= io[3848] + 4 {
-            pos = io[3848]
-            if block[pos] != 4 {
-                // QUIC never carries a TLS KeyUpdate.
-                if block[pos] == 24 { io[3849] = 266 }
-                return false
-            }
-            length = tls.length(block, pos + 1) + 4
-            if length > count - pos { return true }
-            if !linuxsys.copy(mut ticket, 0, block, pos, length) ||
-                tickets.validate(ticket, length) == 0 { return false }
-            io[3848] = pos + length
+    io[3846] = end
+    while end - io[3848] >= 4 {
+        pos = io[3848]
+        if cryptoByte(io, pos) != 4 {
+            io[3849] = 266 // TLS unexpected_message, including KeyUpdate
+            return false
         }
+        size = 4 + cryptoByte(io, pos + 1) * 65536 + cryptoByte(io, pos + 2) * 256 + cryptoByte(io, pos + 3)
+        if size > 1024 {
+            io[3849] = 13 // CRYPTO_BUFFER_EXCEEDED
+            return false
+        }
+        if size > end - pos { break }
+        ticket = bytes(1024)
+        for j in 0..size { ticket[j] = cryptoByte(io, pos + j) }
+        status = tickets.validate(ticket, size)
+        if status == 0 { return false }
+        if status == 1 && io[3840] != 0 && io[3852] == 0 {
+            qpath.pack(mut io, 3856, ticket, 0, size)
+            io[3852] = size
+            io[3854] = sock.now()
+        }
+        io[3848] = pos + size
     }
     return true
 }
 
+fn crypto(mut io: u64[], off: u64, data: u8[], start: u64, n: u64) -> bool {
+    if io.len < 4608 || start > data.len || n > data.len - start ||
+        off > 4_611_686_018_427_387_903 || n > 4_611_686_018_427_387_903 - off { return false }
+    if n == 0 { return true }
+    if io[10] != 0 {
+        io[3849] = 266
+        return false
+    }
+    for j in 0..n {
+        pos = off + j
+        if pos < io[3853] { continue }
+        if pos >= io[3853] + 1024 {
+            if !consume(mut io) { return false }
+            if pos >= io[3848] + 1024 {
+                io[3849] = 13
+                return false
+            }
+            // Evict only complete, validated messages. Already-consumed
+            // duplicates in the retained window must still match.
+            for old in io[3853]..io[3848] {
+                word = 4154 + (old % 1024) / 64
+                io[word] = io[word] & ~(1 << (old % 64))
+            }
+            io[3853] = io[3848]
+        }
+        k = pos % 1024
+        word = 4154 + k / 64
+        bit = 1 << (k % 64)
+        if (io[word] & bit) != 0 {
+            if cryptoByte(io, k) != data[start + j] { return false }
+        } else {
+            io[word] = io[word] | bit
+            at = 4026 + k / 8
+            shift = 8 * (k % 8)
+            io[at] = (io[at] & ~(255 << shift)) | (data[start + j] << shift)
+        }
+    }
+    return consume(mut io)
+}
+
 fn collect(io: u64[], state: u8[], mut cache: u8[]) -> bool {
-    if cache.len != 512 || io.len < 4608 || io[3847] == 0 || io[3846] < 4 { return false }
+    if cache.len != 512 || io.len < 4608 || io[10] != 0 || io[3847] == 0 || io[3849] != 0 ||
+        io[3852] == 0 || io[3852] > 1024 { return false }
     secret = bytes(32)
     ticket = bytes(1024)
     if !tls.resumptionSecret(state, mut secret) { return false }
-    qpath.unpack(io, 4026, mut ticket, 0, io[3846])
-    n = 4 + tls.length(ticket, 1)
-    if n > io[3846] { return false }
+    qpath.unpack(io, 3856, mut ticket, 0, io[3852])
     fresh = bytes(512)
     qpath.unpack(io, 4176, mut fresh, 0, 512)
-    return tickets.receive(secret, ticket, n, mut fresh) == 1 &&
-        linuxsys.copy(mut cache, 0, fresh, 0, 512)
+    ok = tickets.receiveAt(secret, ticket, io[3852], mut fresh, io[3854]) == 1 &&
+        tickets.valid(fresh, sock.now()) && linuxsys.copy(mut cache, 0, fresh, 0, 512)
+    hkdf.wipe(mut secret)
+    hkdf.wipe(mut fresh)
+    return ok
 }
 
 // Validate the early payload before exposing any byte to the normal frame

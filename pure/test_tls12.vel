@@ -1,6 +1,8 @@
 // Record limits of an established TLS 1.2 connection, through the real relay
 // process. Zero-key fixtures only, no negotiated connection uses them.
 import tls12
+import tls12client
+import tlsio
 import p384
 import gcm
 import sock
@@ -182,7 +184,75 @@ fn closeReply() {
     sock.close(fd)
 }
 
+fn selection() {
+    // Minimal complete TLS 1.2 ServerHello with EMS, renegotiation_info
+    // and one negotiated protocol. Never treat a TLS 1.3 sentinel or an
+    // unknown extension as a reason to retry an older protocol.
+    msg = bytes(96)
+    msg[0] = 2
+    msg[3] = 58
+    msg[4] = 3
+    msg[5] = 3
+    tail = [192,47,0,0,18, 0,23,0,0, 255,1,0,1,0, 0,16,0,5,0,3,2,104,50]
+    if !linuxsys.copy(mut msg, 39, tail, 0, tail.len) ||
+        tls12client.serverHello(msg, 62, "h2", false) != 0 ||
+        tls12client.serverHello(msg, 62, "http/1.1", false) != 120 { fail("TLS 1.2 ALPN selection") }
+    for i in 0..62 {
+        if tls12client.serverHello(msg, i, "h2", false) == 0 { fail("short TLS 1.2 ServerHello") }
+    }
+    tls12.putText(mut msg, 30, "DOWNGRD")
+    for i in 0..2 {
+        msg[37] = i
+        if tls12client.serverHello(msg, 62, "h2", false) != 47 { fail("downgrade marker") }
+    }
+    msg[30] = 0
+    msg[40] = 48
+    if tls12client.suite(msg, 62) != 0 { fail("unoffered cipher suite") }
+    msg[40] = 43
+    msg[52] = 1
+    if tls12client.serverHello(msg, 62, "h2", false) == 0 { fail("renegotiation data") }
+    msg[52] = 0
+    msg[45] = 0
+    if tls12client.serverHello(msg, 62, "h2", true) == 0 { fail("no extended master secret") }
+    msg[45] = 43
+    if tls12client.serverHello(msg, 62, "h2", true) == 0 { fail("mixed-version ServerHello") }
+    msg[45] = 23
+    msg[43] = 9
+    msg[3] = 49
+    if tls12client.serverHello(msg, 53, "h2", false) != 120 ||
+        tls12client.serverHello(msg, 53, "http/1.1", false) != 0 { fail("no ALPN") }
+    msg[43] = 13
+    msg[3] = 53
+    msg[54] = 23
+    msg[56] = 0
+    if tls12client.serverHello(msg, 57, "http/1.1", false) == 0 { fail("duplicate EMS") }
+}
+
+fn coalesced() {
+    pair = bytes(8)
+    if linuxsys.osSocketPair(mut pair) != 0 { fail("test socketpair") }
+    endpoints = sock.unpack(pair, 0)
+    peer = endpoints & 4294967295
+    fd = endpoints >> 32
+    // Test only the framing layer. The dummy messages have no payload.
+    wire = [22,3,3,0,6, 2,0,0,0,11,0, 22,3,3,0,10, 0,0,12,0,0,0,14,0,0,0]
+    data = heap(84000)
+    detail = array(1)
+    tail = array(1)
+    marks = array(4)
+    deadline = sock.now() + 3000
+    if sock.send(peer, wire, 0, wire.len, 3000) != wire.len ||
+        tlsio.readOpening(fd, deadline, false, mut data, mut detail, mut tail) != 4 ||
+        tail[0] != 2 || tls12client.readServer(fd, deadline, mut data, 4, tail[0], mut marks) != 16 ||
+        marks[0] != 4 || marks[1] != 8 || marks[2] != 12 || marks[3] != 12 { fail("split TLS 1.2 flight") }
+    if tls12client.readServer(fd, deadline, mut data, 4, 13, mut marks) != 0 { fail("trailing handshake data") }
+    sock.close(peer)
+    sock.close(fd)
+}
+
 fn main() {
+    selection()
+    coalesced()
     offers()
     legacyDigest()
     expansion()
