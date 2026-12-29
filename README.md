@@ -27,10 +27,10 @@ mkdir -p .build/http
 ```
 
 On Linux ARM64, ordinary builds use a self-hosted compiler, package loader
-and linker. On Linux x86-64, a direct `import http` in the entry file selects
-the same ARM64 tools. For an indirect import on x86-64, put `--self-hosted`
-after the source. The first build checks the pinned seed and rebuilds
-the tools. Run
+and linker. On Linux x86-64, `import http` in the entry file or any
+sibling module it imports, even indirectly, selects the same ARM64 tools.
+SQLite and project-local package directories still require the reference
+compiler. The first build checks the pinned seed and rebuilds the tools. Run
 `./vela bootstrap-core` to repeat the bootstrap and `./vela test --self-hosted`
 to check the compiler, runtime and hosted HTTP path. Linux x86-64 hosts need
 `qemu-aarch64` to run the tools and the resulting ARM64 executables.
