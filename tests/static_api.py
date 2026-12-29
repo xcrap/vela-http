@@ -40,8 +40,13 @@ def symbols_for(source):
     # Managed functions are lowered under reserved ABI names. Only accept
     # a mapping with a corresponding implementation in the Vela runtime.
     helpers = (RUNTIME / "freestanding/managed.rs").read_text()
+    # The compiler may embed a single module or split helpers across files.
+    # Require each declared include to exist and only admit symbols backed by it.
+    modules = set(re.findall(r'include_str!\(\s*"\.\./runtime/(\w+)\.vel"', helpers))
+    if "managed" not in modules:
+        raise ValueError("missing managed runtime include")
     implemented = set()
-    for module in ("managed", "maps", "format"):
+    for module in modules:
         implemented.update(declarations(RUNTIME / f"runtime/{module}.vel", ""))
     for symbol, function in re.findall(r'"(vx_\w+)" => "(\w+)"', helpers):
         if function in implemented:
