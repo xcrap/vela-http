@@ -26,17 +26,20 @@ mkdir -p .build/http
 ./vela build packages/vela-http/examples/secure.vel -o .build/http/secure
 ```
 
-On Linux, run `./vela bootstrap-link` once to install the Vela assembler
-and linker. The launcher then uses it automatically for the hosted HTTP
-examples. Without an installed linker the launcher uses GNU binutils.
-Pass `--no-foreign` immediately after the source to refuse native services
-and automatic seed rebuilds. On x86-64 the Vela linker runs under QEMU.
+In the Vela workspace, an ordinary Linux build with a direct `import http`
+uses a self-hosted compiler, package loader and linker. The first build
+checks the pinned ARM64 seed and rebuilds the tools. Run
+`./vela bootstrap-core` to repeat the bootstrap. Linux x86-64 hosts need
+`qemu-aarch64` to run the tools and the resulting ARM64 executables.
+The build uses Linux shell utilities and requires no C or Rust toolchain.
+The executable is a static PIE with Vela code and ARM64 startup, memory
+and system call adapters. It has no dynamic loader or linked libraries.
 
-Both paths produce static position-independent executables
-with Vela code and ARM64 startup, memory and system call adapters. They
-have no dynamic loader or linked C or Rust runtime. A clean checkout still
-needs Rust and a host linker to build the compiler. Native links and
-services such as SQLite can select the C runtime. macOS uses system libraries.
+Pass `--self-hosted` after the source to require this subset explicitly.
+See the [Linux guide](https://github.com/xcrap/vela/blob/main/docs/linux.md)
+for supported operations, memory limits and the reference compiler.
+Explicit targets and native links use the general compiler. Services such
+as SQLite can select the C runtime. macOS uses system libraries.
 For a fixed-address static executable, add `--target aarch64-linux-freestanding`.
 See [freestanding HTTP](FREESTANDING.md) for lower-level buffer APIs.
 
