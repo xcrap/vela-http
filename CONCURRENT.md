@@ -113,7 +113,8 @@ while the listener or session is idle.
 Client identities, mutual TLS listeners, configured certificate downloads
 or revocation checks, proxies and TLS 1.2 require full handshakes. The
 [interoperability tests](tests/tls_resumption.py) exercise both endpoints
-against Python TLS and OpenSSL.
+against Python TLS and OpenSSL. They cover fragmented ServerHello and
+HelloRetryRequest messages during both full and resumed TLS 1.3 handshakes.
 
 ## QUIC Retry, key updates and early data
 
@@ -300,8 +301,9 @@ second terminal, `curl --data-binary 'Pico' http://127.0.0.1:8080/` prints
 
 - `http.bodyChunk(req)?` returns a Blob of up to 16 KiB on HTTP/1 and HTTP/2,
   or 64 KiB on HTTP/3. An empty Blob marks a clean end. Pieces can split
-  UTF-8 characters. Read `http.trailers(req)?` after EOF on HTTP/1 or HTTP/2.
-  HTTP/3 checks trailers and discards them.
+  UTF-8 characters. Read `http.trailers(req)?` after EOF on all three
+  HTTP versions. HTTP/3 returns validated trailers only after the stream
+  finishes. They stay separate from the initial headers.
 - Streaming replaces `body`, `bodyBytes` and `body64` for the entire listener.
   Buffered listeners reject `bodyChunk`. Read each piece before retaining more
   data to let protocol flow control slow the sender.
@@ -549,7 +551,9 @@ test environment. Run `python3 packages/vela-http/tests/quic_migration.py`,
 and `python3 packages/vela-http/tests/qpack_interop.py`. These peers exercise
 connection ID changes, probe loss, Retry, key updates and out-of-order
 compressed fields. Run `python3 packages/vela-http/tests/quic_limits.py` for
-stream reuse, concurrent uploads and idle deadlines.
+stream reuse, concurrent uploads and idle deadlines. Run
+`python3 packages/vela-http/tests/h3_trailers.py` for buffered and
+streaming trailers, blocked QPACK fields and paused readers.
 Run `python3 packages/vela-http/tests/early_interop.py` for
 ticket reuse, early packet loss and handshake fallback.
 Only the tests use these dependencies.

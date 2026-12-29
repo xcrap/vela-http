@@ -174,7 +174,44 @@ class Resumption(unittest.TestCase):
                     pass
                 return
 
-    def client(self, mode, expected, curve="X25519"):
+    def fragmented(self, raw, context, resumed, retry):
+        # Let the standard TLS stack create and verify every handshake
+        # message. Split only the unprotected Hello records, including
+        # the 24-bit handshake length. Protected records pass unchanged.
+        source, sink = ssl.MemoryBIO(), ssl.MemoryBIO()
+        peer = context.wrap_bio(source, sink, server_side=True)
+        request = b""
+        hellos = 0
+        while not request.endswith(b"\r\n\r\n"):
+            try:
+                part = peer.read(8192)
+                self.assertTrue(part)
+                request += part
+            except ssl.SSLWantReadError:
+                wire = bytearray()
+                while sink.pending:
+                    header = sink.read(5)
+                    body = sink.read(int.from_bytes(header[3:], "big"))
+                    if header[0] == 22 and body[0] == 2:
+                        hellos += 1
+                        wire.extend(b"\x14\x03\x03\x00\x01\x01")
+                        for fragment in (body[:1], body[1:3], body[3:]):
+                            wire.extend(header[:3] + len(fragment).to_bytes(2, "big") + fragment)
+                    else:
+                        wire.extend(header + body)
+                if wire:
+                    raw.sendall(wire)
+                chunk = raw.recv(16384)
+                self.assertTrue(chunk, "peer closed during the fragmented handshake")
+                source.write(chunk)
+        self.assertEqual(hellos, 2 if retry else 1)
+        self.assertEqual(peer.session_reused, resumed)
+        self.assertEqual(peer.selected_alpn_protocol(), "http/1.1")
+        self.assertTrue(request.startswith(b"GET / HTTP/1.1\r\n"))
+        peer.write(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok")
+        raw.sendall(sink.read())
+
+    def client(self, mode, expected, curve="X25519", fragmented=False):
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = context.maximum_version = V13
         context.set_ecdh_curve(curve)
@@ -188,6 +225,9 @@ class Resumption(unittest.TestCase):
                 for resumed in expected:
                     with listener.accept()[0] as raw:
                         raw.settimeout(10)
+                        if fragmented:
+                            self.fragmented(raw, context, resumed, curve != "X25519")
+                            continue
                         with context.wrap_socket(raw, server_side=True) as peer:
                             self.assertEqual(peer.session_reused, resumed)
                             if peer.selected_alpn_protocol() == "h2":
@@ -215,6 +255,38 @@ class Resumption(unittest.TestCase):
 
     def test_client_retry(self):
         self.client("wait", [False, True, True], "prime256v1")
+
+    def test_fragmented_hellos_with_compatibility_ccs(self):
+        # X25519 goes straight to ServerHello. P-256 needs a retry.
+        for curve in ("X25519", "prime256v1"):
+            with self.subTest(curve=curve):
+                self.client("wait", [False, True, True], curve, fragmented=True)
+
+    def test_early_ccs_requires_tls13(self):
+        # A compatibility record cannot advance, or be silently ignored
+        # by, a TLS 1.2 handshake. No application request may be sent.
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_2
+        context.set_ciphers("ECDHE-ECDSA-AES128-GCM-SHA256")
+        context.set_alpn_protocols(["http/1.1"])
+        context.load_cert_chain(self.work / "server.pem", self.work / "server.key")
+        with socket.create_server((LOCAL, 0)) as listener:
+            listener.settimeout(10)
+            args = [self.app, "wait", str(listener.getsockname()[1])]
+            with subprocess.Popen(args, cwd=self.work, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                try:
+                    with listener.accept()[0] as raw:
+                        raw.settimeout(10)
+                        self.assertEqual(raw.recv(1, socket.MSG_PEEK), b"\x16")
+                        raw.sendall(b"\x14\x03\x03\x00\x01\x01")
+                        with self.assertRaises((ssl.SSLError, ConnectionResetError, BrokenPipeError)):
+                            with context.wrap_socket(raw, server_side=True):
+                                self.fail("TLS 1.2 accepted a premature ChangeCipherSpec")
+                    out, err = proc.communicate(timeout=10)
+                    self.assertEqual((proc.returncode, out), (1, b""), err)
+                    self.assertIn(b"HTTP TLS handshake failed", err)
+                finally:
+                    proc.kill()
 
     def test_client_policy(self):
         for mode in ("off", "toggle", "status", "origin", "protocol", "clear"):

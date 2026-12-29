@@ -98,6 +98,15 @@ fn main() {
         if arg(3) == "HTTP/3" { q.options = http.trust(q.options, "ca.pem")? }
         id = http.submit(q)?
         print(http.poll(id, 250)?)
+        // The loopback peer never replies. Keep driving the job until
+        // it has observed a full Initial, even on a busy emulated CPU.
+        if arg(3) == "HTTP/3" {
+            while true {
+                seen = readFile("initial.seen")
+                if seen.ok { break }
+                if http.poll(id, 10)? != "0" { fail("unexpected early completion") }
+            }
+        }
         print(http.poll(id, 0)?)
         http.cancel(id)?
         stale = http.wait(id)
@@ -388,11 +397,21 @@ extendedKeyUsage = clientAuth
                 probe.bind(("127.0.0.1", 0))
                 probe.settimeout(1)
                 url = f"https://127.0.0.1:{probe.getsockname()[1]}/"
-                result = subprocess.run([self.binary, "cancelModern", url, "HTTP/3"], cwd=folder,
-                                        capture_output=True, text=True, timeout=3)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout.splitlines(), ["0", "0", "true"])
-                self.assertGreaterEqual(len(probe.recv(2048)), 1200)
+                # Synchronize cancellation with the transport event it
+                # is meant to interrupt. Keep the one-second UDP limit
+                # and the overall three-second process limit.
+                deadline = time.monotonic() + 3
+                with subprocess.Popen([self.binary, "cancelModern", url, "HTTP/3"], cwd=folder,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+                    try:
+                        self.assertGreaterEqual(len(probe.recv(2048)), 1200)
+                        (folder / "initial.seen").touch()
+                        out, err = proc.communicate(timeout=deadline - time.monotonic())
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                    self.assertEqual(proc.returncode, 0, err)
+                    self.assertEqual(out.splitlines(), ["0", "0", "true"])
             source = folder / "server.vel"
             source.write_text(r'''
 import http

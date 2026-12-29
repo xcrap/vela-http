@@ -27,10 +27,10 @@ mkdir -p .build/http
 ```
 
 On Linux ARM64, ordinary builds use a self-hosted compiler, package loader
-and linker. On Linux x86-64, `import http` in the entry file or any
-sibling module it imports, even indirectly, selects the same ARM64 tools.
-SQLite and project-local package directories still require the reference
-compiler. The first build checks the pinned seed and rebuilds the tools. Run
+and linker. On Linux x86-64, `import http` in the entry file, a sibling or
+a project-local package selects the same ARM64 tools, including through
+transitive imports. SQLite still requires the reference compiler.
+The first build checks the pinned seed and rebuilds the tools. Run
 `./vela bootstrap-core` to repeat the bootstrap and `./vela test --self-hosted`
 to check the compiler, runtime and hosted HTTP path. Linux x86-64 hosts need
 `qemu-aarch64` to run the tools and the resulting ARM64 executables.
@@ -448,6 +448,7 @@ for suite in http client client_ops transfer server direct_ops content websocket
 done
 if python3 -c "import aioquic" 2>/dev/null; then
     python3 packages/vela-http/tests/h3_reuse.py || exit 1
+    python3 packages/vela-http/tests/h3_trailers.py || exit 1
     python3 packages/vela-http/tests/quic_limits.py || exit 1
 fi
 for test in packages/vela-http/tests/security_*.py packages/vela-http/tests/hostile.py; do

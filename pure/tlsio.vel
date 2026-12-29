@@ -205,18 +205,26 @@ fn sendFlight(fd: u64, deadline: u64, mut tx: u8[], encrypted: bool, data: u8[],
 // Compatibility CCS is ignored only after ClientHello has been sent or
 // received and before the peer's Finished, under the handshake deadline.
 fn helloHeader(fd: u64, deadline: u64, afterClientHello: bool, mut head: u8[], mut detail: u64[]) -> bool {
+    return nextHelloHeader(fd, deadline, afterClientHello, mut head, mut detail) != 0
+}
+
+// Return 1 for a handshake record, 2 if a compatibility record came
+// first. Neither changes the negotiated keys. A malformed CCS is fatal.
+fn nextHelloHeader(fd: u64, deadline: u64, afterClientHello: bool, mut head: u8[], mut detail: u64[]) -> u64 {
     dummy = bytes(1)
+    result = 1
     while exact(fd, deadline, mut head, 5) {
-        if head[0] == 22 { return true }
+        if head[0] == 22 { return result }
         if head[0] == 21 && be16(head, 3) == 2 {
             reason = bytes(2)
             if exact(fd, deadline, mut reason, 2) { detail[0] = 257 + reason[1] }
-            return false
+            return 0
         }
         if !afterClientHello || head[0] != 20 || be16(head, 3) != 1 ||
-            !exact(fd, deadline, mut dummy, 1) || dummy[0] != 1 { return false }
+            !exact(fd, deadline, mut dummy, 1) || dummy[0] != 1 { return 0 }
+        result = 2
     }
-    return false
+    return 0
 }
 
 fn readHello(fd: u64, deadline: u64, afterClientHello: bool, mut msg: u8[]) -> u64 {
@@ -237,8 +245,11 @@ fn readOpening(fd: u64, deadline: u64, afterClientHello: bool, mut msg: u8[], mu
     if tail.len > 0 { tail[0] = 0 }
     head = bytes(5)
     used = 0
+    compatibility = false
     while used < msg.len {
-        if !helloHeader(fd, deadline, afterClientHello, mut head, mut detail) { return 0 }
+        record = nextHelloHeader(fd, deadline, afterClientHello, mut head, mut detail)
+        if record == 0 { return 0 }
+        if record == 2 { compatibility = true }
         n = be16(head, 3)
         if tail.len > 0 && be16(head, 1) != 771 { return 0 }
         if n == 0 || n > 16384 || n > msg.len - used { return 0 }
@@ -252,6 +263,14 @@ fn readOpening(fd: u64, deadline: u64, afterClientHello: bool, mut msg: u8[], mu
         if used >= 4 {
             size = messageSize(msg, 0)
             if size > msg.len { return 0 }
+            // RFC 8446 section 5 permits dummy CCS after ClientHello,
+            // even before the first ServerHello. Remember it across all
+            // fragments until we know the negotiated version. A TLS 1.2
+            // peer must send its actual CCS only after the client flight.
+            if used >= size && compatibility && tail.len > 0 && tls12client.suite(msg, size) != 0 {
+                detail[0] = 10
+                return 0
+            }
             if used > size && tail.len > 0 {
                 tail[0] = used - size
                 return size
@@ -845,7 +864,7 @@ fn clientOpen(fd: u64, host: string, alpn: string, pin: u8[], seed: u8[], der: u
     } else { sent = tls.clientHello(mut state, host, alpn, empty, 0, mut msg) }
     if sent == 0 || !sendFlight(fd, deadline, mut tx, false, msg, 0, sent) { return unavailable() }
     tail = array(1)
-    n = readOpening(fd, deadline, false, mut msg, mut detail, mut tail)
+    n = readOpening(fd, deadline, true, mut msg, mut detail, mut tail)
     if tls12client.suite(msg, n) != 0 {
         channel = tls12client.connect(fd, deadline, alive, host, alpn, pin, seed, der,
             mut state, msg, n, tail[0], mut detail)

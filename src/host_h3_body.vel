@@ -17,8 +17,10 @@ fn hqReadPiece(fd: u64, mut data: u8[], deadline: u64) -> bool {
 }
 
 // The QUIC supervisor is the sole writer to the handler's body socket.
-// A four-byte little-endian length precedes each piece. Only a zero length
-// after a validated FIN means end of body. A socket EOF means truncation.
+// Each piece starts with a little-endian u32 length. A validated FIN
+// yields either a zero marker or a trailer record with its high bit set.
+// A socket EOF alone means truncation. Rendering the 8192-byte QPACK
+// field buffer as lines adds at most one byte per field (100 fields).
 fn hqBody(id: u64) -> Result<Blob> {
     prefix = bytes(4)
     if slotGet(id, 31) == 1 { return snapshot(prefix, 0, 0) }
@@ -31,6 +33,14 @@ fn hqBody(id: u64) -> Result<Blob> {
     slotSet(id, 31, 2)
     if !hqReadPiece(fd, mut prefix, deadline) { return failure("incomplete HTTP/3 body") }
     n = prefix[0] + prefix[1] * 256 + prefix[2] * 65536 + prefix[3] * 16777216
+    if n >= 0x80000000 {
+        size = n - 0x80000000
+        if size == 0 || size > 8192 + 100 { return failure("invalid HTTP/3 trailer length") }
+        fields = heap(size)
+        if !hqReadPiece(fd, mut fields, deadline) { return failure("incomplete HTTP/3 trailers") }
+        slotSave(id, 4, fields)
+        n = 0
+    }
     if n > 65536 { return failure("invalid HTTP/3 body length") }
     if n == 0 {
         slotSet(id, 31, 1)
@@ -56,7 +66,7 @@ fn hqFeedWords() -> u64 { return 11 }
 // Write as much of the current piece as the socket takes without waiting.
 // Return 0 when it is complete, 1 without room and 2 if the handler closed
 // its end. The same words resume a piece that was cut anywhere.
-fn hqPiece(fd: u64, buf: u8[], mut state: u64[], at: u64) -> u64 {
+fn hqPiece(fd: u64, id: u64, buf: u8[], mut state: u64[], at: u64) -> u64 {
     size = state[at + 7]
     while state[at + 6] != 0 {
         left = state[at + 6]
@@ -64,8 +74,15 @@ fn hqPiece(fd: u64, buf: u8[], mut state: u64[], at: u64) -> u64 {
         if left > size {
             prefix = bytes(4)
             sock.pack(mut prefix, 0, size, 4)
+            if state[at + 9] != 0 && size != 0 { prefix[3] = 128 }
             n = sock.kWrite(fd, prefix, size + 4 - left, left - size)
             if n <= left - size { left = left - n }
+        } else if state[at + 9] != 0 {
+            // Trailers live outside the sliding DATA window. A partial
+            // write resumes in this blob without moving the stream cursor.
+            fields = slotBlob(id, 4)
+            n = sock.kWrite(fd, fields, size - left, left)
+            if n <= left { left = left - n }
         } else {
             n = sock.kWrite(fd, buf, state[at + 2], left)
             if n <= left {
@@ -85,12 +102,12 @@ fn hqPiece(fd: u64, buf: u8[], mut state: u64[], at: u64) -> u64 {
 // 2 if the handler wants no more, 3 when the body is complete and 4 with
 // trailers at the next offset. A status of 400 or 413 refuses this stream,
 // and the HTTP/3 errors 261 and 262 end the connection.
-fn hqFeed(fd: u64, buf: u8[], end: u64, finished: bool, mut state: u64[], at: u64) -> u64 {
+fn hqFeed(fd: u64, id: u64, buf: u8[], end: u64, finished: bool, mut state: u64[], at: u64) -> u64 {
     if end > buf.len || state[at + 2] > end { return 262 }
     while true {
         pos = state[at + 2]
         if state[at + 6] != 0 {
-            code = hqPiece(fd, buf, mut state, at)
+            code = hqPiece(fd, id, buf, mut state, at)
             if code != 0 { return code }
         } else if state[at + 9] != 0 {
             return 3
@@ -99,8 +116,11 @@ fn hqFeed(fd: u64, buf: u8[], end: u64, finished: bool, mut state: u64[], at: u6
             if state[at + 4] != 0 || state[at + 5] != 0 { return 262 } // H3_FRAME_ERROR
             if state[at] != ~0 && state[at + 3] != state[at] { return 400 }
             state[at + 9] = 1
-            state[at + 7] = 0
-            if fd != sock.error() { state[at + 6] = 4 }
+            if fd != sock.error() {
+                fields = slotBlob(id, 4)
+                state[at + 7] = fields.len
+                state[at + 6] = 4 + fields.len
+            }
         } else if state[at + 4] != 0 {
             count = state[at + 4]
             if count > end - pos { count = end - pos }

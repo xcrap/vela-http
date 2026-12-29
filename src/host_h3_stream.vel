@@ -240,8 +240,9 @@ fn hqPrepare(s: u64, fields: u8[], used: u64, end: u64, finished: bool, mut lane
     return 1
 }
 
-// Check a trailer section, which is not part of the request that handlers
-// see. Return 0 to wait, 1 to continue, or a status or connection error.
+// Keep validated trailer fields in request blob 4. A buffered handler
+// inherits them at launch. A streaming handler receives them only at FIN.
+// Return 0 to wait, 1 to continue, or a status or connection error.
 fn hqTrailers(s: u64, data: u8[], stop: u64, finished: bool, j: u64, number: u64, mut lanes: u64[],
     mut decoder: u8[], mut fields: u8[]) -> u64 {
     at = j * hqLane()
@@ -255,7 +256,6 @@ fn hqTrailers(s: u64, data: u8[], stop: u64, finished: bool, j: u64, number: u64
     }
     if head.size != 0 {
         status = hhFields(s, id, fields, head.size, true, "https")
-        slotPut(id, 4, "")
         if status != 0 { return status }
     }
     lanes[at + 12] = head.end
@@ -330,7 +330,7 @@ fn hqInput(s: u64, data: u8[], width: u64, origin: u64, progress: u64[], j: u64,
     }
     code = 4
     while code == 4 {
-        code = hqFeed(fd, data, stop, finished, mut lanes, at + 10)
+        code = hqFeed(fd, id, data, stop, finished, mut lanes, at + 10)
         if code == 4 {
             code = hqTrailers(s, data, stop, finished, j, number, mut lanes, mut decoder, mut fields)
             if code == 1 { code = 4 }
