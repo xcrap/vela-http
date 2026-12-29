@@ -88,16 +88,17 @@ fn hhHeaders(s: u64, id: u64, data: u8[], n: u64, trailer: bool, scheme: string)
         if length == 0 || start > n { return success(400) }
         i = start + data[start - 2] * 256 + data[start - 1]
         if i > n { return success(400) }
-        name = snapshot(data, key, length)?
-        value = snapshot(data, start, i - start)?
         if data[key] == ':' {
             if regular || trailer || i == start { return success(400) }
-            item = bytesText(value)?
+            item = bytesText(view(data, start, i - start))?
             if h2.matches(data, key, length, ":method") && methodName == "" {
-                if wireTokenEnd(value, 0, value.len) != value.len { return success(400) }
+                if wireTokenEnd(data, start, i) != i { return success(400) }
                 methodName = item
             } else if h2.matches(data, key, length, ":path") && targetName == "" {
-                for c in value { if c < 33 || c > 126 || c == '#' { return success(400) } }
+                for j in start..i {
+                    c = data[j]
+                    if c < 33 || c > 126 || c == '#' { return success(400) }
+                }
                 targetName = item
             } else if h2.matches(data, key, length, ":authority") && authority == "" {
                 authority = item
@@ -106,10 +107,10 @@ fn hhHeaders(s: u64, id: u64, data: u8[], n: u64, trailer: bool, scheme: string)
             } else { return success(400) }
         } else {
             regular = true
-            for c in name { if !h2.lowerToken(c) { return success(400) } }
-            status = streamField(name, value, mut state, trailer)
+            for j in key..key + length { if !h2.lowerToken(data[j]) { return success(400) } }
+            status = streamField(view(data, key, length), view(data, start, i - start), mut state, trailer)
             if status != 0 { return success(status) }
-            if h2.matches(data, key, length, "host") { host = bytesText(value)? }
+            if h2.matches(data, key, length, "host") { host = bytesText(view(data, start, i - start))? }
             if !trailer && h2.matches(data, key, length, "cookie") {
                 // A client can split one Cookie header into several fields.
                 // Join them before they reach an application that reads one
@@ -121,9 +122,9 @@ fn hhHeaders(s: u64, id: u64, data: u8[], n: u64, trailer: bool, scheme: string)
                     cookie[crumbs] = ' '
                     crumbs = crumbs + 1
                 }
-                if !copyBytes(mut cookie, crumbs, value, 0, value.len) { return success(400) }
-                crumbs = crumbs + value.len + 1
-            } else { used = hhField(mut lines, used, name, value) }
+                if !copyBytes(mut cookie, crumbs, data, start, i - start) { return success(400) }
+                crumbs = crumbs + (i - start) + 1
+            } else { used = hhField(mut lines, used, view(data, key, length), view(data, start, i - start)) }
         }
     }
     if trailer {

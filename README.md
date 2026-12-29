@@ -26,8 +26,13 @@ mkdir -p .build/http
 ./vela build packages/vela-http/examples/secure.vel -o .build/http/secure
 ```
 
-With a prepared compiler, the hosted HTTP examples need only GNU binutils
-to assemble and link. They are static position-independent executables
+With a prepared compiler, the hosted HTTP examples use GNU binutils by
+default. Run `./vela bootstrap-link` once to prepare the Vela assembler
+and linker. Then build with
+`VELA_LINKER="$PWD/.build/vela-link" ./vela build packages/vela-http/examples/secure.vel --no-foreign -o .build/http/secure`
+to refuse native services and assemble directly in Vela.
+
+Both paths produce static position-independent executables
 with Vela code and ARM64 startup, memory and system call adapters. They
 have no dynamic loader or linked C or Rust runtime. A clean checkout still
 needs Rust and a host linker to build the compiler. Native links and
