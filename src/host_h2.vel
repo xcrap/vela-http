@@ -165,8 +165,7 @@ fn hhCreate(conn: u64, number: u64) -> u64 {
     return id
 }
 
-fn hhBlock(conn: u64, number: u64, flags: u64) -> u64 {
-    compressed = slotBlob(conn, 1)
+fn hhBlock(conn: u64, number: u64, flags: u64, compressed: u8[]) -> u64 {
     slotPut(conn, 1, "")
     slotSet(conn, 12, 0)
     s = slotGet(conn, 1)
@@ -316,13 +315,17 @@ fn hhFrame(conn: u64, kind: u64, flags: u64, number: u64, data: u8[]) -> u64 {
             if (h2.word(data, start) & 2147483647) == number { return 1 }
             start = start + 5
         }
+        // A complete first frame is already bounded by the frame size.
+        // Retain a separate connection buffer only for CONTINUATION.
+        if (flags & 4) != 0 { return hhBlock(conn, number, flags, view(data, start, stop - start)) }
         slotSet(conn, 12, number)
         slotSet(conn, 13, flags)
     } else if continuation == 0 { return 1 }
     block = slotBlob(conn, 1)
     if block.len + stop - start > 65536 || !slotAppend(conn, 1, data, start, stop - start) { return 11 }
     if (flags & 4) == 0 { return 0 }
-    return hhBlock(conn, number, slotGet(conn, 13))
+    compressed = slotBlob(conn, 1)
+    return hhBlock(conn, number, slotGet(conn, 13), compressed)
 }
 
 fn hhComplete(data: u8[]) -> bool {
@@ -346,12 +349,12 @@ fn hhNext(conn: u64) -> u64 {
     }
     size = h2.word(raw, 0) >> 8
     if size > 16384 { return 6 }
-    data = snapshot(raw, 9, size)
+    // The local blob keeps the entire frame alive through dispatch.
     rest = snapshot(raw, 9 + size, raw.len - 9 - size)
-    if !data.ok || !rest.ok { return 2 }
+    if !rest.ok { return 2 }
     slotSave(conn, 0, rest.value)
     slotSet(conn, 3, sock.now() + slotGet(slotGet(conn, 1), 9))
-    return hhFrame(conn, raw[3], raw[4], h2.word(raw, 5) & 2147483647, data.value)
+    return hhFrame(conn, raw[3], raw[4], h2.word(raw, 5) & 2147483647, view(raw, 9, size))
 }
 
 // Serve a connection whose socket is readable, writable or both. Queued bytes

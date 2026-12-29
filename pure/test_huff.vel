@@ -45,6 +45,16 @@ fn main() {
     n = huff.decode(high, 0, high.len, mut out)
     if n != 1 || out[0] != 255 { fail("symbol 255") }
 
+    // All byte-aligned codes followed by five- and thirty-bit prefixes.
+    aligned = [248, 249, 250, 251, 252, 253, 0x1f]
+    if !decodes(aligned, "&*,;XZa") { fail("aligned codes") }
+    if huff.decodeAt(aligned, 1, 7, mut out, 3, 8) != bad ||
+        huff.decodeAt(aligned, 1, 7, mut out, 3, 9) != 6 || out[3] != '*' || out[8] != 'a' {
+        fail("aligned output bounds")
+    }
+    invalidEnd = [248, 253, 255, 255, 255, 255]
+    if huff.decode(invalidEnd, 0, invalidEnd.len, mut out) != bad { fail("aligned EOS") }
+
     // A range inside a larger buffer.
     framed = [0x00, 0x82, 0x64, 0x02, 0xff]
     n = huff.decode(framed, 2, 4, mut out)

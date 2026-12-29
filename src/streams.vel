@@ -7,7 +7,19 @@
 fn streamField(name: u8[], value: u8[], mut state: u64[], trailer: bool) -> u64 {
     if state.len != 9 || name.len == 0 || wireTokenEnd(name, 0, name.len) != name.len { return 400 }
     // The bridge joins fields with CRLF. Each value must stay on one line.
-    for c in value { if (c < 32 && c != 9) || c == 127 { return 400 } }
+    // Check printable ASCII a word at a time. Any high bit, possible
+    // control or DEL falls back to the exact octet rule (including HTAB).
+    pos = 0
+    while value.len - pos >= 8 {
+        w = scan.little64(value, pos)
+        high = 0x8080808080808080
+        if ((w | (w - 0x2020202020202020) | (w + 0x0101010101010101)) & high) != 0 { break }
+        pos = pos + 8
+    }
+    for i in pos..value.len {
+        c = value[i]
+        if (c < 32 && c != 9) || c == 127 { return 400 }
+    }
     if state[0] >= 20 && value.len != 0 {
         last = value[value.len - 1]
         if value[0] == ' ' || value[0] == 9 || last == ' ' || last == 9 { return 400 }

@@ -58,6 +58,19 @@ fn decodeAt(input: u8[], start: u64, stop: u64, mut output: u8[], at: u64, limit
     word = 0   // unread bits are its low end
     have = 0   // number of unread bits
     while true {
+        // At a byte boundary the complete eight-bit code range can be
+        // read directly. Leave every other prefix in the general decoder
+        // so an unaligned suffix and terminal padding follow the same rules.
+        if have == 0 {
+            while next < stop {
+                c = input[next]
+                if c < 248 || c >= 254 { break }
+                if out >= limit { return bad }
+                output[out] = common[c - 180]
+                next = next + 1
+                out = out + 1
+            }
+        }
         while have <= 48 && next < stop {
             word = (word << 8) | input[next]
             have = have + 8
