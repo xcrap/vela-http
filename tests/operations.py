@@ -1,12 +1,11 @@
 """Observe recovery and graceful shutdown on a real concurrent listener."""
 import json
-import os
 from pathlib import Path
-import select
 import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 # This directory also contains http.py.
@@ -22,7 +21,8 @@ fn serve(req: string) -> Result {
     path = http.target(req)?
     if path == "/stream" || path == "/exit" {
         http.start(req, 200, "")?
-        http.chunkBytes(req, http.bodyChunk(req)?)?
+        first = http.bodyChunk(req)?
+        http.chunkBytes(req, first)?
         tail = http.bodyChunk(req)?
         // Exit without returning a Result or the normal worker report.
         if path == "/exit" { fail("controlled worker exit") }
@@ -41,7 +41,7 @@ fn main() {
     http.streaming(server, true)?
     http.readTimeout(server, 15000)?
     http.drainTimeout(server, 15000)?
-    print(http.port(server)?)
+    writeFile(arg(2), http.port(server)?)?
     http.run(server, workers, 0, serve)?
 }
 '''
@@ -62,11 +62,19 @@ class Operations(unittest.TestCase):
         subprocess.run([compiler, "build", metrics, "-o", cls.exporter], check=True, timeout=300)
 
     def start(self, mode):
-        self.proc = subprocess.Popen([self.binary, mode], stdout=subprocess.PIPE,
+        # A file marker works even when the host buffers stdout in a pipe.
+        port = self.binary.with_name("port")
+        port.unlink(missing_ok=True)
+        self.proc = subprocess.Popen([self.binary, mode, port], stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE)
         self.addCleanup(self.cleanup_server)
-        self.assertTrue(select.select([self.proc.stdout], [], [], 15)[0], "no listener port")
-        self.address = ("127.0.0.1", int(self.proc.stdout.readline()))
+        deadline = time.monotonic() + 15
+        while not port.exists() or not port.stat().st_size:
+            if self.proc.poll() is not None:
+                self.fail(self.proc.stderr.read())
+            self.assertLess(time.monotonic(), deadline, "no listener port")
+            time.sleep(.01)
+        self.address = ("127.0.0.1", int(port.read_text()))
 
     def cleanup_server(self):
         if self.proc.poll() is None:
