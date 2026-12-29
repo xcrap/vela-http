@@ -341,6 +341,18 @@ fn payload(reader: Cursor, mut input: u8[], mut data: u8[], start: u64, count: u
     i = start
     while eof || i < start + count {
         if cursor.first == cursor.last {
+            // Read a large, bounded payload straight into its destination.
+            // Never consume the next chunk's suffix or the next response.
+            if !eof && start + count - i >= input.len {
+                left = remaining(cursor.deadline)
+                if left == 0 { return failed(4) }
+                available = start + count - i
+                size = sock.read(cursor.fd, mut data, i, available, left)
+                if size > available { return failed(4) }
+                if size == 0 { return failed(5) }
+                i = i + size
+                continue
+            }
             cursor = refill(cursor, mut input)
             if cursor.error == 5 && eof {
                 cursor.error = 0
@@ -352,8 +364,7 @@ fn payload(reader: Cursor, mut input: u8[], mut data: u8[], start: u64, count: u
         first = cursor.first
         n = cursor.last - first
         if !eof && n > start + count - i { n = start + count - i }
-        if n > data.len - i { return failed(8) }
-        for j in 0..n { data[i + j] = input[first + j] }
+        if !copyBytes(mut data, i, input, first, n) { return failed(8) }
         i = i + n
         cursor.first = first + n
     }

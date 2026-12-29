@@ -69,7 +69,7 @@ fn slotBlob(id: u64, field: u64) -> Blob {
 
 fn slotText(id: u64, field: u64) -> string {
     stored = slotBlob(id, field)
-    value = bytesText(stored)
+    value = scan.asText(stored)
     if !value.ok { return "" }
     return value.value
 }
@@ -81,11 +81,16 @@ fn slotPut(id: u64, field: u64, value: string) {
     }
 }
 
+// Cells retain immutable values. Only borrowed buffers need a snapshot.
+fn slotShare(id: u64, field: u64, value: Blob) {
+    if field < 16 && slotKind(id) != 0 {
+        linuxsys.osCellStore(slotBase(id) / 4 + field, value)
+    }
+}
+
 fn slotSave(id: u64, field: u64, value: u8[]) {
     if field < 16 && slotKind(id) != 0 {
-        data = heap(value.len)
-        linuxsys.copy(mut data, 0, value, 0, value.len)
-        linuxsys.osCellStore(slotBase(id) / 4 + field, freeze(data))
+        linuxsys.osCellStore(slotBase(id) / 4 + field, freeze(value))
     }
 }
 

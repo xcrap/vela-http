@@ -83,6 +83,20 @@ fn main() {
         print(http.responseBody(http.wait(a)?))
         expired = http.wait(a)
         print(!expired.ok)
+    } else if mode == "retained" {
+        q.method = "PATCH"
+        source = heap(262_147)
+        for i in 0..source.len { source[i] = i & 255 }
+        id = http.submitBytes(q, source)?
+        source[0] = 77
+        first = http.collectBytes(id)?
+        q.url = base + "/big"
+        second = http.sendBytes(q)?
+        data = first.body
+        if data.len != source.len { fail("unexpected echo length") }
+        for i in 0..data.len { if data[i] != (i & 255) { fail("changed echo") } }
+        other = second.body
+        print(other.len)
     } else if mode == "binary" {
         q.method = "PATCH"
         q.kind = "base64"
@@ -248,10 +262,10 @@ class Peer(BaseHTTPRequestHandler):
             payload = PAYLOAD
         elif self.path == "/slowBody":
             payload = b"partial file must never be published"
-        elif self.path == "/short":
+        elif self.path in ("/short", "/short-large"):
             self.close_connection = True
             headers["Connection"] = "close"
-            payload = b"unexpected end"
+            payload = DENSE if self.path == "/short-large" else b"unexpected end"
         elif self.path in ("/see", "/preserve"):
             headers["Location"] = "/echo"
             code = 303 if self.path == "/see" else 307
@@ -288,7 +302,8 @@ class Peer(BaseHTTPRequestHandler):
             time.sleep(.25)
         try:
             self.send_response(code)
-            self.send_header("Content-Length", str(len(payload) + (self.path == "/short")))
+            missing = {"/short": 1, "/short-large": 65536}.get(self.path, 0)
+            self.send_header("Content-Length", str(len(payload) + missing))
             self.send_header("X-Test", "yes")
             for key, value in headers.items():
                 self.send_header(key, value)
@@ -413,6 +428,10 @@ class Client(unittest.TestCase):
         for mode in ("dense-nul", "dense-truncated"):
             with self.subTest(mode=mode):
                 self.assertEqual(self.invoke(mode), ["failed"])
+
+    def test_buffered_ownership_and_premature_eof(self):
+        self.assertEqual(self.invoke("retained"), [str(len(PAYLOAD))])
+        self.assertEqual(self.invoke("short-large"), ["failed"])
 
     def test_cookie_and_connection_lifetimes(self):
         self.assertEqual(self.invoke("sessions"), ["sid=one", "empty", "empty", "true", "empty", "true"])

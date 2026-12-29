@@ -286,7 +286,7 @@ fn hcResult(id: u64) -> Result {
     }
     if slotGet(id, 0) == 2 { return success(head) }
     data = slotBlob(id, 12)
-    body = bytesText(data)
+    body = scan.asText(data)
     if !body.ok { return failure("expected NUL-free UTF-8 response, use http.sendBinary or a file") }
     return success(head + body.value)
 }

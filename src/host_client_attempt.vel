@@ -263,7 +263,7 @@ fn hcValidate(id: u64, head: HcHead, origin: HostURL) -> Result {
     return success("")
 }
 
-fn hcStore(id: u64, head: HcHead, body: u8[]) -> Result {
+fn hcStore(id: u64, head: HcHead, body: Blob) -> Result {
     coding = listField(head.fields, "content-encoding")?
     ranged = findHeader(slotText(id, 2), "range")
     if coding != "" && !fieldEquals(coding, "identity") && slotGet(id, 0) != 2 &&
@@ -273,8 +273,8 @@ fn hcStore(id: u64, head: HcHead, body: u8[]) -> Result {
         n = inflate.decode(body, body.len, mut decoded)
         if n > decoded.len { return failure("invalid or oversized gzip response") }
         result = snapshot(decoded, 0, n)?
-        slotSave(id, 12, result)
-    } else { slotSave(id, 12, body) }
+        slotShare(id, 12, result)
+    } else { slotShare(id, 12, body) }
     slotSet(id, 10, 3)
     return success("")
 }

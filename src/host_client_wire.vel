@@ -252,5 +252,5 @@ fn fetchNative(url: string, data: string, media: string, connectMs: u64, timeout
         return failure(response.error)
     }
     if !hcClose(ch, near[0], info[1] != 0, deadline) { return failure("HTTP TLS transfer failed") }
-    return bytesText(response.value)
+    return scan.asText(response.value)
 }
