@@ -537,12 +537,21 @@ VELA_HTTP_ENDURANCE=2048 python3 -B packages/vela-http/tests/endurance.py
 VELA_HTTP3_ENDURANCE=2048 python3 -B packages/vela-http/tests/h3_endurance.py
 ```
 
-Both tests record Linux resident memory after worker and descriptor
+The two suites also interrupt uploads while all workers are occupied.
+Each runs eight recovery rounds by default. Set `VELA_HTTP_RECOVERY=128`
+to exercise memory growth after warmup. These tests read Linux
+`/proc/PID/smaps_rollup` and sum proportional set size (PSS) across
+the busy listener, connection processes and workers. They allow 128 MiB
+in total and 16 MiB of growth after warmup. See the [full command and
+results](VERIFICATION.md#resource-checks).
+
+Both tests also record Linux resident memory after worker and descriptor
 cleanup. The listener may grow by up to 64 MiB from startup and up to
 16 MiB above its sample at 1,024 requests. An HTTP/3 peer may grow by
 up to 32 MiB after the handshake. These fixed test budgets apply to each
 sampled process. Short runs below 1,024 requests exercise only the startup
-and peer budgets. See [protocol verification](VERIFICATION.md) for a longer run.
+and peer budgets. The [HTTP/1.1 benchmark](PERFORMANCE.md) measures latency and throughput
+separately from these resource checks.
 
 To repeat them on ARM64 under QEMU from x86-64 Linux, run
 `python3 -B packages/vela-http/tests/arm64.py endurance h3_endurance`.

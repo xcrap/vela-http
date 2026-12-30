@@ -10,7 +10,22 @@ cd vela
 git -C packages/vela-http switch main
 ```
 
-For an existing workspace, run `git submodule update --init --recursive` before starting work. Commit changes inside this repository first, then update the workspace pin when the integration tests pass.
+The workspace pins a specific HTTP commit. For the features documented here,
+including `wsDialVersion`, use vela-http `d9d6441` or later. If the
+package is missing, initialize it with
+`git submodule update --init -- packages/vela-http`.
+
+In an existing checkout, save any package edits first. From the workspace
+root, update the HTTP package with
+
+```sh
+git -C packages/vela-http switch main
+git -C packages/vela-http pull --ff-only origin main
+```
+
+The workspace can show `packages/vela-http` as modified when the package
+is ahead of its pin. Running `git submodule update` can restore the older
+revision.
 
 [Website](https://xcrap.github.io/vela/http/) · [Documentation](https://xcrap.github.io/vela/docs/http/) · [Runnable examples](examples/)
 
@@ -28,8 +43,9 @@ mkdir -p .build/http
 
 On Linux ARM64 and x86-64, an `import http` in the entry file, a sibling
 module or a project-local package selects the native Vela compiler, package
-loader and linker. The launcher follows transitive imports. SQLite still
-requires the reference compiler.
+loader and linker. The launcher follows transitive imports. Add
+`--no-foreign` immediately after the source path to reject native library
+dependencies.
 
 The first build checks the pinned seed for the host and rebuilds the tools.
 Run `./vela bootstrap-core` to repeat the bootstrap and `./vela test --self-hosted`
@@ -38,15 +54,13 @@ shell utilities and require no C or Rust toolchain, emulator, system assembler
 or external linker. The resulting static PIE uses a small assembly kernel
 interface. It has no dynamic loader or linked libraries.
 
-Set `VELA_DRIVER=self-hosted` on Linux to reject any invocation that would
-start the reference compiler. Set `VELA_DRIVER=reference` to select the
-general compiler and its full inspection support.
+Set `VELA_DRIVER=self-hosted` on Linux to require the self-hosted tools.
 See the [Linux guide](https://github.com/xcrap/vela/blob/main/docs/linux.md)
-for supported operations, memory limits and the reference compiler.
+for supported operations, memory limits and explicit native links.
 On Linux, specifying `--target aarch64-linux-gnu` also uses the self-hosted
 path for ordinary HTTP builds. On an x86-64 Linux host this cross-build
-requires `qemu-aarch64` to execute the ARM64 tools. Explicit sysroots and native
-links use the general compiler. SQLite can select the C runtime. macOS uses
+requires `qemu-aarch64` to execute the ARM64 tools. The dependency
+description above applies to ordinary Linux HTTP builds. macOS uses
 system libraries.
 For a fixed-address static executable, add `--target aarch64-linux-freestanding`.
 See [freestanding HTTP](FREESTANDING.md) for lower-level buffer APIs.
@@ -69,7 +83,8 @@ up to 512 certificates in 1 MiB. Vela reads files on macOS and leaves the Keycha
 source fails the connection. Vela verifies Ed25519, P-256, P-384 and
 2048–4096-bit RSA with the rsaEncryption identifier. RSA signatures
 use SHA-256, SHA-384 or SHA-512. TLS 1.3 uses RSA-PSS for CertificateVerify.
-Outbound HTTPS and WSS negotiate TLS 1.3 or 1.2 on the same TCP connection.
+Over TCP, outbound HTTPS and WSS negotiate TLS 1.3 or 1.2. HTTP/3 uses
+QUIC with TLS 1.3.
 The client offers X25519, P-256 and P-384. For TLS 1.3 it sends X25519 first
 and accepts one HelloRetryRequest for a cookie, a different offered group
 or both. TLS 1.3 over TCP supports AES-128-GCM and ChaCha20-Poly1305
@@ -160,9 +175,11 @@ optional Retry and single-use 0-RTT tickets.
   keep-alive, chunked requests, trailers and streaming responses.
 - [Content and logs](CONTENT.md) covers static files, ranges, caching,
   gzip, Brotli, Zstandard, server-sent events and JSON access logs.
-- [WebSockets](WEBSOCKET.md) covers HTTP/1.1 Upgrade, extended CONNECT
-  over HTTP/2 and HTTP/3, subprotocols, compression, binary frames,
-  polling, queued writes and HTTP/1.1 socket handoff.
+- [WebSockets](WEBSOCKET.md) covers compression, subprotocols and binary
+  frames. Use `http.wsDial` for HTTP/1.1 or
+  [`http.wsDialVersion`](WEBSOCKET.md#extended-connect-over-http2-and-http3)
+  for HTTP/2 or HTTP/3. Each outbound tunnel has its own connection.
+  Concurrent servers can share one connection across tunnels and HTTP requests.
 
 ## Try it locally
 
@@ -206,7 +223,7 @@ unchecked user-supplied URL to it.
 
 | Request field | Meaning |
 | --- | --- |
-| `method` | Case-sensitive method token up to 32 bytes, including GET, HEAD, POST, PUT, PATCH, DELETE and OPTIONS. Use `http.proxy` for a CONNECT tunnel. |
+| `method` | Case-sensitive method token up to 32 bytes, including GET, HEAD, POST, PUT, PATCH, DELETE and OPTIONS. Use `http.proxy` for a proxy tunnel or [`http.wsDialVersion`](WEBSOCKET.md#extended-connect-over-http2-and-http3) for WebSockets over HTTP/2 or HTTP/3. |
 | `url` | Explicit HTTP or HTTPS URL, up to 64 KiB. Use `http.form` to build query parameters. |
 | `headers` | CRLF-separated request fields. Empty by default. |
 | `kind` | `"text"` by default, or `"json"`, `"form"`, `"base64"`, `"multipart"` or `"upload"`. |
@@ -447,7 +464,9 @@ Request bodies and transfer encoding are unsupported.
 - [HTTP/1.1 performance](PERFORMANCE.md) reports throughput, latency,
   CPU time and peak memory with reproducible loopback benchmarks.
 - [Protocol verification](VERIFICATION.md) lists reproducible checks, test
-  peers, native hardware jobs and the limits of the current review.
+  peers and [native results](VERIFICATION.md#native-results-for-d9d6441).
+  The [Linux load profile](VERIFICATION.md#resource-checks) exercises
+  connection turnover, interrupted uploads and worker recovery.
 
 Run `./vela test --self-hosted` on Linux from the workspace root or use the package suites below.
 The TLS and interop tests use OpenSSL and an independent curl executable

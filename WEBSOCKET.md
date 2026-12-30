@@ -26,7 +26,8 @@ Use a `ws://` or `wss://` URL with a percent-encoded path and query.
 The client rejects URL credentials and fragments. It connects directly
 without proxy discovery or redirects.
 
-WSS negotiates TLS 1.3 or 1.2 and verifies the server name, certificate dates and chain.
+WSS verifies the server name, certificate dates and chain. It negotiates
+TLS 1.3 or 1.2 over TCP. HTTP/3 uses QUIC with TLS 1.3.
 Vela reads a system CA bundle by default. To trust a private CA or exact
 leaf, call `http.defaultTrust(path)?` before connecting. A bundle can hold
 up to 512 certificates in 1 MiB. Vela verifies Ed25519, P-256, P-384 and RSA keys.
@@ -36,8 +37,9 @@ Use `http.defaultTrust("")?` to disable default trust or
 
 The second argument of `http.wsConnect` accepts extra HTTP headers. Use `http.addHeader`,
 `http.basic` or `http.bearer` to prepare them. The client owns the handshake,
-Host, framing and connection headers. The URL limit is 8192 bytes and each
-client handshake header block must fit in 16 KiB.
+Host, framing and connection headers. The URL limit is 8192 bytes.
+An HTTP/1.1 client handshake must fit in 16 KiB. Extended CONNECT uses
+the smaller field section budget described below.
 
 ## Upgrade a request
 
@@ -81,9 +83,12 @@ to keep an HTTP/1.1 socket open independently of the HTTP worker.
 
 ## Extended CONNECT over HTTP/2 and HTTP/3
 
-`http.wsConnect` and `http.wsDial` use HTTP/1.1. Select the transport
-explicitly with `http.wsDialVersion(url, options, version)`. A failed
-dial returns an error without retrying on another HTTP version.
+Use [vela-http `d9d6441` or later](README.md#workspace-checkout) for the
+following examples. `http.wsConnect` and `http.wsDial` use HTTP/1.1.
+Select the transport with `http.wsDialVersion(url, options, version)`.
+A failed dial returns an error without retrying on another HTTP version.
+The [echo tutorial](https://xcrap.github.io/vela/docs/http/websockets.html#extended-connect)
+runs the same client over TCP and QUIC.
 
 | Version | URL | Negotiation |
 | --- | --- | --- |
@@ -91,10 +96,15 @@ dial returns an error without retrying on another HTTP version.
 | `"HTTP/2"` | `ws://` or `wss://` | Cleartext prior knowledge or TLS with ALPN `h2`, then [RFC 8441](https://www.rfc-editor.org/rfc/rfc8441.html) |
 | `"HTTP/3"` | `wss://` | QUIC with TLS 1.3, then [RFC 9220](https://www.rfc-editor.org/rfc/rfc9220.html) |
 
+This example expects a trusted `wss://` echo endpoint that accepts the
+`chat` subprotocol. For a private CA, pass its PEM path as the second
+argument. Change `"HTTP/3"` to `"HTTP/2"` to test the same endpoint over TCP.
+
 ```vela
 import http
 
 fn main() {
+    if arg(2) != "" { http.defaultTrust(arg(2))? }
     options = http.wsOptions()
     options.protocols = "chat"
     socket = http.wsDialVersion(arg(1), options, "HTTP/3")?
@@ -282,12 +292,12 @@ fn main() {
 
 ## Limits and checks
 
-The upgrade and synchronous operations use a timeout of 1–300000 ms.
-Partial reads, fragments and control frames share the operation deadline.
-A WSS connection also has a separate 15-second TLS handshake deadline. Transport
-errors, blocking timeouts and malformed frames invalidate the ID. A poll
-or flush returning `"0"` leaves it open. An invalid local send argument
-leaves a live socket available to retry.
+The dial and synchronous operations accept a timeout of 1–300000 ms.
+One client deadline covers connection setup, TLS when applicable and
+the opening handshake. Partial reads, fragments and control frames share
+the operation deadline. Transport errors, blocking timeouts and malformed
+frames invalidate the ID. A poll or flush returning `"0"` leaves it open.
+An invalid local send argument leaves a live socket available to retry.
 
 `http.wsPoll`, `http.wsFlush` and `http.wsWaitAny` accept waits of
 0–300000 ms. Vela checks this range before looking up a socket ID,
@@ -302,8 +312,7 @@ is unsupported. Send arbitrary bytes as binary. There is no automatic
 reconnect. Outside handoff, the caller drives all socket progress.
 
 Run the loopback suites from the workspace root with Python, h2 and
-aioquic installed. TLS checks generate
-temporary certificates with OpenSSL. The WebSocket client, server,
+aioquic installed. TLS checks generate temporary certificates with OpenSSL. The WebSocket client, server,
 compression and TLS code are part of the Vela HTTP package.
 
 ```sh

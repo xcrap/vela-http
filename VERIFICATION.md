@@ -35,6 +35,24 @@ library with external modules and cgo disabled. Go is used only for tests.
 The Linux endurance checks need procfs. For the larger suite below use
 curl with HTTP/2 and HTTP/3. Record skips separately from executed cases.
 
+## Native results for d9d6441
+
+The [HTTP implementation at `d9d6441`](https://github.com/xcrap/vela-http/commit/d9d644172d45c1ff88fda10dbb82578f4ed18229)
+passed the following runs of `tests/native.sh`. All three ran compiled
+programs on the listed processors. Counts exclude cross-builds and
+emulation. The two ARM64 results come from the [same GitHub Actions
+run](https://github.com/xcrap/vela-http/actions/runs/52672876985).
+
+| Host | Vela revision | Passed | Skipped |
+| --- | --- | ---: | ---: |
+| Linux x86-64, Codex Cloud | `df19942` | 35 | 0 |
+| Linux ARM64, GitHub Actions | `ecf65fd` | 35 | 0 |
+| macOS 15 Apple Silicon, GitHub Actions | `ecf65fd` | 28 | 0 |
+
+All three runs exercised WebSockets over HTTP/2 and HTTP/3. Linux also
+ran three HTTP/1.1 buffer cases and four endurance and recovery cases.
+The default CI workload is smaller than the full load profile below.
+
 ## Protocol controls
 
 | Behavior to confirm | Reproducible evidence |
@@ -114,7 +132,31 @@ must stay within 16 MiB. Use at least 86 rounds to exercise both limits.
 These samples can miss short spikes. Repeat with the intended traffic mix,
 concurrency and duration before setting deployment capacity.
 
-### Linux x86-64 results
+### Linux x86-64 results for d9d6441
+
+The full command above passed all four cases with Vela `df19942`.
+The uninterrupted tests completed 20,480 requests. Both listeners
+returned to their original descriptor counts with no workers left.
+
+| Workload | Load connections | Idle listener descriptors | Max idle listener RSS increase |
+| --- | ---: | ---: | ---: |
+| 8,192 HTTP/1.1 + 8,192 HTTP/2 | 8,448 | 4 | 39,876 KiB |
+| 4,096 HTTP/3 uploads | 64 | 5 | 37,104 KiB |
+
+Separately, 128 recovery rounds per suite interrupted 1,280 uploads.
+Surviving and replacement requests completed. Each row reports memory
+across the listener and its live children at full occupancy.
+
+| Protocol | Interrupted | Completed | Max busy PSS | Max PSS growth after warmup |
+| --- | ---: | ---: | ---: | ---: |
+| HTTP/1.1 + HTTP/2 | 512 | 1,024 | 42,859 KiB | 2,858 KiB |
+| HTTP/3 | 768 | 772 | 42,182 KiB | 2,186 KiB |
+
+The HTTP/3 interruptions include 256 stream resets and 512 uploads
+interrupted by closing a connection. These numbers measure HTTP uploads
+and connection turnover. The WebSocket loopbacks run separately.
+
+### Earlier recovery runs
 
 The recovery checks ran against HTTP sources at `d0e53c5` with these
 two extended test files and the self-hosted Vela tools at `df19942`.
@@ -128,9 +170,8 @@ All four cases passed without skips. The two recovery cases each ran
 | HTTP/1.1 + HTTP/2 | 512 | 1,024 | 4 | 38,456 KiB | 43,039 KiB | 2,844 KiB |
 | HTTP/3 | 768 | 772 | 5 | 36,924 KiB | 42,077 KiB | 3,677 KiB |
 
-The HTTP/3 counts include 256 stream resets and 512 uploads interrupted
-by closing a connection. Four final successful uploads verified full
-recovery. The uninterrupted cases completed 16,384 mixed TCP requests
+Four final successful HTTP/3 uploads verified full recovery.
+The uninterrupted cases completed 16,384 mixed TCP requests
 and 1,024 HTTP/3 uploads. Their maximum idle listener RSS increases were
 39,968 KiB and 36,852 KiB respectively.
 
@@ -142,9 +183,6 @@ descriptor counts. The table shows the recovery samples for this repeat.
 | --- | ---: | ---: | ---: |
 | HTTP/1.1 + HTTP/2 | 41,753 KiB | 1,750 KiB | 38,388 KiB |
 | HTTP/3 | 42,021 KiB | 2,425 KiB | 36,924 KiB |
-
-These figures cover HTTP uploads and connection turnover. The WebSocket
-checks above exercise separate loopback exchanges.
 
 ### Earlier Linux x86-64 endurance results
 

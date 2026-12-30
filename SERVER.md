@@ -160,8 +160,9 @@ different byte receives 400 as soon as the server sees it.
 It validates and ignores chunk extensions. It rejects ambiguous framing,
 folded fields and trailers that would change framing, routing or credentials.
 A rejection closes the connection. With streaming enabled, a bad body
-may be discovered after dispatch. HTTP/1.0 connections close after one response. Proxy requests and
-CONNECT tunnels are unsupported.
+may be discovered after dispatch. HTTP/1.0 connections close after one response. The direct HTTP/1 listener does not support proxy requests or CONNECT
+tunnels. To serve [WebSockets over HTTP/2 or HTTP/3](WEBSOCKET.md#extended-connect-over-http2-and-http3),
+use a concurrent listener with `http.run`.
 
 `http.listen` accepts plaintext connections. To serve TLS directly, use
 [`http.listenTls` and `http.run`](CONCURRENT.md). Validate allowed hosts,

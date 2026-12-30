@@ -43,7 +43,9 @@ Concurrent workers, TLS, HTTP/2 and HTTP/3 require separate measurements.
 ## Repeat with the extended CONNECT implementation
 
 The same baseline and method produced these medians with the full package
-during integration. The 64-field and upload workloads again improved.
+during integration. The benchmark exercises a direct HTTP/1.1 listener.
+It does not measure WebSocket traffic or encrypted connections.
+The 64-field and upload workloads again improved.
 Small GET throughput rose 16.5% in this run after falling 3.3% in the
 first. Both runs showed lower median listener CPU time for that workload.
 The measurements do not establish a consistent throughput change for it.
@@ -86,7 +88,10 @@ from Vela `df19942`. The baseline was vela-http `d0e53c5`. The first candidate
 changed only `host_server_input.vel` and `host_server_output.vel` in that
 package's source, including the extended CONNECT guards.
 
-Run from the Vela workspace root with both commits available locally.
+Run from the Vela workspace root with Vela `df19942` and the HTTP
+revisions available locally. The commands benchmark the current package
+commit against `d0e53c5`. The measured integration build preceded the
+final macOS compatibility edit, so the results above describe that run.
 The following commands create isolated copies under a temporary directory.
 Choose two allowed CPU IDs on the host or omit both affinity options. Keep
 other benchmarks idle while measuring. To measure only the HTTP/1.1
