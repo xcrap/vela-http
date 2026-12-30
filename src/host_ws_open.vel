@@ -520,9 +520,11 @@ fn hExtendedDial(url: string, options: WsOptions, h3: bool) -> Result {
     origin = hostURL(url)?
     if origin.port == 0 || !hOpenHost(origin.host) || !hOpenPath(origin.target) { return failure("invalid WebSocket URL") }
     if h3 && !origin.secure { return failure("HTTP/3 WebSockets require wss://") }
-    if options.headers.len >= 16384 || options.protocols.len >= 8192 { return failure("WebSocket fields too large") }
-    extra = textBytes(options.headers)?
-    offered = textBytes(options.protocols)?
+    headers = options.headers
+    protocols = options.protocols
+    if headers.len >= 16384 || protocols.len >= 8192 { return failure("WebSocket fields too large") }
+    extra = textBytes(headers)?
+    offered = textBytes(protocols)?
     empty = heap(0)
     scratch = heap(2048)
     flags = bytes(2)
@@ -532,7 +534,7 @@ fn hExtendedDial(url: string, options: WsOptions, h3: bool) -> Result {
     if offered.len != 0 && wsProtocols(offered, 0, offered.len, mut scratch, 0) > 16 {
         return failure("invalid WebSocket protocols")
     }
-    fields = hExtendedFields(options.protocols, options.deflate, options.headers, true)
+    fields = hExtendedFields(protocols, options.deflate, headers, true)
     flat = heap(8192)
     used = hcRequestBlock(origin, "CONNECT", fields, 0, true, mut flat)?
     encoded = heap(16384)
