@@ -47,6 +47,7 @@ curl with HTTP/2 and HTTP/3. Record skips separately from executed cases.
 | An early request can fall back to 1-RTT. Ticket reuse and ordinary headers are subject to listener policy. | [0-RTT interoperability](tests/early_interop.py) |
 | Independent streams retain their own payload and trailers across blocking and flow control. | [HTTP/3 trailers](tests/h3_trailers.py) and [curl loopback](tests/interop.py) |
 | A failed handler frees its slot and increments the error counter. Shutdown refuses late work and finishes an admitted stream. | [Operations](tests/operations.py) |
+| Cancelled uploads free worker slots at full concurrency. Surviving streams complete, and the next group can use the full limit. | [TCP and HTTP/2 resets](tests/endurance.py) and [HTTP/3 resets and peer close](tests/h3_endurance.py) |
 
 Run the larger Linux set serially to keep the deadline checks meaningful.
 
@@ -63,7 +64,7 @@ python3 -B "$t/client_ops.py" -v ClientOps.test_exact_tls_versions ClientOps.tes
 ## Resource checks
 
 ```sh
-VELA_HTTP_ENDURANCE=16384 VELA_HTTP3_ENDURANCE=4096 VELA_DRIVER=self-hosted \
+VELA_HTTP_ENDURANCE=16384 VELA_HTTP3_ENDURANCE=4096 VELA_HTTP_RECOVERY=128 VELA_DRIVER=self-hosted \
   python3 -B packages/vela-http/tests/arm64.py --native endurance h3_endurance
 ```
 
@@ -78,11 +79,59 @@ and have no remaining worker children. HTTP/3 checks its connection
 process after each group of four as well. The tests sample Linux VmRSS
 only after that cleanup and report the maximum increase over the initial
 sample. See the [fixed budgets](CONCURRENT.md#build-and-test).
-These samples include shared pages. They do not measure peak memory for
-the entire process tree or establish that a service can run indefinitely.
-Repeat at deployment concurrency and duration before setting capacity.
+These idle RSS samples include shared pages.
+
+### Disconnect and recovery checks
+
+Each suite also runs a separate listener for `VELA_HTTP_RECOVERY` rounds
+(default 8, minimum 2). A round admits 12 streaming uploads. Both suites
+verify exact responses for surviving requests, admission counters, zero
+timeouts and zero rejections. They allow three seconds after a round to
+recover the initial descriptor count and reap all children.
+
+- The TCP client waits for eight binary echoes with one byte of every
+  upload still outstanding. It resets two HTTP/1.1 connections and two
+  streams on a shared HTTP/2 connection. Four replacements must reach the
+  same barrier before any survivor finishes. The listener must hold eight
+  workers and exactly 17 extra descriptors at both barriers.
+- The HTTP/3 client waits for all four response heads, cancels two uploads
+  and requires the corresponding `H3_REQUEST_CANCELLED` stream resets.
+  Two other uploads finish with trailers. Four fresh uploads must complete
+  on the same connection. The client then closes the QUIC connection with
+  four more handlers blocked. The test checks those worker PIDs are gone
+  even after the connection process exits. A final connection must serve
+  four more uploads simultaneously.
+
+At full occupancy the recovery tests sum proportional set size (PSS) from
+Linux `/proc/PID/smaps_rollup` for the listener, any QUIC peer and all
+handlers. The runner needs read access to these files. PSS apportions
+shared pages across the processes mapping them. The total must stay
+within 128 MiB. Growth above the first sample at or after 1,024 admissions
+must stay within 16 MiB. Use at least 86 rounds to exercise both limits.
+These samples can miss short spikes. Repeat with the intended traffic mix,
+concurrency and duration before setting deployment capacity.
 
 ### Linux x86-64 results
+
+The recovery checks ran against HTTP sources at `d0e53c5` with these
+two extended test files and the self-hosted Vela tools at `df19942`.
+The peers used Python 3.12.14, aioquic 1.10.0 and pylsqpack 1.2.1.
+The run used the command above with `VELA_HTTP3_ENDURANCE=1024`.
+All four cases passed without skips. The two recovery cases each ran
+128 rounds, with no remaining workers or descriptors above baseline.
+
+| Protocol | Interrupted uploads | Completed uploads | Idle listener descriptors | Max idle listener RSS increase | Max busy tree PSS | Max PSS increase after warmup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| HTTP/1.1 + HTTP/2 | 512 | 1,024 | 4 | 38,456 KiB | 43,039 KiB | 2,844 KiB |
+| HTTP/3 | 768 | 772 | 5 | 36,924 KiB | 42,077 KiB | 3,677 KiB |
+
+The HTTP/3 counts include 256 stream resets and 512 uploads interrupted
+by closing a connection. Four final successful uploads verified full
+recovery. The uninterrupted cases completed 16,384 mixed TCP requests
+and 1,024 HTTP/3 uploads. Their maximum idle listener RSS increases were
+39,968 KiB and 36,852 KiB respectively.
+
+### Earlier Linux x86-64 endurance results
 
 The following runs used the self-hosted Linux tools at Vela `ecf65fd`
 and the HTTP test sources committed in `1c80d94`. Each row started a new

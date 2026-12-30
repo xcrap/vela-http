@@ -1,11 +1,12 @@
-"""Sustained hosted Linux loopback traffic. VELA_HTTP_ENDURANCE sets the request count."""
+"""Linux loopback. VELA_HTTP_ENDURANCE sets requests, VELA_HTTP_RECOVERY sets reset rounds."""
 from concurrent.futures import ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import json
 import os
 from pathlib import Path
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,14 @@ from h2_pure import PREFACE, frame, receive, request
 import modern
 from server import reply
 
+# This directory also contains http.py.
+_path = sys.path[:]
+sys.path[:] = [p for p in sys.path if Path(p).resolve() != Path(__file__).resolve().parent]
+try:
+    from http.client import HTTPResponse
+finally:
+    sys.path[:] = _path
+
 
 ROOT = Path(__file__).resolve().parents[3]
 PROGRAM = r'''
@@ -24,6 +33,15 @@ import http
 fn handle(req: string) -> Result {
     target = http.target(req)?
     if target == "/stats" { return http.respond(req, 200, "", http.metrics(req)?) }
+    if target == "/hold" {
+        http.start(req, 200, "")?
+        while true {
+            chunk = http.bodyChunk(req)?
+            if chunk.len == 0 { break }
+            http.chunkBytes(req, chunk)?
+        }
+        return http.finish(req)
+    }
     return http.respond(req, 200, "", target + http.body(req)?)
 }
 
@@ -31,6 +49,7 @@ fn main() {
     server = http.listenConcurrent("127.0.0.1", 0)?
     http.maxConnections(server, 16)?
     http.maxStreams(server, 4)?
+    if arg(2) == "stream" { http.streaming(server, true)? }
     http.drainOnSignal(server, true)?
     http.drainTimeout(server, 5000)?
     writeFile(arg(1), http.port(server)?)?
@@ -92,6 +111,37 @@ class IdleMemory:
             raise AssertionError(f"PID {self.pid} idle RSS grew {growth} KiB from "
                                  f"{self.initial} KiB after {requests} requests "
                                  f"(budget {budget} KiB)")
+
+
+class BusyMemory:
+    """At the full-worker barrier count shared pages proportionally across the tree."""
+
+    def __init__(self):
+        self.peak = 0
+        self.warm = None
+        self.growth = 0
+
+    def check(self, requests, pids):
+        total = 0
+        for pid in pids:
+            for line in Path(f"/proc/{pid}/smaps_rollup").read_bytes().splitlines():
+                if line.startswith(b"Pss:"):
+                    total += int(line.split()[1])
+                    break
+            else:
+                raise AssertionError(f"missing Pss for PID {pid}")
+        self.peak = max(self.peak, total)
+        if requests >= 1024:
+            if self.warm is None:
+                self.warm = total
+            self.growth = max(self.growth, total - self.warm)
+        if total > 128 * 1024 or self.growth > 16 * 1024:
+            raise AssertionError(f"after {requests} uploads: busy tree PSS {total} KiB, "
+                                 f"warm sample {self.warm} KiB")
+
+    def __str__(self):
+        extra = f"{self.growth} KiB" if self.warm is not None else "not sampled"
+        return f"max busy tree PSS {self.peak} KiB, post-warmup growth {extra}"
 
 
 @contextmanager
@@ -198,13 +248,16 @@ class Endurance(unittest.TestCase):
                           f"{self.baseline}), {children} children")
             time.sleep(.01)
 
-    def exercise(self, total):
+    def monitor(self):
         self.descriptors = Path(f"/proc/{self.process.pid}/fd")
         # The startup marker can be visible just before its file closes.
         self.baseline = min(self.resources()[0] for _ in range(2))
         self.memory = IdleMemory(self.process.pid)
         self.peak_children = 0
         self.peak_fds = self.baseline
+
+    def exercise(self, total):
+        self.monitor()
         connections = shared = 0
         with ThreadPoolExecutor(5) as pool:
             for start in range(0, total, 64):
@@ -228,6 +281,96 @@ class Endurance(unittest.TestCase):
               f"{self.baseline} idle FDs, sampled peaks {self.peak_fds} FDs / "
               f"{self.peak_children} workers, max idle RSS growth "
               f"{self.memory.peak_growth} KiB", flush=True)
+
+    def hold_http1(self, stack, prefix):
+        sock = stack.enter_context(socket.create_connection(self.address, timeout=8))
+        sock.sendall(b"POST /hold HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+                     b"Content-Length: %d\r\n\r\n" % (len(prefix) + 1) + prefix)
+        response = stack.enter_context(HTTPResponse(sock))
+        response.begin()
+        self.assertEqual((response.status, response.read(len(prefix))), (200, prefix))
+        return sock, response
+
+    def echo_http2(self, sock, expected, final=False):
+        bodies = {sid: bytearray() for sid in expected} if final else {}
+        pending = set(expected)
+        while pending:
+            kind, flags, sid, data = receive(sock)
+            if kind == 4:
+                if not flags & 1:
+                    sock.sendall(frame(4, 1))
+                continue
+            if kind == 8:
+                continue
+            self.assertIn(sid, pending)
+            if kind == 1:
+                self.assertNotIn(sid, bodies)
+                self.assertEqual(modern.h2_status(data), 200)
+                bodies[sid] = bytearray()
+            else:
+                self.assertEqual(kind, 0)
+                bodies[sid].extend(data)
+            self.assertLessEqual(len(bodies[sid]), len(expected[sid]))
+            if flags & 1 or (not final and len(bodies[sid]) == len(expected[sid])):
+                self.assertEqual(bool(flags & 1), final)
+                self.assertEqual(bodies[sid], expected[sid])
+                pending.remove(sid)
+
+    def interrupt(self, start):
+        with ExitStack() as stack:
+            h2 = stack.enter_context(socket.create_connection(self.address, timeout=8))
+            h2.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            h2.sendall(PREFACE + frame(4))
+            h1 = []
+            # Fill eight slots, cancel half, then fill them again before
+            # releasing a single surviving upload. Keep the same h2c socket.
+            for first, last in ((0, 4), (4, 6)):
+                prefixes = {}
+                for i in range(first, last):
+                    data = (start + i).to_bytes(4, "big") + bytes(range(256)) * 8
+                    h1.append(self.hold_http1(stack, b"1" + data))
+                    prefixes[1 + 2 * i] = b"2" + data
+                h2.sendall(b"".join(frame(1, 4, sid, request(b"POST", b"/hold", len(data) + 1))
+                                    + frame(0, 0, sid, data) for sid, data in prefixes.items()))
+                self.echo_http2(h2, prefixes)
+                # Five TCP sockets, eight report channels, four h2 stream channels.
+                self.assertEqual(self.sample(), (self.baseline + 5 + 8 + 4, 8))
+                self.busy.check(start + last * 2, {self.process.pid} | worker_pids(self.process.pid))
+                if first == 0:
+                    for sock, response in h1[:2]:
+                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                        response.close()
+                        sock.close()
+                    del h1[:2]
+                    h2.sendall(b"".join(frame(3, 0, sid, b"\0\0\0\x08") for sid in (1, 3)))
+            tails = {sid: bytes([sid]) for sid in (5, 7, 9, 11)}
+            h2.sendall(b"".join(frame(0, 1, sid, data) for sid, data in tails.items()))
+            self.echo_http2(h2, tails, final=True)
+            for i, (sock, response) in enumerate(h1):
+                tail = bytes([i])
+                sock.sendall(tail)
+                self.assertEqual(response.read(), tail)
+
+    def test_disconnect_and_recovery(self):
+        rounds = int(os.environ.get("VELA_HTTP_RECOVERY", "8"))
+        self.assertGreaterEqual(rounds, 2)
+        with tempfile.TemporaryDirectory() as name:
+            with listener(self, Path(name), PROGRAM, "stream") as (proc, port):
+                self.process = proc
+                self.address = "127.0.0.1", port
+                self.monitor()
+                self.busy = BusyMemory()
+                for i in range(rounds):
+                    self.interrupt(12 * i)
+                    self.idle(12 * (i + 1))
+                stats = json.loads(self.http1(b"/stats"))
+                self.assertEqual((stats["accepted"], stats["requests"]), (7 * rounds + 1, 12 * rounds + 1))
+                self.assertEqual((stats["timeouts"], stats["rejected"]), (0, 0))
+                self.assertEqual(stats["errors"], 2 * rounds)
+                self.idle(12 * rounds + 1)
+        print(f"{rounds} rounds, {rounds * 4} TCP and HTTP/2 resets, {rounds * 8} complete uploads, "
+              f"{self.baseline} idle FDs, max idle RSS growth {self.memory.peak_growth} KiB, "
+              f"{self.busy}", flush=True)
 
     def test_turnover_and_multiplexing(self):
         total = int(os.environ.get("VELA_HTTP_ENDURANCE", "512"))

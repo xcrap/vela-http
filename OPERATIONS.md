@@ -110,3 +110,20 @@ Run `python3 -B packages/vela-http/tests/operations.py` from the workspace
 to reproduce a worker exit, capacity reuse, a drain with a live upload,
 and conversion of a real metrics snapshot. The test control routes bind to
 loopback and exist only for the lifetime of the fixture.
+
+### Check cleanup under load
+
+Before rollout, run the [Linux endurance checks](VERIFICATION.md#resource-checks)
+with `VELA_HTTP_RECOVERY=128`. They deliberately interrupt live uploads
+on all three protocols. Confirm that surviving uploads finish and that new
+ones fill every released slot. A healthy response on one spare slot can
+hide a loss of capacity.
+
+After traffic subsides, compare the listener's open descriptors and worker
+count with their idle baselines. Include QUIC connection processes and
+their children. Inspect `/proc/PID/fd` and `/proc/PID/task/PID/children`
+on Linux. A steadily growing count across repeated load cycles warrants
+investigation before returning the instance to rotation. Compare memory
+at the same load and worker count after warmup. Sum `Pss` from each
+process's `smaps_rollup` to account for shared pages. Keep the fixture's
+memory limits separate from the service's deployment budget.

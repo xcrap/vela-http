@@ -3,6 +3,7 @@
 Run python3 -B packages/vela-http/tests/h3_endurance.py with aioquic and
 OpenSSL available. Set VELA_HTTP3_ENDURANCE to the POST count (default 256,
 minimum 8). Each connection handles up to 64 requests, four at a time.
+VELA_HTTP_RECOVERY controls the separate reset and peer-close test.
 """
 import json
 import os
@@ -72,7 +73,7 @@ class Endurance(unittest.TestCase):
                           f"(initially {baseline}), children {children}")
             time.sleep(.01)
 
-    def group(self, packets, quic, http, numbers, pid, baseline):
+    def group(self, packets, quic, http, numbers, pid, baseline, action=""):
         paths, bodies, replies = {}, {}, {}
         stats = not numbers
         for number in numbers or [None]:
@@ -92,10 +93,16 @@ class Endurance(unittest.TestCase):
         # barrier lets procfs observe all live workers without sampling races.
         sent = stats
         pending = set(paths)
+        cancelled = set()
         while pending:
             _, _, event, parts = next(packets)
             if isinstance(event, (StreamReset, StopSendingReceived)):
-                self.fail(f"stream failed: {event}")
+                self.assertIn(event.stream_id, cancelled, f"stream failed: {event}")
+                if isinstance(event, StreamReset):
+                    self.assertEqual(event.error_code, 0x10c)
+                    pending.remove(event.stream_id)
+                # aioquic can also surface this reset as an H3 event.
+                continue
             for part in parts:
                 sid = part.stream_id
                 self.assertIn(sid, pending)
@@ -111,6 +118,7 @@ class Endurance(unittest.TestCase):
                     replies[sid].extend(part.data)
                 if part.stream_ended:
                     self.assertTrue(sent)
+                    self.assertNotIn(sid, cancelled, "expected RESET_STREAM, got a clean end")
                     pending.remove(sid)
             if not sent and len(replies) == len(paths):
                 workers = endurance.worker_pids(pid)
@@ -119,7 +127,19 @@ class Endurance(unittest.TestCase):
                 self.assertEqual(descriptors(pid), baseline + 2 * len(paths))
                 self.assertEqual(descriptors(self.process.pid), self.baseline + 2)
                 self.peak = max(self.peak, len(workers))
+                if action:
+                    self.busy.check(numbers.stop, workers | {pid, self.process.pid})
+                if action == "close":
+                    # The caller sends CONNECTION_CLOSE with all four handlers
+                    # still blocked. Check these PIDs even after their parent exits.
+                    return workers
+                if action == "reset":
+                    cancelled.update(list(paths)[:2])
                 for sid in reversed(paths):
+                    if sid in cancelled:
+                        quic.stop_stream(sid, 0x10c)
+                        quic.reset_stream(sid, 0x10c)
+                        continue
                     http.send_data(sid, bodies[sid], end_stream=False)
                     http.send_headers(sid, [(b"x-end", paths[sid])], end_stream=True)
                 sent = True
@@ -131,9 +151,11 @@ class Endurance(unittest.TestCase):
             self.assertEqual((counts["errors"], counts["timeouts"], counts["rejected"]), (0, 0, 0))
         else:
             for sid, path in paths.items():
-                self.assertEqual(replies[sid], bodies[sid] + path)
+                if sid not in cancelled:
+                    self.assertEqual(replies[sid], bodies[sid] + path)
 
-    def connection(self, start, stop):
+    def connection(self, start, stop, recovery=False):
+        closing = set()
         with socket.socket(type=socket.SOCK_DGRAM) as udp:
             udp.bind((modern.LOCAL, 0))
             packets = peer.packets(udp, self, True)
@@ -155,7 +177,11 @@ class Endurance(unittest.TestCase):
                 self.group(packets, quic, http, (), pid, baseline)
             for first in range(start, stop, 4):
                 last = min(first + 4, stop)
-                self.group(packets, quic, http, range(first, last), pid, baseline)
+                action = ("reset", "complete", "close")[(first - start) // 4] if recovery else ""
+                workers = self.group(packets, quic, http, range(first, last), pid, baseline, action)
+                if action == "close":
+                    closing = workers
+                    break
                 peer.flush(udp, quic)
                 self.idle(pid, baseline, 4, last)
                 memory.check(last - start)
@@ -163,11 +189,13 @@ class Endurance(unittest.TestCase):
             quic.close(error_code=0x100)
             peer.flush(udp, quic)
         self.idle(self.process.pid, self.baseline, 1, stop)
+        for worker in closing:
+            self.assertFalse(Path(f"/proc/{worker}").exists(), f"orphaned HTTP/3 handler {worker}")
         self.memory.check(stop)
 
-    def test_duplex_and_turnover(self):
-        self.total = int(os.environ.get("VELA_HTTP3_ENDURANCE", "256"))
-        self.assertGreaterEqual(self.total, 8)
+    def exercise(self, total, recovery=False):
+        batch = 12 if recovery else 64
+        self.total = total
         with tempfile.TemporaryDirectory() as name:
             folder = Path(name)
             modern.certificates(next(modern.tools("openssl")), folder)
@@ -177,17 +205,38 @@ class Endurance(unittest.TestCase):
                 self.assertFalse(endurance.worker_pids(self.process.pid))
                 self.baseline = descriptors(self.process.pid)
                 self.memory = endurance.IdleMemory(self.process.pid)
+                self.busy = endurance.BusyMemory()
                 self.peer_growth = 0
                 self.peak = 0
                 connections = 0
-                for start in range(0, self.total, 64):
-                    self.connection(start, min(start + 64, self.total))
+                for start in range(0, total, batch):
+                    self.connection(start, min(start + batch, total), recovery)
                     connections += 1
+                if recovery:
+                    # A clean final connection must recover every permit held
+                    # at the time of the last CONNECTION_CLOSE.
+                    self.connection(total, total + 4)
+                    self.total += 4
                 self.connection(self.total, self.total)
                 self.assertEqual(self.peak, 4)
+        if recovery:
+            print(f"{connections} rounds, {2 * connections} stream resets, "
+                  f"{4 * connections} uploads interrupted by peer close, "
+                  f"{6 * connections + 4} complete uploads, {self.busy}", flush=True)
+            connections += 1
         print(f"{self.total} HTTP/3 POSTs, {connections} load connections, {self.baseline} idle FDs, "
               f"peak {self.peak} concurrent handlers, max idle RSS growth "
               f"{self.memory.peak_growth} KiB listener / {self.peer_growth} KiB peer", flush=True)
+
+    def test_duplex_and_turnover(self):
+        total = int(os.environ.get("VELA_HTTP3_ENDURANCE", "256"))
+        self.assertGreaterEqual(total, 8)
+        self.exercise(total)
+
+    def test_disconnect_and_recovery(self):
+        rounds = int(os.environ.get("VELA_HTTP_RECOVERY", "8"))
+        self.assertGreaterEqual(rounds, 2)
+        self.exercise(rounds * 12, recovery=True)
 
 
 if __name__ == "__main__":
