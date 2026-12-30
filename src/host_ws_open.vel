@@ -330,6 +330,9 @@ fn wsAcceptNative(request: string, timeout: u64, protocols: string, deflate: boo
     supported = textBytes(protocols)?
     empty = heap(0)
     out = heap(130)
+    if slotGet(req, 46) == 1 {
+        return hOpenExtended(req, timeout, fields, supported, deflate)
+    }
     out[0] = 3
     out[1] = 0
     if deflate { out[1] = 1 }
@@ -362,4 +365,185 @@ fn wsAcceptNative(request: string, timeout: u64, protocols: string, deflate: boo
         return failure(done.error)
     }
     return success("W" + text(id))
+}
+
+// Extended CONNECT has no HTTP/1 upgrade fields or nonce exchange.
+// The only negotiated response fields are the selected protocol/extension.
+fn hExtendedFields(protocols: string, compress: bool, extra: string, clientSide: bool) -> string {
+    fields = ""
+    if clientSide { fields = "sec-websocket-version: 13\r\n" }
+    if protocols != "" { fields = fields + "sec-websocket-protocol: " + protocols + "\r\n" }
+    if compress {
+        fields = fields + "sec-websocket-extensions: permessage-deflate; server_no_context_takeover; client_no_context_takeover\r\n"
+    }
+    return fields + extra
+}
+
+fn hOpenExtended(req: u64, timeout: u64, fields: u8[], supported: u8[], deflate: bool) -> Result {
+    empty = heap(0)
+    out = heap(130)
+    rc = wsHandshakeFields(fields, supported, empty, 5, deflate, mut out)
+    if rc == 1 { return failure("invalid WebSocket protocols") }
+    if rc == 2 { return failure("no matching WebSocket protocol") }
+    if rc != 4 || slotGet(req, 9) != 0 { return failure("invalid WebSocket CONNECT request") }
+    chosen = hOpenChosen(out, "invalid WebSocket protocol")?
+    reply = textBytes(hExtendedFields(chosen, out[1] != 0, "", false))?
+    id = hOpenSlot(0, timeout)
+    if id == 0 { return failure("WebSocket limit reached") }
+    opened = success("")
+    if hhStream(req) { opened = hhWebSocket(req, reply) }
+    else { opened = hostH3WebSocket(req, reply) }
+    if !opened.ok {
+        slotFree(id)
+        return failure(opened.error)
+    }
+    slotPut(id, 0, chosen)
+    slotSet(id, 3, out[1])
+    // This is the worker end of a single stream. No ownership of the
+    // supervisor's network descriptor passes to the WebSocket handle.
+    slotSet(id, 0, slotGet(req, 0))
+    return success("W" + text(id))
+}
+
+// The client dedicates one connection to this tunnel. A bounded socket
+// pair gives the ordinary WebSocket parser the same interface as TCP.
+// The first record carries the negotiated protocol and compression flag.
+// Send it only after the peer advertised CONNECT and accepted our offer.
+fn hExtendedReady(local: u64, fields: u8[], used: u64, offered: u8[], deflate: bool, deadline: u64) -> bool {
+    reply = h2client.responseWithin(fields, used, 0, false)
+    if reply.status < 200 || reply.status >= 300 || reply.declared != ~0 { return false }
+    lines = hcFlatten(fields, used)
+    if !lines.ok { return false }
+    raw = textBytes(lines.value)
+    if !raw.ok { return false }
+    selected = bytes(130)
+    empty = heap(0)
+    if wsHandshakeFields(raw.value, offered, empty, 6, deflate, mut selected) != 4 { return false }
+    return sock.send(local, selected, 0, selected.len, client.remaining(deadline)) == selected.len
+}
+
+fn hExtendedQuic(local: u64, origin: HostURL, request: u8[], offered: u8[], deflate: bool,
+    deadline: u64, timeout: u64) -> bool {
+    trust = hostTrust()
+    if !trust.ok { return false }
+    io = array(4608)
+    ids = bytes(60)
+    if !quic.init(mut io, mut ids, false) { return false }
+    io[2] = deadline
+    io[27] = 262144
+    io[29] = 1050
+    if timeout > 10000 { io[4354] = timeout }
+    state = heap(131072)
+    key = bytes(44)
+    packet = heap(23000)
+    connected = hcUDP(origin, deadline, mut io)
+    ok = false
+    if connected.ok {
+        fd = connected.value
+        if quic.clientHandshake(fd, mut io, mut ids, mut packet, mut state, origin.host, trust.value) == 0 &&
+            quic.keys(state, io, ids, 2, true, mut key) && quic.sendControls(fd, mut io, ids, key) {
+            ok = hqWebSocketClient(fd, local, mut io, mut ids, state, key, mut packet, request, offered, deflate, timeout)
+            if ok {
+                goodbye = [29, 65, 0, 0]
+                quic.transmit(fd, mut io, ids, 2, key, goodbye, 4)
+            }
+        }
+        quic.releasePath(mut io)
+        sock.close(fd)
+    }
+    quic.forget(mut io)
+    tls.wipe(mut state)
+    for i in 0..key.len { key[i] = 0 }
+    return ok
+}
+
+fn hExtendedRun(local: u64, origin: HostURL, request: u8[], offered: u8[], deflate: bool,
+    h3: bool, deadline: u64, timeout: u64) -> bool {
+    if h3 { return hExtendedQuic(local, origin, request, offered, deflate, deadline, timeout) }
+    near = array(2)
+    opened = hcDial(origin, "", false, 0, "h2", timeout, deadline, mut near)
+    if !opened.ok { return false }
+    ch = opened.value
+    ok = hhWebSocketClient(ch.fd, local, request, offered, deflate, deadline, timeout)
+    until = 0
+    if ok { until = sock.now() + 300 }
+    hcClose(ch, near[0], true, until)
+    return ok
+}
+
+fn hExtendedStart(id: u64, origin: HostURL, request: u8[], offered: u8[], deflate: bool,
+    h3: bool, timeout: u64) -> Result {
+    pair = tlsio.watch()
+    if pair.near == ~0 { return failure("cannot create WebSocket transport") }
+    slotSet(id, 0, pair.near)
+    guard = tlsio.watch()
+    if guard.near == ~0 {
+        sock.close(pair.far)
+        return failure("cannot watch WebSocket transport")
+    }
+    deadline = sock.now() + timeout
+    parent = linuxsys.osPid()
+    pid = linuxsys.osFork()
+    if pid == 0 {
+        sock.close(pair.near)
+        sock.close(guard.near)
+        if linuxsys.osParentSignal(1, 9, 0, 0, 0) != 0 || linuxsys.osParent() != parent { sock.quit(1) }
+        tls12.isolateFor(pair.far, guard.far, ~0, ~0)
+        ok = hExtendedRun(pair.far, origin, request, offered, deflate, h3, deadline, timeout)
+        sock.close(pair.far)
+        if ok { sock.quit(0) }
+        sock.quit(1)
+        return failure("WebSocket transport did not exit")
+    }
+    sock.close(pair.far)
+    sock.close(guard.far)
+    if pid > 2147483647 {
+        sock.close(guard.near)
+        return failure("cannot start WebSocket transport")
+    }
+    slotSet(id, 4, pid)
+    slotSet(id, 12, guard.near + 1)
+    result = bytes(130)
+    if !h2.exact(pair.near, mut result, result.len, deadline) {
+        return failure("WebSocket extended CONNECT failed or timed out")
+    }
+    chosen = hOpenChosen(result, "invalid WebSocket protocol")?
+    slotPut(id, 0, chosen)
+    slotSet(id, 3, result[1])
+    return success("W" + text(id))
+}
+
+fn hExtendedDial(url: string, options: WsOptions, h3: bool) -> Result {
+    start = 7
+    if clientNamed(url, 0, 8, "https://") { start = 8 }
+    if !hOpenAuthority(url, start) { return failure("invalid WebSocket URL") }
+    origin = hostURL(url)?
+    if origin.port == 0 || !hOpenHost(origin.host) || !hOpenPath(origin.target) { return failure("invalid WebSocket URL") }
+    if h3 && !origin.secure { return failure("HTTP/3 WebSockets require wss://") }
+    if options.headers.len >= 16384 || options.protocols.len >= 8192 { return failure("WebSocket fields too large") }
+    extra = textBytes(options.headers)?
+    offered = textBytes(options.protocols)?
+    empty = heap(0)
+    scratch = heap(2048)
+    flags = bytes(2)
+    if wsReadFields(extra, empty, 0, false, mut scratch, mut flags) != 0 {
+        return failure("invalid or reserved WebSocket request header")
+    }
+    if offered.len != 0 && wsProtocols(offered, 0, offered.len, mut scratch, 0) > 16 {
+        return failure("invalid WebSocket protocols")
+    }
+    fields = hExtendedFields(options.protocols, options.deflate, options.headers, true)
+    flat = heap(8192)
+    used = hcRequestBlock(origin, "CONNECT", fields, 0, true, mut flat)?
+    encoded = heap(16384)
+    n = 0
+    if h3 { n = quic.message(flat, used, empty, 0, mut encoded) }
+    else { n = hpack.encode(flat, used, mut encoded) }
+    if n == 0 { return failure("cannot encode WebSocket CONNECT") }
+    request = snapshot(encoded, 0, n)?
+    id = hOpenSlot(1, options.timeoutMs)
+    if id == 0 { return failure("WebSocket limit reached") }
+    result = hExtendedStart(id, origin, request, offered, options.deflate, h3, options.timeoutMs)
+    if !result.ok { hOpenRelease(id) }
+    return result
 }

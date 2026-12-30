@@ -83,6 +83,18 @@ fn hhChunk(id: u64, data: u8[], done: bool) -> Result {
     return success("")
 }
 
+fn hhWebSocket(id: u64, fields: u8[]) -> Result {
+    block = bytes(16384)
+    size = hhEncode(200, fields, 0, false, mut block)
+    if size == 0 { return failure("WebSocket response headers too large") }
+    // Flag 64 is private to the worker pair. The supervisor strips it.
+    if !hhPut(id, h2.Frame(1, 68, slotGet(id, 16), size), block, 0) { return hsDone(id, false) }
+    hsResume(id)
+    slotSet(id, 9, 1)
+    slotSet(id, 2, 0)
+    return success("")
+}
+
 fn hhStatus(conn: u64, number: u64, status: u64) -> bool {
     fields = bytes(16)
     n = h2.decimalField(mut fields, 0, ":status", status)
@@ -184,6 +196,11 @@ fn hhQueue(id: u64, data: u8[], start: u64, n: u64) -> bool {
     return slotAppend(id, 11, small, 0, small.len)
 }
 
+fn hhWaiting(id: u64) -> bool {
+    queued = slotBlob(id, 11)
+    return queued.len != 0
+}
+
 fn hhFlush(id: u64) -> bool {
     fd = slotGet(id, 17)
     if fd == sock.error() { fd = slotGet(id, 0) }
@@ -205,6 +222,12 @@ fn hhFlush(id: u64) -> bool {
         slotPut(id, 1, "")
         if data.len == 0 { hhReceiveCredit(id) }
     }
+    // Delay EOF until every previously accepted DATA byte has reached
+    // the worker. Only the read half of its socket is finished.
+    if slotGet(id, 46) != 0 && slotGet(id, 12) == 6 && slotGet(id, 45) == 0 {
+        linuxsys.osShutdown(fd, 1)
+        slotSet(id, 45, 1)
+    }
     return true
 }
 
@@ -218,6 +241,24 @@ fn hhInput(id: u64, data: u8[], first: u64, n: u64, consumed: u64, done: bool) -
     if slotGet(id, 12) == 6 || consumed > slotGet(id, 22) { return 400 }
     if slotGet(id, 2) == 7 {
         if done { slotSet(id, 12, 6) }
+        return 0
+    }
+    if slotGet(id, 46) != 0 {
+        // WebSocket frames can span arbitrary DATA boundaries. Never pass
+        // the HTTP body or trailer record prefixes to their frame parser.
+        slotSet(id, 22, slotGet(id, 22) - consumed)
+        if n != 0 && !hhQueue(id, data, first, n) { return 503 }
+        if done { slotSet(id, 12, 6) }
+        if slotGet(id, 2) == 4 {
+            s = slotGet(id, 1)
+            if slotGet(s, 25) != 0 || hqLoad(s) >= slotGet(s, 30) { return 503 }
+            slotSet(id, 2, 1)
+            hsCount(s, 12)
+            hsCount(s, 13)
+        }
+        if !hhFlush(id) { hhDiscard(id) }
+        if n == 0 && !done && slotGet(id, 2) == 2 && !hhWaiting(id) { hhReceiveCredit(id) }
+        if done && slotGet(id, 2) == 2 && slotGet(id, 23) != 0 { hhDetachWorker(id) }
         return 0
     }
     state = array(6)
@@ -277,10 +318,30 @@ fn hhPump(id: u64) -> bool {
     conn = slotGet(id, 15)
     number = slotGet(id, 16)
     data = slotBlob(id, 10)
+    payload = bytes(16384)
+    if data.len == 0 && slotGet(id, 46) == 2 {
+        // The private socket changes to raw octets after the accepted
+        // HEADERS. Use the same stream and connection windows as any reply.
+        got = sock.kRead(slotGet(id, 0), mut payload, 0, payload.len)
+        if got == sock.error() - 1 { return true }
+        if got > payload.len { return false }
+        if got == 0 {
+            slotSet(id, 23, 1)
+            return hhSend(conn, h2.Frame(0, 1, number, 0), payload, 0)
+        }
+        chunk = snapshot(payload, 0, got)
+        if !chunk.ok { return false }
+        data = chunk.value
+        slotSet(id, 30, 0)
+    }
     if data.len == 0 {
-        payload = bytes(16384)
         frame = h2.receiveUntil(slotGet(id, 0), mut payload, sock.now() + 1000)
         if frame.kind > 1 || frame.id != number { return false }
+        if slotGet(id, 46) == 1 && frame.kind == 1 && frame.flags == 68 {
+            // The private switch marker never reaches the network.
+            slotSet(id, 46, 2)
+            frame.flags = 4
+        }
         if frame.kind == 1 || frame.size == 0 {
             if !hhSend(conn, frame, payload, 0) { return false }
             hhEarn(conn, 0)
@@ -345,7 +406,9 @@ fn hhEvents(id: u64) -> u64 {
     incoming = slotBlob(id, 11)
     outgoing = slotBlob(id, 10)
     events = 0
-    if incoming.len > 0 { events = 4 }
+    // A peer can end its stream before the worker gets a socket.
+    if incoming.len > 0 || (slotGet(id, 46) != 0 && slotGet(id, 12) == 6 &&
+        slotGet(id, 45) == 0) { events = 4 }
     if outgoing.len == 0 && hhSent(slotGet(id, 15)) { events = events + 1 }
     return events
 }
@@ -465,7 +528,7 @@ fn hhPoll(id: u64, now: u64) -> u64 {
     if slotGet(id, 23) != 0 { return never }
     until = never + now
     if mode == 4 { until = slotGet(id, 3) }
-    if mode == 2 && slotGet(id, 12) != 6 { until = slotGet(id, 24) }
+    if mode == 2 && slotGet(id, 12) != 6 && slotGet(id, 46) != 2 { until = slotGet(id, 24) }
     if until <= now {
         hhCancel(id, 408)
         return 0
@@ -487,4 +550,147 @@ fn hhPoll(id: u64, now: u64) -> u64 {
         if stalled < until { until = stalled }
     }
     return until - now
+}
+
+// Dedicated RFC 8441 client. Flow words hold ENABLE_CONNECT_PROTOCOL,
+// initial stream credit, remaining stream/connection send credit, opening
+// phase (0 waiting, 1 CONNECT sent, 2 accepted), unreturned receive credit,
+// first SETTINGS received, MAX_CONCURRENT_STREAMS and peer END_STREAM.
+fn hhClientSettings(fd: u64, frame: h2.Frame, data: u8[], mut flow: u64[], until: u64) -> bool {
+    if frame.id != 0 || frame.size % 6 != 0 { return false }
+    if (frame.flags & 1) != 0 { return frame.size == 0 && flow[6] != 0 }
+    next = h2.settings(data, frame.size, flow[1])
+    if next > 2147483647 { return false }
+    adjusted = flow[2] + next - flow[1]
+    // Reducing INITIAL_WINDOW_SIZE can temporarily make stream credit negative.
+    if adjusted > 2147483647 && adjusted < 0 - 2147483647 { return false }
+    flow[1] = next
+    flow[2] = adjusted
+    flow[6] = 1
+    for i in 0..frame.size / 6 {
+        kind = data[6 * i] * 256 + data[6 * i + 1]
+        value = h2.word(data, 6 * i + 2)
+        if kind == 8 {
+            if flow[0] == 1 && value == 0 { return false }
+            flow[0] = value
+        }
+        if kind == 3 { flow[7] = value }
+    }
+    return h2.sendUntil(fd, h2.Frame(4, 1, 0, 0), data, 0, until)
+}
+
+fn hhClientReceive(fd: u64, local: u64, mut flow: u64[], mut data: u8[], offered: u8[],
+    deflate: bool, until: u64) -> bool {
+    frame = h2.receiveUntil(fd, mut data, until)
+    if frame.kind > 255 || (flow[6] == 0 && frame.kind != 4) { return false }
+    if frame.kind == 4 { return hhClientSettings(fd, frame, data, mut flow, until) }
+    if frame.kind == 6 {
+        if frame.id != 0 || frame.size != 8 { return false }
+        return (frame.flags & 1) != 0 || h2.sendUntil(fd, h2.Frame(6, 1, 0, 8), data, 0, until)
+    }
+    if frame.kind == 8 {
+        if frame.size != 4 || frame.id > 1 || (frame.id == 1 && flow[4] == 0) { return false }
+        index = 3 - frame.id
+        credit = h2.word(data, 0) & 2147483647
+        next = flow[index] + credit
+        if credit == 0 || (next > 2147483647 && next < 0 - 2147483647) { return false }
+        flow[index] = next
+        return true
+    }
+    if frame.kind == 7 {
+        return frame.id == 0 && frame.size >= 8 && flow[4] != 0 &&
+            (h2.word(data, 0) & 2147483647) >= 1 && h2.word(data, 4) == 0
+    }
+    if frame.kind > 9 { return true }
+    if frame.kind == 2 { return frame.id != 0 && frame.size == 5 && (h2.word(data, 0) & 2147483647) != frame.id }
+    if frame.id != 1 || flow[4] == 0 || flow[8] != 0 { return false }
+    if frame.kind == 1 {
+        if flow[4] != 1 || (frame.flags & 1) != 0 { return false }
+        fields = heap(8192)
+        size = h2.headersUntil(fd, frame, mut data, mut fields, until)
+        if size <= 16 { return false }
+        head = h2client.responseWithin(fields, size - 16, 0, false)
+        if head.status >= 100 && head.status < 200 { return true }
+        if !hExtendedReady(local, fields, size - 16, offered, deflate, until) { return false }
+        flow[4] = 2
+        return true
+    }
+    if frame.kind != 0 || flow[4] != 2 || frame.size > 65535 - flow[5] { return false }
+    start = 0
+    n = frame.size
+    if (frame.flags & 8) != 0 {
+        if n == 0 || data[0] >= n { return false }
+        start = 1
+        n = n - data[0] - 1
+    }
+    if n != 0 && sock.send(local, data, start, n, client.remaining(until)) != n { return false }
+    flow[5] = flow[5] + frame.size
+    if (frame.flags & 1) != 0 {
+        flow[8] = 1
+        linuxsys.osShutdown(local, 1)
+    } else if flow[5] >= 32768 {
+        if !h2client.grant(fd, until, 1, flow[5], flow[5]) { return false }
+        flow[5] = 0
+    }
+    return true
+}
+
+fn hhWebSocketClient(fd: u64, local: u64, request: u8[], offered: u8[], deflate: bool,
+    deadline: u64, timeout: u64) -> bool {
+    preface = hcH2Preface(fd, deadline)
+    if !preface.ok { return false }
+    flow = array(9)
+    flow[1] = 65535
+    flow[2] = 65535
+    flow[3] = 65535
+    flow[7] = 1
+    data = heap(16384)
+    while flow[4] != 2 {
+        if !hhClientReceive(fd, local, mut flow, mut data, offered, deflate, deadline) { return false }
+        if flow[4] == 0 && flow[0] == 1 && flow[7] > 0 {
+            if !h2.sendUntil(fd, h2.Frame(1, 4, 1, request.len), request, 0, deadline) { return false }
+            flow[4] = 1
+        }
+    }
+    // With no send credit, probe at most one byte. This also observes
+    // local EOF, which is allowed to send an empty END_STREAM at zero credit.
+    pending = bytes(1)
+    blocked = 0
+    while true {
+        credit = flow[2]
+        if credit > 2147483647 { credit = 0 }
+        if credit > flow[3] { credit = flow[3] }
+        if credit > data.len { credit = data.len }
+        ready = 0
+        if blocked == 0 { ready = hcEither(fd, local, 1000) }
+        else if credit != 0 {
+            if !h2.sendUntil(fd, h2.Frame(0, 0, 1, 1), pending, 0, blocked) { return false }
+            flow[2] = flow[2] - 1
+            flow[3] = flow[3] - 1
+            blocked = 0
+        } else {
+            wait = client.remaining(blocked)
+            if wait == 0 { return false }
+            if sock.kWait(fd, 0, wait) == 1 { ready = 1 }
+        }
+        if (ready & 2) != 0 {
+            limit = credit
+            if limit == 0 { limit = 1 }
+            n = sock.kRead(local, mut data, 0, limit)
+            if n == 0 { return h2.sendUntil(fd, h2.Frame(0, 1, 1, 0), data, 0, sock.now() + timeout) }
+            if credit == 0 && n == 1 {
+                pending[0] = data[0]
+                blocked = sock.now() + timeout
+            } else if n != sock.error() - 1 {
+                if n > credit || !h2.sendUntil(fd, h2.Frame(0, 0, 1, n), data, 0, sock.now() + timeout) {
+                    return false
+                }
+                flow[2] = flow[2] - n
+                flow[3] = flow[3] - n
+            }
+        }
+        if (ready & 1) != 0 && !hhClientReceive(fd, local, mut flow, mut data, offered, deflate,
+            sock.now() + timeout) { return false }
+    }
+    return false
 }

@@ -160,8 +160,9 @@ optional Retry and single-use 0-RTT tickets.
   keep-alive, chunked requests, trailers and streaming responses.
 - [Content and logs](CONTENT.md) covers static files, ranges, caching,
   gzip, Brotli, Zstandard, server-sent events and JSON access logs.
-- [WebSockets](WEBSOCKET.md) covers upgrades, subprotocols, compression,
-  binary frames, polling, queued writes and long-lived socket handoff.
+- [WebSockets](WEBSOCKET.md) covers HTTP/1.1 Upgrade, extended CONNECT
+  over HTTP/2 and HTTP/3, subprotocols, compression, binary frames,
+  polling, queued writes and HTTP/1.1 socket handoff.
 
 ## Try it locally
 
@@ -443,6 +444,8 @@ Request bodies and transfer encoding are unsupported.
   the package and explains how to verify the source count.
 - [Operating Vela HTTP](OPERATIONS.md) covers monitoring, the Vela metrics
   converter, worker recovery, certificate rotation and graceful shutdown.
+- [HTTP/1.1 performance](PERFORMANCE.md) reports throughput, latency,
+  CPU time and peak memory with reproducible loopback benchmarks.
 - [Protocol verification](VERIFICATION.md) lists reproducible checks, test
   peers, native hardware jobs and the limits of the current review.
 
@@ -454,7 +457,12 @@ with HTTP/2 and HTTP/3 support as test peers. Use Python with TLS 1.3 support.
 for suite in http client client_ops transfer server direct_ops content websocket ws_ops modern concurrent_ops interop host_client host_server https_proxy certificate_paths p384_sign cert_fetch ocsp early_data tls_resumption session_reuse h1_increment h2_increment h3_increment; do
     python3 "packages/vela-http/tests/$suite.py" || exit 1
 done
+if python3 -c "import h2" 2>/dev/null; then
+    python3 packages/vela-http/tests/h2_websocket.py || exit 1
+    python3 packages/vela-http/tests/ws_extended.py || exit 1
+fi
 if python3 -c "import aioquic" 2>/dev/null; then
+    python3 packages/vela-http/tests/h3_websocket.py || exit 1
     python3 packages/vela-http/tests/h3_reuse.py || exit 1
     python3 packages/vela-http/tests/h3_trailers.py || exit 1
     python3 packages/vela-http/tests/quic_limits.py || exit 1

@@ -7,6 +7,11 @@ fn hcPseudo(mut out: u8[], start: u64, name: string, value: string) -> u64 {
 }
 
 fn hcBlock(origin: HostURL, method: string, fields: string, count: u64, mut out: u8[]) -> Result<u64> {
+    return hcRequestBlock(origin, method, fields, count, false, mut out)
+}
+
+fn hcRequestBlock(origin: HostURL, method: string, fields: string, count: u64,
+    websocket: bool, mut out: u8[]) -> Result<u64> {
     invalid = "invalid or excessive HTTP field section"
     scheme = "http"
     if origin.secure { scheme = "https" }
@@ -18,6 +23,10 @@ fn hcBlock(origin: HostURL, method: string, fields: string, count: u64, mut out:
     if n == 0 { return failure(invalid) }
     n = hcPseudo(mut out, n, ":path", origin.target)
     if n == 0 { return failure(invalid) }
+    if websocket {
+        n = hcPseudo(mut out, n, ":protocol", "websocket")
+        if n == 0 { return failure(invalid) }
+    }
     wire = textBytes(fields)?
     start = 0
     while start < wire.len {
@@ -34,7 +43,7 @@ fn hcBlock(origin: HostURL, method: string, fields: string, count: u64, mut out:
     if count > 0 || method == "POST" || method == "PUT" || method == "PATCH" {
         n = h2.decimalField(mut out, n, "content-length", count)
     }
-    checked = h2.requestWithin(out, n, scheme, 1_073_741_824)
+    checked = h2.requestProfile(out, n, scheme, 1_073_741_824, websocket)
     if checked.methodLen == 0 { return failure(invalid) }
     return success(n)
 }

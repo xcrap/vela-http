@@ -1,8 +1,8 @@
 # WebSockets
 
 `import http` supports [RFC 6455](https://www.rfc-editor.org/rfc/rfc6455.html)
-version 13 on an HTTP/1.1 connection. A socket ID is an opaque string.
-Copying it refers to the same connection. Operations return a text `Result`
+version 13 over HTTP/1.1, HTTP/2 and HTTP/3. A socket ID is an opaque
+string. Copying it refers to the same WebSocket. Operations return a text `Result`
 except for `wsReadBlob`, which returns `Result<Blob>`.
 
 ## Connect and send
@@ -70,15 +70,61 @@ fn main() {
 The example is for a non-browser client that sends no Origin header. It
 provides no authentication. Supply `ws://127.0.0.1:8080/echo` to the client above.
 
-An upgrade requires an HTTP/1.1 GET with the correct handshake fields and
+An HTTP/1.1 upgrade requires a GET with the correct handshake fields and
 no body. The upgrade retains any bytes already read after the HTTP headers.
 If handshake validation fails, the request remains available for an HTTP
 error response. Closing a direct listener leaves upgraded sockets open.
 
 For WSS use [`http.listenTls`](CONCURRENT.md) and upgrade in the
 handler. Complete the exchange before returning or use [handoff](#hand-off-a-long-lived-connection)
-to keep the socket open independently of the HTTP worker. HTTP/2 and HTTP/3
-extended CONNECT are unsupported.
+to keep an HTTP/1.1 socket open independently of the HTTP worker.
+
+## Extended CONNECT over HTTP/2 and HTTP/3
+
+`http.wsConnect` and `http.wsDial` use HTTP/1.1. Select the transport
+explicitly with `http.wsDialVersion(url, options, version)`. A failed
+dial returns an error without retrying on another HTTP version.
+
+| Version | URL | Negotiation |
+| --- | --- | --- |
+| `"HTTP/1.1"` | `ws://` or `wss://` | GET with Upgrade, same as `wsDial` |
+| `"HTTP/2"` | `ws://` or `wss://` | Cleartext prior knowledge or TLS with ALPN `h2`, then [RFC 8441](https://www.rfc-editor.org/rfc/rfc8441.html) |
+| `"HTTP/3"` | `wss://` | QUIC with TLS 1.3, then [RFC 9220](https://www.rfc-editor.org/rfc/rfc9220.html) |
+
+```vela
+import http
+
+fn main() {
+    options = http.wsOptions()
+    options.protocols = "chat"
+    socket = http.wsDialVersion(arg(1), options, "HTTP/3")?
+    http.wsSend(socket, "hello")?
+    print(http.wsRead(socket)?)
+    http.wsClose(socket, 1000, "done")?
+}
+```
+
+Each extended dial uses a dedicated connection and a relay process. It
+waits for `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1` on that connection.
+The client sends `:protocol = websocket` and WebSocket version 13, then
+waits for a successful 2xx response. CONNECT never uses QUIC early data.
+The HTTP/1.1 Upgrade, Connection, key and accept fields are forbidden.
+Allow room for the pseudo-headers in the 8 KiB field section budget.
+
+On a [concurrent listener](CONCURRENT.md), the handler sees method
+`CONNECT` and the requested path. Check the route, Origin and credentials
+before calling `http.wsUpgrade`, `http.wsAccept` or `http.wsHandshake`.
+Use an ordinary HTTP error response to refuse the request. Only the
+WebSocket handshake can send a successful CONNECT response. Do not read
+an HTTP body. DATA frames carry the WebSocket byte stream, with the same
+masking, compression, queue and message limits as HTTP/1.1.
+
+An open tunnel occupies one worker and one stream. Other streams can
+serve HTTP requests on the same connection while workers are available.
+Finish the exchange before returning from the handler. `http.wsHandoff`
+requires HTTP/1.1. HTTP/3 bounds the incoming stream at 2 GiB and uses
+a sliding receive window. Its client idle timer is the greater of 30 seconds
+and `timeoutMs`. The peer and server can enforce shorter idle limits.
 
 ## Negotiate a protocol and compression
 
@@ -181,7 +227,7 @@ fn echoOne() -> Result {
 
 ## Hand off a long-lived connection
 
-After an upgrade inside [`http.run`](CONCURRENT.md), `http.wsHandoff(id, message)`
+After an HTTP/1.1 upgrade inside [`http.run`](CONCURRENT.md), `http.wsHandoff(id, message)`
 starts a separate callback process for that socket. Return from the HTTP
 handler to free its worker slot. A successful handoff invalidates
 the original ID. A failed handoff leaves the socket with the worker.
@@ -255,11 +301,15 @@ base64 encoding. Compression runs synchronously. Inbound text containing NUL
 is unsupported. Send arbitrary bytes as binary. There is no automatic
 reconnect. Outside handoff, the caller drives all socket progress.
 
-Run both loopback suites from the repository root. TLS checks generate
+Run the loopback suites from the workspace root with Python, h2 and
+aioquic installed. TLS checks generate
 temporary certificates with OpenSSL. The WebSocket client, server,
 compression and TLS code are part of the Vela HTTP package.
 
 ```sh
 python3 packages/vela-http/tests/websocket.py
 python3 packages/vela-http/tests/ws_ops.py
+python3 packages/vela-http/tests/h2_websocket.py
+python3 packages/vela-http/tests/h3_websocket.py
+python3 packages/vela-http/tests/ws_extended.py
 ```

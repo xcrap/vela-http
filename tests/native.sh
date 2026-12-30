@@ -34,11 +34,15 @@ run client_ops ClientOps.test_tls_identity
 run concurrent_ops ServerOps.test_streaming_keepalive_and_asset_head ServerOps.test_streaming_http2_before_eof
 run tls_resumption Resumption.test_fragmented_hellos_with_compatibility_ccs Resumption.test_client_retry
 run h3_trailers
+run h2_websocket
+run h3_websocket
+run ws_extended
 run quic_migration Migration.test_change_connection_id Migration.test_retry_with_peer_key_update
 go version
 run go_interop
 run operations
 if [ "$(uname -s)" = Linux ]; then
+    run perf_http1_test
     run endurance
     run h3_endurance
 fi

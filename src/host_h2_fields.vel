@@ -68,6 +68,7 @@ fn hhHeaders(s: u64, id: u64, data: u8[], n: u64, trailer: bool, scheme: string)
         state[2] = slotGet(id, 19)
         state[3] = slotGet(id, 27)
     }
+    websocket = false
     methodName = ""
     targetName = ""
     transport = ""
@@ -104,6 +105,9 @@ fn hhHeaders(s: u64, id: u64, data: u8[], n: u64, trailer: bool, scheme: string)
                 authority = item
             } else if h2.matches(data, key, length, ":scheme") && transport == "" {
                 transport = item
+            } else if h2.matches(data, key, length, ":protocol") && !websocket {
+                if item != "websocket" { return success(400) }
+                websocket = true
             } else { return success(400) }
         } else {
             regular = true
@@ -139,8 +143,19 @@ fn hhHeaders(s: u64, id: u64, data: u8[], n: u64, trailer: bool, scheme: string)
     if methodName == "" || transport != scheme || (host == "" && authority == "") { return success(400) }
     verb = textBytes(methodName)?
     target = textBytes(targetName)?
-    code = streamPolicy(verb, target, mut state, 0)
-    if code != 0 { return success(code) }
+    if websocket {
+        if methodName != "CONNECT" || authority == "" || target.len == 0 || target[0] != '/' ||
+            state[5] != 0 || state[7] != 0 { return success(400) }
+        cost = verb.len + target.len + 22
+        if cost > state[2] { return success(431) }
+        state[2] = state[2] - cost
+        // Word 46 distinguishes a duplex request from an HTTP upload.
+        slotSet(id, 46, 1)
+        slotSet(id, 21, 1)
+    } else {
+        code = streamPolicy(verb, target, mut state, 0)
+        if code != 0 { return success(code) }
+    }
     hostField = textBytes(host)?
     origin = textBytes(authority)?
     if streamAuthority(hostField, origin, 20) != 0 { return success(400) }

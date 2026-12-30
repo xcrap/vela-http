@@ -1,6 +1,7 @@
 // Each handler sees a private socket pair. Only the supervisor owns QUIC
 // packet numbers, retransmissions, connection credit and the UDP socket.
-// An eight-byte record header carries length, FIN and the drain request.
+// An eight-byte record header carries length, FIN, the drain request and
+// the switch to raw WebSocket bytes immediately after an accepted CONNECT.
 fn hqWrite(id: u64, data: u8[], n: u64, done: bool) -> Result {
     fd = slotGet(id, 0)
     s = slotGet(id, 1)
@@ -9,6 +10,7 @@ fn hqWrite(id: u64, data: u8[], n: u64, done: bool) -> Result {
     sock.pack(mut prefix, 0, n, 4)
     if done { prefix[4] = 1 }
     prefix[5] = slotGet(s, 28)
+    if slotGet(id, 46) == 2 { prefix[6] = 1 }
     if sock.send(fd, prefix, 0, 8, ms) != 8 || (n > 0 && sock.send(fd, data, 0, n, ms) != n) {
         return failure("HTTP/3 handler write failed")
     }
@@ -18,6 +20,9 @@ fn hqWrite(id: u64, data: u8[], n: u64, done: bool) -> Result {
 
 fn hostH3Reply(id: u64, status: u64, fields: u8[], data: u8[], length: u64, stream: bool) -> Result {
     if slotGet(id, 9) != 0 { return failure("HTTP/3 response already started") }
+    if slotGet(id, 46) == 1 && status >= 200 && status < 300 {
+        return failure("accept the WebSocket before switching protocols")
+    }
     flat = bytes(8704)
     n = hhFlat(status, fields, length, !stream && status != 204 && status != 304, mut flat)
     if n == 0 { return failure("invalid HTTP/3 response headers") }
@@ -28,6 +33,18 @@ fn hostH3Reply(id: u64, status: u64, fields: u8[], data: u8[], length: u64, stre
     if size == 0 { return failure("invalid HTTP/3 response") }
     slotSet(id, 9, 1)
     return hqWrite(id, encoded, size, !stream)
+}
+
+// Only this operation can commit a successful CONNECT. Until it runs an
+// application can still reject the request with a normal HTTP response.
+fn hostH3WebSocket(id: u64, fields: u8[]) -> Result {
+    if slotGet(id, 46) != 1 || slotGet(id, 9) != 0 { return failure("invalid HTTP/3 WebSocket") }
+    empty = bytes(0)
+    slotSet(id, 46, 2)
+    result = hostH3Reply(id, 200, fields, empty, 0, true)
+    if !result.ok && slotGet(id, 9) == 0 { slotSet(id, 46, 1) }
+    else { slotSet(id, 2, 0) }
+    return result
 }
 
 fn hostH3Chunk(id: u64, data: u8[], done: bool) -> Result {
@@ -104,7 +121,9 @@ fn hqLaunch(s: u64, id: u64, lanes: u64[], mut io: u64[], mut state: u8[], mut k
         flags = bytes(1)
         flags[0] = slotGet(s, 28)
         sock.kWrite(leave, flags, 0, 1)
-        sock.close(remote)
+        // A successful upgrade transfers the descriptor to the WebSocket.
+        // Its number may already have been closed and reused by the handler.
+        if slotGet(id, 46) != 2 { sock.close(remote) }
         sock.quit(0)
         return false
     }
@@ -219,7 +238,7 @@ fn hqPrepare(s: u64, fields: u8[], used: u64, end: u64, finished: bool, mut lane
         i = value + length
     }
     if cost > 8192 { return 431 }
-    req = h2.requestWithin(fields, used, "https", slotGet(s, 4))
+    req = h2.extendedRequestWithin(fields, used, "https", slotGet(s, 4))
     maximum = slotGet(s, 4)
     if maximum > 1_073_741_824 { maximum = 1_073_741_824 }
     if req.declared != ~0 && req.declared > maximum { return 413 }
@@ -229,7 +248,13 @@ fn hqPrepare(s: u64, fields: u8[], used: u64, end: u64, finished: bool, mut lane
     slotSet(id, 0, sock.error())
     leaf = slotBlob(s, 4)
     slotSave(id, 8, leaf)
-    if slotGet(s, 3) != 0 { slotSet(id, 12, 0) }
+    if slotGet(id, 46) == 1 {
+        // This is a tunnel regardless of the listener's HTTP upload mode.
+        // No HTTP body reader may consume the WebSocket wire bytes.
+        slotSet(id, 12, 6)
+        slotSet(id, 31, 1)
+        maximum = 2_147_483_648
+    } else if slotGet(s, 3) != 0 { slotSet(id, 12, 0) }
     lanes[at] = 1
     lanes[at + 1] = id
     lanes[at + 9] = end
@@ -277,7 +302,7 @@ fn hqInput(s: u64, data: u8[], width: u64, origin: u64, progress: u64[], j: u64,
     reset = progress[quic.resetWord(streams, j)]
     finished = reset == 0 && progress[word] == progress[word + 1] + 1
     halt = progress[quic.stopWord(streams, j)]
-    if halt != 0 || (reset != 0 && lanes[at] < 2) {
+    if halt != 0 || (reset != 0 && (lanes[at] < 2 || slotGet(lanes[at + 1], 46) != 0)) {
         // Neither side can use this response. Repeat the peer's code, or
         // report a request that it left incomplete (H3_REQUEST_INCOMPLETE).
         lanes[at + 3] = 0
@@ -315,6 +340,13 @@ fn hqInput(s: u64, data: u8[], width: u64, origin: u64, progress: u64[], j: u64,
     }
     id = lanes[at + 1]
     fd = sock.error()
+    if slotGet(id, 46) == 1 {
+        // The worker has not switched its end of the pipe yet. Do not
+        // enqueue bytes on a socket still used for ordinary responses.
+        lanes[at + 6] = 0
+        if known && slotGet(id, 9) == 0 { hqRefuse(s, j, mut lanes, 400, true) }
+        return 0
+    }
     if slotGet(id, 21) != 0 {
         if lanes[at] != 2 { return 0 }
         fd = slotGet(id, 0)
@@ -354,6 +386,10 @@ fn hqStart(s: u64, data: u8[], width: u64, known: bool, j: u64, mut lanes: u64[]
     id = lanes[at + 1]
     streaming = slotGet(id, 21) != 0
     if lanes[at] != 1 || (!streaming && lanes[at + 19] == 0) { return false }
+    if slotGet(id, 46) == 1 && quic.requestNumber(io, j) == 0 && io[3850] != 0 {
+        hqRefuse(s, j, mut lanes, 425, known)
+        return false
+    }
     grant = hqPermit(s, j)
     if grant == 0 { return false }
     if grant == 1 {
@@ -378,17 +414,44 @@ fn hqStart(s: u64, data: u8[], width: u64, known: bool, j: u64, mut lanes: u64[]
     return false
 }
 
+// An accepted WebSocket sends a byte stream, independent of DATA frame
+// boundaries. Pull only one bounded chunk when the previous one is gone.
+// EOF from this handler closes only its own response direction.
+fn hqTunnelRecord(id: u64, fd: u64) -> bool {
+    data = bytes(16384)
+    n = sock.kRead(fd, mut data, 0, data.len)
+    if n == sock.error() - 1 { return true }
+    if n > data.len { return false }
+    if n == 0 {
+        slotPut(id, 10, "")
+        slotSet(id, 25, 1)
+    } else {
+        frame = heap(1 + h3.varint_size(n) + n)
+        if h3.frame_write(0, data, n, mut frame) != frame.len { return false }
+        slotSave(id, 10, frame)
+    }
+    slotSet(id, 23, 1)
+    slotSet(id, 24, 0)
+    return true
+}
+
 // A record is not discarded until its last byte has entered the bounded
 // retransmission queue. The next writable stream gets a turn every packet.
 fn hqRecord(s: u64, id: u64, stream: u64, udp: u64, mut io: u64[], ids: u8[], key: u8[],
     mut encoder: u8[]) -> bool {
     fd = slotGet(id, 0)
     if sock.kWait(fd, 0, 0) != 1 { return true }
+    if slotGet(id, 46) == 2 { return hqTunnelRecord(id, fd) }
     prefix = bytes(8)
     deadline = sock.now() + slotGet(s, 8)
     if !hsReadReport(fd, mut prefix, deadline) { return false }
     n = sock.unpack(prefix, 0) & 4294967295
     if n > 16793600 || (n == 0 && prefix[4] == 0) { return false }
+    if prefix[6] != 0 {
+        if slotGet(id, 46) != 1 || slotGet(id, 9) != 0 || prefix[4] != 0 { return false }
+        slotSet(id, 46, 2)
+        io[4373 + stream] = 1
+    }
     data = heap(n)
     if !hsReadReport(fd, mut data, deadline) { return false }
     at = 0
@@ -415,7 +478,9 @@ fn hqTransmit(s: u64, stream: u64, fd: u64, mut io: u64[], ids: u8[], key: u8[],
     mut lanes: u64[], mut encoder: u8[]) -> u64 {
     if !hqCanSend(io) { return 0 }
     id = lanes[stream * hqLane() + 1]
+    pending = slotGet(id, 46) == 1
     if slotGet(id, 23) == 0 && !hqRecord(s, id, stream, fd, mut io, ids, key, mut encoder) { return 3 }
+    if pending && slotGet(id, 46) == 2 { lanes[stream * hqLane() + 6] = 1 }
     if slotGet(id, 23) == 0 || !hqCanSend(io) { return 0 }
     packet = bytes(1100)
     data = slotBlob(id, 10)
@@ -575,7 +640,9 @@ fn hqSlide(j: u64, mut io: u64[], mut data: u8[], progress: u64[], mut lanes: u6
         if cursor < start || cursor - start > available { return ~0 }
         consumed = cursor - start
     }
-    if consumed < io[27] / 2 { return 0 }
+    window = io[27]
+    if io[4373 + j] != 0 { window = quic.initialWindow(io) }
+    if consumed < window / 2 { return 0 }
     remaining = progress[word + 2] - origin - consumed
     if !linuxsys.moveWithin(mut data, start, start + consumed, remaining) { return ~0 }
     if lanes[at] == 0 { lanes[at + 9] = lanes[at + 9] - consumed }
@@ -644,7 +711,7 @@ fn hqLoop(s: u64, fd: u64, mut io: u64[], mut ids: u8[], mut datagram: u8[], mut
                     quic.h3Error(fd, mut io, ids, key, code)
                     return calls
                 }
-                if io[4355] != 0 {
+                if io[4355] != 0 || io[4373 + j] != 0 {
                     moved = hqSlide(j, mut io, mut data, progress, mut lanes)
                     if moved == ~0 { return calls }
                     if moved != 0 { released = true }
@@ -746,4 +813,141 @@ fn hqEnd(s: u64, mut lanes: u64[], calls: u64) -> u64 {
         }
     }
     return calls
+}
+
+// A client tunnel uses one stream on its own authenticated connection.
+// Borrow the server's bounded DATA cursors, pending record and poll loop.
+// The caller retains both descriptors and the TLS/QUIC connection state.
+fn hqWebSocketClient(fd: u64, local: u64, mut io: u64[], mut ids: u8[], state: u8[], key: u8[],
+    mut packet: u8[], request: u8[], offered: u8[], deflate: bool, timeout: u64) -> bool {
+    if io[10] != 0 || io[31] != 0 || io[4352] != 0 || io[27] != 262144 ||
+        request.len == 0 || request.len > 8201 || quic.earlyAccepted(io) { return false }
+    rx = bytes(44)
+    if !quic.keys(state, io, ids, 2, false, mut rx) { return false }
+    id = slotNew(2)
+    ok = false
+    if id != 0 {
+        io[31] = 1
+        slotSet(id, 0, local)
+        slotSet(id, 9, 1)
+        slotSet(id, 46, 2)
+        slotSave(id, 10, request)
+        slotSet(id, 23, 1)
+        ok = hqTunnelLoop(fd, id, mut io, mut ids, state, key, rx, mut packet, offered, deflate, timeout)
+        slotFree(id)
+    }
+    for i in 0..rx.len { rx[i] = 0 }
+    return ok
+}
+
+fn hqTunnelLoop(fd: u64, id: u64, mut io: u64[], mut ids: u8[], state: u8[], key: u8[], rx: u8[],
+    mut packet: u8[], offered: u8[], deflate: bool, timeout: u64) -> bool {
+    local = slotGet(id, 0)
+    decoder = heap(quic.tableSize())
+    encoder = heap(quic.tableSize())
+    fields = heap(8192)
+    progress = array(quic.progressWords(1))
+    data = heap(io[27] + quic.controlBytes())
+    seen = heap(quic.rangeBytes(1))
+    payload = bytes(1350)
+    cursor = array(7)
+    event = array(2)
+    lane = array(hqLane())
+    lane[1] = id
+    lane[10] = ~0
+    lane[11] = 2_147_483_648
+    sending = true
+    idle = timeout
+    if idle < 30000 { idle = 30000 }
+    until = io[2]
+    readBy = 0
+    writeBy = 0
+    while sock.now() < io[2] {
+        got = quic.ingest(fd, state, mut io, mut ids, 2, rx, key, mut packet, mut payload,
+            mut data, mut seen, mut progress)
+        if got == 0 || io[21] != 0 { return false }
+        changed = got != ~0
+        if changed {
+            if !quic.ackReceived(fd, mut io, ids, key, progress) { return false }
+            control = quic.controls(data, progress, false, mut decoder, mut encoder, mut io)
+            if control > 1 {
+                quic.h3Error(fd, mut io, ids, key, control)
+                return false
+            }
+            if control == 1 && !quic.connectEnabled(io) { return false }
+        }
+        if progress[quic.resetWord(1, 0)] != 0 || io[4372] == 1 { return false }
+        // Never send a CONNECT on a remembered setting or as early data.
+        // Keep the handshake deadline through the first final HEADERS.
+        if io[4352] == 0 && quic.connectEnabled(io) {
+            if io[4308] == 0 { quic.signalStreams(fd, mut io, ids, key, false) }
+            else { quic.openClientStream(mut io, 0, true) }
+        }
+        stop = progress[11] - io[quic.originWord(0)]
+        finished = progress[10] == progress[11] + 1
+        if lane[0] == 0 && (stop != 0 || finished) && h3.feedbackRoom(decoder, 54) {
+            if slotGet(id, 23) != 0 { return false }
+            code = quic.streamEvent(data, stop, finished, false, mut cursor, mut decoder, mut fields, 0, mut event)
+            if code == 3 {
+                if (finished && cursor[0] == stop) ||
+                    !hExtendedReady(local, fields, event[1], offered, deflate, io[2]) { return false }
+                lane[0] = 2
+                lane[12] = cursor[0]
+                until = sock.now() + idle
+            } else if code != 0 { return false }
+        }
+        if !quic.flushDecoder(fd, mut io, ids, key, mut decoder) { return false }
+        if lane[0] == 2 && lane[19] == 0 {
+            before = lane[12]
+            fed = hqFeed(local, id, data, stop, finished, mut lane, 10)
+            if fed != 0 && fed != 1 && fed != 3 { return false }
+            if before != lane[12] {
+                until = sock.now() + idle
+                changed = true
+                readBy = 0
+            }
+            lane[6] = 0
+            if fed == 1 {
+                lane[6] = 1
+                if readBy == 0 { readBy = sock.now() + timeout }
+            } else { readBy = 0 }
+        }
+        // Interim headers and ignored extension payloads can consume a
+        // full window before the final response. Retain the frame cursor,
+        // including the number of skipped bytes still outstanding.
+        if lane[0] == 0 { lane[9] = cursor[0] }
+        moved = hqSlide(0, mut io, mut data, progress, mut lane)
+        if moved == ~0 || io[quic.originWord(0)] > 2_147_483_648 { return false }
+        if lane[0] == 0 { cursor[0] = lane[9] }
+        if moved != 0 && !quic.grantCredit(fd, mut io, ids, key, progress) { return false }
+        stopped = progress[quic.stopWord(1, 0)]
+        if sending && stopped != 0 {
+            if lane[0] == 0 { return false }
+            if hqCanSend(io) {
+                if !quic.resetStream(fd, mut io, ids, key, 0, stopped - 1, lane[2]) { return false }
+                sending = false
+                slotSet(id, 23, 1)
+            }
+        } else if sending && io[4352] != 0 && (lane[0] == 2 || slotGet(id, 23) != 0) {
+            code = hqTransmit(0, 0, fd, mut io, ids, key, mut lane, mut encoder)
+            if code == 3 { return false }
+            if code != 0 {
+                changed = true
+                writeBy = 0
+                if lane[0] == 2 { until = sock.now() + idle }
+            }
+            if code == 2 { sending = false }
+        }
+        // Suppress a ready local EOF while the final packet awaits its
+        // ACK. Only actual stream progress extends the two I/O deadlines.
+        if !sending && lane[19] != 0 && quic.clientFlight(io) == 0 { return true }
+        if lane[0] == 2 && (!sending || slotGet(id, 23) != 0) && writeBy == 0 {
+            writeBy = sock.now() + timeout
+        }
+        io[2] = until
+        if readBy != 0 && readBy < io[2] { io[2] = readBy }
+        if writeBy != 0 && writeBy < io[2] { io[2] = writeBy }
+        if !changed { hqWait(0, fd, io, lane) }
+    }
+    return false
 }

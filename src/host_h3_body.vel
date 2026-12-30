@@ -104,6 +104,7 @@ fn hqPiece(fd: u64, id: u64, buf: u8[], mut state: u64[], at: u64) -> u64 {
 // and the HTTP/3 errors 261 and 262 end the connection.
 fn hqFeed(fd: u64, id: u64, buf: u8[], end: u64, finished: bool, mut state: u64[], at: u64) -> u64 {
     if end > buf.len || state[at + 2] > end { return 262 }
+    tunnel = slotGet(id, 46) == 2
     while true {
         pos = state[at + 2]
         if state[at + 6] != 0 {
@@ -116,7 +117,11 @@ fn hqFeed(fd: u64, id: u64, buf: u8[], end: u64, finished: bool, mut state: u64[
             if state[at + 4] != 0 || state[at + 5] != 0 { return 262 } // H3_FRAME_ERROR
             if state[at] != ~0 && state[at + 3] != state[at] { return 400 }
             state[at + 9] = 1
-            if fd != sock.error() {
+            if tunnel {
+                // A QUIC FIN ends incoming WebSocket bytes. Keep the
+                // response half open for the handler's final close frame.
+                linuxsys.osShutdown(fd, 1)
+            } else if fd != sock.error() {
                 fields = slotBlob(id, 4)
                 state[at + 7] = fields.len
                 state[at + 6] = 4 + fields.len
@@ -128,7 +133,8 @@ fn hqFeed(fd: u64, id: u64, buf: u8[], end: u64, finished: bool, mut state: u64[
             else {
                 if count > 65536 { count = 65536 }
                 state[at + 7] = count
-                state[at + 6] = count + 4
+                state[at + 6] = count
+                if !tunnel { state[at + 6] = count + 4 }
             }
             state[at + 3] = state[at + 3] + count
             state[at + 4] = state[at + 4] - count
@@ -156,6 +162,7 @@ fn hqFeed(fd: u64, id: u64, buf: u8[], end: u64, finished: bool, mut state: u64[
                 if state[at] != ~0 && length.value > state[at] - state[at + 3] { return 400 }
                 state[at + 4] = length.value
             } else if kind.value == 1 {
+                if tunnel { return 400 } // CONNECT has no trailing headers.
                 return 4
             } else { state[at + 5] = length.value }
             state[at + 2] = pos + kind.size + length.size

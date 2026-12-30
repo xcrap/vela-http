@@ -46,6 +46,8 @@ curl with HTTP/2 and HTTP/3. Record skips separately from executed cases.
 | Connection IDs, preferred paths, Retry and key updates work with an independent QUIC peer. | [Migration](tests/quic_migration.py) and [loss recovery, close, drain and reset](tests/quic_recovery.py) |
 | An early request can fall back to 1-RTT. Ticket reuse and ordinary headers are subject to listener policy. | [0-RTT interoperability](tests/early_interop.py) |
 | Independent streams retain their own payload and trailers across blocking and flow control. | [HTTP/3 trailers](tests/h3_trailers.py) and [curl loopback](tests/interop.py) |
+| WebSocket clients wait for extended CONNECT settings and verify identity and subprotocols. WebSocket streams share server connections with ordinary requests. | [HTTP/2 with h2](tests/h2_websocket.py), [HTTP/3 with aioquic](tests/h3_websocket.py), [Vela client and server](tests/ws_extended.py) |
+| The HTTP/1.1 parser preserves split sections, duplicate fields and pipelined requests. HEAD and fixed replies respect buffer boundaries. | [Wire checks](tests/perf_http1_test.py) and [measured workloads](PERFORMANCE.md) |
 | A failed handler frees its slot and increments the error counter. Shutdown refuses late work and finishes an admitted stream. | [Operations](tests/operations.py) |
 | Cancelled uploads free worker slots at full concurrency. Surviving streams complete, and the next group can use the full limit. | [TCP and HTTP/2 resets](tests/endurance.py) and [HTTP/3 resets and peer close](tests/h3_endurance.py) |
 
@@ -55,6 +57,7 @@ Run the larger Linux set serially to keep the deadline checks meaningful.
 export VELA_DRIVER=self-hosted
 t=packages/vela-http/tests
 python3 -B "$t/arm64.py" --native certificate_paths tls_resumption quic_migration quic_recovery early_interop interop h3_trailers
+python3 -B "$t/arm64.py" --native h2_websocket h3_websocket ws_extended perf_http1_test
 python3 -B "$t/arm64.py" --native operations go_interop ocsp
 python3 -B "$t/modern.py" -v Modern.test_tls13_retries_for_supported_group Modern.test_tls_versions_and_hostname Modern.test_tls_disconnect_during_handler
 python3 -B "$t/concurrent_ops.py" -v ServerOps.test_mutual_tls_rotation_and_quic
@@ -130,6 +133,18 @@ by closing a connection. Four final successful uploads verified full
 recovery. The uninterrupted cases completed 16,384 mixed TCP requests
 and 1,024 HTTP/3 uploads. Their maximum idle listener RSS increases were
 39,968 KiB and 36,852 KiB respectively.
+
+A repeat with the HTTP/1.1 optimizations and extended CONNECT support
+passed the same four cases. Both listeners returned to their original
+descriptor counts. The table shows the recovery samples for this repeat.
+
+| Protocol | Max busy tree PSS | Max PSS increase after warmup | Max idle listener RSS increase |
+| --- | ---: | ---: | ---: |
+| HTTP/1.1 + HTTP/2 | 41,753 KiB | 1,750 KiB | 38,388 KiB |
+| HTTP/3 | 42,021 KiB | 2,425 KiB | 36,924 KiB |
+
+These figures cover HTTP uploads and connection turnover. The WebSocket
+checks above exercise separate loopback exchanges.
 
 ### Earlier Linux x86-64 endurance results
 

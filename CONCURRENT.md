@@ -245,14 +245,15 @@ An HTTP/2 stream releases its stream slot once both sides have finished sending.
   WebSockets created by a handler belong to that invocation. Complete work
   before returning. The worker releases leftover handles on exit. Files
   and databases remain shared and need application-level coordination.
-- [WebSocket upgrades](WEBSOCKET.md) work on HTTP/1.1 including WSS.
-  A session occupies an HTTP worker unless you transfer it with
+- [WebSockets](WEBSOCKET.md) use HTTP/1.1 Upgrade or HTTP/2 and HTTP/3
+  extended CONNECT. Each tunnel uses one worker. Extended CONNECT allows
+  sibling requests on the same connection and ends with the handler.
+  On HTTP/1.1 you can release the worker by transferring the session with
   `http.wsHandoff(socket, onMessage)?` and return. A successful transfer starts
   a separate process for that socket. It continues to occupy a connection
   slot. A failed transfer leaves it with the caller. Shutdown closes the
-  supervisor's control channel to stop the callback loop. CONNECT tunnels,
-  extended CONNECT
-  and HTTP/1.1 Upgrade to cleartext HTTP/2 are unsupported.
+  supervisor's control channel to stop the callback loop. Generic CONNECT
+  proxy tunnels and HTTP/1.1 Upgrade to cleartext HTTP/2 are unsupported.
 
 ## Stream uploads
 

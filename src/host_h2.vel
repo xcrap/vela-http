@@ -21,7 +21,7 @@ fn hhProbe(id: u64, data: u8[], n: u64) -> u64 {
     slotPut(id, 10, "")
     slotSave(id, 0, remaining.value)
     s = slotGet(id, 1)
-    settings = bytes(18)
+    settings = bytes(24)
     settings[1] = 1
     slotSet(id, 17, 4096)
     h2.store(mut settings, 2, 4096)
@@ -29,6 +29,8 @@ fn hhProbe(id: u64, data: u8[], n: u64) -> u64 {
     h2.store(mut settings, 8, slotGet(s, 18))
     settings[13] = 6
     h2.store(mut settings, 14, slotGet(s, 5))
+    settings[19] = 8 // SETTINGS_ENABLE_CONNECT_PROTOCOL (RFC 8441)
+    h2.store(mut settings, 20, 1)
     // Connection words 5..8 are highest client stream, initial stream
     // window, connection send window and open stream count. Words 22..28 are
     // the write deadline, a pending fatal error, the control frame allowance
@@ -40,7 +42,7 @@ fn hhProbe(id: u64, data: u8[], n: u64) -> u64 {
     slotSet(id, 24, 1000)
     slotSet(id, 25, sock.now())
     slotSet(id, 3, slotGet(id, 25) + slotGet(s, 9))
-    if !hhSend(id, h2.Frame(4, 0, 0, 18), settings, 0) { return sock.error() }
+    if !hhSend(id, h2.Frame(4, 0, 0, settings.len), settings, 0) { return sock.error() }
     return 0
 }
 
@@ -191,6 +193,7 @@ fn hhBlock(conn: u64, number: u64, flags: u64, compressed: u8[]) -> u64 {
     scheme = "http"
     if hostIsTLS(s) { scheme = "https" }
     status = hhFields(s, id, fields, n, trailer, scheme)
+    if slotGet(id, 46) != 0 && (trailer || done) { status = 400 }
     if status == 0 && !done && slotGet(id, 30) != 0 {
         if !hhStatus(conn, number, 100) { return 2 }
     }

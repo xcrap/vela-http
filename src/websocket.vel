@@ -1,4 +1,4 @@
-// Public websockets: WsOptions, wsOptions, wsConnect, wsOpen, wsDial,
+// Public websockets: WsOptions, wsOptions, wsConnect, wsOpen, wsDial, wsDialVersion,
 //   wsUpgrade, wsAccept, wsHandshake, wsRead, wsSendBinary, wsPoll,
 //   wsFlush, wsWaitAny
 
@@ -65,6 +65,15 @@ fn wsWaitAny(ms: u64) -> Result {
 
 fn wsDial(url: string, options: WsOptions) -> Result {
     return wsOpen(url, options.headers, options.timeoutMs, options.protocols, options.deflate)
+}
+
+// Exact transport selection. Never retry a rejected CONNECT as a GET.
+fn wsDialVersion(url: string, options: WsOptions, version: string) -> Result {
+    if version == "HTTP/1.1" { return wsDial(url, options) }
+    if version != "HTTP/2" && version != "HTTP/3" { return failure("unsupported WebSocket HTTP version") }
+    if options.timeoutMs == 0 || options.timeoutMs > 300_000 { return failure("WebSocket timeout must be 1..300000 ms") }
+    target = wsTransportURL(url)?
+    return hExtendedDial(target, options, version == "HTTP/3")
 }
 
 fn wsHandshake(request: string, options: WsOptions) -> Result {
@@ -245,13 +254,16 @@ fn wsReserved(raw: u8[], field: WireField) -> bool {
 // Return the protocol count, or 17 for an invalid handshake.
 fn wsReadFields(raw: u8[], expected: u8[], mode: u64, allow: bool,
                 mut offered: u8[], mut result: u8[]) -> u64 {
-    if result.len < 2 || offered.len < 2048 || mode == 1 || mode > 3 { return 17 }
+    // Modes 5 and 6 process the regular fields of an extended CONNECT
+    // request and response. HTTP/2 and HTTP/3 supply status and framing.
+    extended = mode == 5 || mode == 6
+    if result.len < 2 || offered.len < 2048 || mode == 1 || (mode > 3 && !extended) { return 17 }
     if mode == 2 && expected.len != 28 { return 17 }
-    response = mode == 2
+    response = mode == 2 || mode == 6
     i = 0
     seen = 0
     count = 0
-    if response {
+    if mode == 2 {
         status = "HTTP/1.1 101 "
         if !wireMatches(raw, 0, status.len, status, false) { return 17 }
         line = wireLine(raw, status.len)
@@ -262,7 +274,7 @@ fn wsReadFields(raw: u8[], expected: u8[], mode: u64, allow: bool,
         i = line + 2
     }
     while i < raw.len {
-        if response && i + 2 == raw.len && raw[i] == 13 && raw[i + 1] == 10 {
+        if mode == 2 && i + 2 == raw.len && raw[i] == 13 && raw[i + 1] == 10 {
             if seen != 7 { return 17 }
             return count
         }
@@ -272,6 +284,10 @@ fn wsReadFields(raw: u8[], expected: u8[], mode: u64, allow: bool,
         start = field.value
         end = field.stop
         bit = 0
+        if extended && (wireNamed(raw, field, "upgrade") || wireNamed(raw, field, "connection") ||
+            wireNamed(raw, field, "sec-websocket-key") || wireNamed(raw, field, "sec-websocket-accept") ||
+            wireNamed(raw, field, "content-length") || wireNamed(raw, field, "transfer-encoding") ||
+            (response && wireNamed(raw, field, "sec-websocket-version"))) { return 17 }
         if mode == 0 {
             if wsReserved(raw, field) { return 17 }
         } else if wireNamed(raw, field, "upgrade") {
@@ -307,7 +323,7 @@ fn wsReadFields(raw: u8[], expected: u8[], mode: u64, allow: bool,
         seen = seen | bit
         i = line + 2
     }
-    if response || (mode == 3 && seen != 15) { return 17 }
+    if mode == 2 || (mode == 3 && seen != 15) || (mode == 5 && seen != 8) { return 17 }
     return count
 }
 
@@ -368,6 +384,11 @@ fn wsWireHandshake(fields: u8[], protocols: u8[], expected: u8[], mut result: u8
         return wireLiteral(mut result, 0, value)
     }
     if mode > 3 { return 0 }
+    return wsHandshakeFields(fields, protocols, expected, mode, allow, mut result)
+}
+
+fn wsHandshakeFields(fields: u8[], protocols: u8[], expected: u8[], mode: u64,
+    allow: bool, mut result: u8[]) -> u64 {
     result[0] = 0
     result[1] = 0
     local = heap(2048)
@@ -386,7 +407,7 @@ fn wsWireHandshake(fields: u8[], protocols: u8[], expected: u8[], mut result: u8
         return wsWriteFields(fields, protocols, expected, mode == 1, allow, mut result)
     }
     if wanted == 0 {
-        if mode == 2 && count != 0 { return 2 }
+        if (mode == 2 || mode == 6) && count != 0 { return 2 }
         return 4
     }
     for index in 0..wanted {

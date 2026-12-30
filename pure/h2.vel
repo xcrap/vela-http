@@ -163,7 +163,7 @@ fn settings(data: u8[], n: u64, previous: u64) -> u64 {
     while i < n {
         key = (data[i] << 8) | data[i + 1]
         value = word(data, i + 2)
-        if key == 2 && value > 1 { return 2147483648 }
+        if (key == 2 || key == 8) && value > 1 { return 2147483648 }
         if key == 4 {
             if value > 2147483647 { return 2147483649 }
             window = value
@@ -189,6 +189,18 @@ fn requestFor(data: u8[], n: u64, transport: string) -> Request {
 }
 
 fn requestWithin(data: u8[], n: u64, transport: string, maximum: u64) -> Request {
+    return requestProfile(data, n, transport, maximum, false)
+}
+
+// Only a transport that has advertised SETTINGS_ENABLE_CONNECT_PROTOCOL
+// and can run a duplex handler should opt in to this request profile.
+fn extendedRequestWithin(data: u8[], n: u64, transport: string, maximum: u64) -> Request {
+    return requestProfile(data, n, transport, maximum, true)
+}
+
+fn requestProfile(data: u8[], n: u64, transport: string, maximum: u64, extended: bool) -> Request {
+    websocket = false
+    connect = false
     bad = Request(0, 0, 0, 0, 0, 0, 0, false)
     if n > data.len { return bad }
     req = Request(0, 0, 0, 0, n, ~0, 0, false)
@@ -215,7 +227,8 @@ fn requestWithin(data: u8[], n: u64, transport: string, maximum: u64) -> Request
         if data[key] == ':' {
             if regular || size == 0 { return bad }
             if matches(data, key, length, ":method") {
-                if req.methodLen != 0 || matches(data, value, size, "CONNECT") { return bad }
+                if req.methodLen != 0 { return bad }
+                connect = matches(data, value, size, "CONNECT")
                 for j in value..i {
                     c = data[j]
                     if (c < 'A' || c > 'Z') && !lowerToken(c) { return bad }
@@ -235,6 +248,9 @@ fn requestWithin(data: u8[], n: u64, transport: string, maximum: u64) -> Request
             } else if matches(data, key, length, ":authority") {
                 if authority { return bad }
                 authority = true
+            } else if extended && matches(data, key, length, ":protocol") {
+                if websocket || !matches(data, value, size, "websocket") { return bad }
+                websocket = true
             } else { return bad }
         } else {
             regular = true
@@ -272,6 +288,7 @@ fn requestWithin(data: u8[], n: u64, transport: string, maximum: u64) -> Request
         }
     }
     if req.methodLen == 0 || req.targetLen == 0 || !scheme || hostLen == 0 { return bad }
+    if websocket != connect || (connect && (!authority || req.declared != ~0 || req.expect)) { return bad }
     return req
 }
 

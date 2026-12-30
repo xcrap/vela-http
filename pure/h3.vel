@@ -265,6 +265,12 @@ fn settings_parse(input: u8[], start: u64, stop: u64, mut info: u64[]) -> u64 {
 // Only streams waiting for a QPACK insertion count against this limit.
 // Other request streams can keep moving using the static table.
 fn settings_write(max_field_section: u64, mut output: u8[]) -> u64 {
+    return connectionSettings(max_field_section, false, mut output)
+}
+
+// Only the hosted server has a duplex handler for RFC 9220. Keep client
+// SETTINGS (including those sent after a resumed handshake) unchanged.
+fn connectionSettings(max_field_section: u64, connect: bool, mut output: u8[]) -> u64 {
     payload = bytes(16)
     payload[0] = 1 // QPACK_MAX_TABLE_CAPACITY
     if varint_write(qtable.capacity(), mut payload, 1) != 2 { return 0 }
@@ -273,6 +279,11 @@ fn settings_write(max_field_section: u64, mut output: u8[]) -> u64 {
     payload[5] = 6 // MAX_FIELD_SECTION_SIZE
     size = varint_write(max_field_section, mut payload, 6)
     if size == 0 { return 0 }
+    if connect {
+        payload[6 + size] = 8 // SETTINGS_ENABLE_CONNECT_PROTOCOL
+        payload[7 + size] = 1
+        size = size + 2
+    }
     return frame_write(frame_settings(), payload, 6 + size, mut output)
 }
 

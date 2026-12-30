@@ -74,6 +74,7 @@ fn hqConnect(s: u64, fd: u64, peer: u8[], pool: u8[], initial: u8[], n: u64, pro
     data = heap(23000)
     secret = slotBlob(s, 2)
     if !quic.listener(mut io, mut ids, pool, peer) || !quic.routing(mut io, fd, secret) { return 0 }
+    quic.enableConnect(mut io)
     // Only a peer that used a token may see the Retry transport parameters.
     if proven { io[3720] = 1 }
     if !linuxsys.copy(mut data, 0, initial, 0, n) { return 0 }
