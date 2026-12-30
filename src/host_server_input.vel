@@ -5,22 +5,43 @@
 // Blob fields 0..4 hold unread input, a partial wire section, payload,
 // normalized fields and trailers. Only convert selected values to text.
 // A binary field value must not prevent looking up another field.
-fn hsStoreField(id: u64, index: u64, data: u8[], words: u64[], at: u64, separator: bool) -> bool {
-    first = words[at]
-    colon = words[at + 1]
-    value = words[at + 2]
-    stop = words[at + 3]
-    marks = bytes(4)
-    wireLiteral(mut marks, 0, "\r\n: ")
-    return (!separator || slotAppend(id, index, marks, 0, 2)) &&
-        slotAppend(id, index, data, first, colon - first) &&
-        slotAppend(id, index, marks, 2, 2) &&
-        slotAppend(id, index, data, value, stop - value)
+// wireHead validates a whole block before this point. Size and fill it
+// once, including separators. Trailers arrive one validated line at a time.
+fn hsStoreFields(id: u64, index: u64, data: u8[], words: u64[], start: u64, count: u64) -> bool {
+    old = slotBlob(id, index)
+    n = old.len
+    for i in 0..count {
+        at = start + i * 4
+        if n != 0 { n = n + 2 }
+        n = n + (words[at + 1] - words[at]) + 2 + (words[at + 3] - words[at + 2])
+    }
+    if n > 67108864 { return false }
+    out = heap(n)
+    if old.len > 0 && !copyBytes(mut out, 0, old, 0, old.len) { return false }
+    pos = old.len
+    for i in 0..count {
+        at = start + i * 4
+        if pos != 0 {
+            out[pos] = 13
+            out[pos + 1] = 10
+            pos = pos + 2
+        }
+        name = words[at + 1] - words[at]
+        value = words[at + 3] - words[at + 2]
+        if !copyBytes(mut out, pos, data, words[at], name) { return false }
+        pos = pos + name
+        out[pos] = ':'
+        out[pos + 1] = ' '
+        pos = pos + 2
+        if !copyBytes(mut out, pos, data, words[at + 2], value) { return false }
+        pos = pos + value
+    }
+    slotSave(id, index, out)
+    return true
 }
 
 fn hsString(data: u8[], first: u64, stop: u64) -> Result {
-    span = snapshot(data, first, stop - first)?
-    return bytesText(span)
+    return bytesText(view(data, first, stop - first))
 }
 
 fn hsHead(id: u64, data: u8[], mut flow: u64[]) -> u64 {
@@ -42,9 +63,7 @@ fn hsHead(id: u64, data: u8[], mut flow: u64[]) -> u64 {
     slotPut(id, 6, path.value)
     if words[3] != 0 { slotPut(id, 9, "HTTP/1.1") }
     else { slotPut(id, 9, "HTTP/1.0") }
-    for i in 0..words[2] {
-        if !hsStoreField(id, 3, data, words, 11 + i * 4, i != 0) { return 503 }
-    }
+    if words[2] != 0 && !hsStoreFields(id, 3, data, words, 11, words[2]) { return 503 }
     hsCount(id, 5)
     slotSet(id, 6, words[3])
     slotSet(id, 7, words[10])
@@ -57,20 +76,27 @@ fn hsHead(id: u64, data: u8[], mut flow: u64[]) -> u64 {
     return 0
 }
 
+fn hsSection(id: u64, data: u8[], action: u64, mut flow: u64[]) -> u64 {
+    if action == 4 { return hsHead(id, data, mut flow) }
+    if data.len < 2 { return 400 }
+    if action == 7 { return wireSize(view(data, 0, data.len - 2), mut flow) }
+    status = wireTrailer(view(data, 0, data.len - 2), mut flow)
+    if status == 0 && flow[0] != 6 && !hsStoreFields(id, 4, data, flow, 16, 1) { return 503 }
+    return status
+}
+
+// A complete section can be parsed in the receive buffer. Only sections
+// split over multiple reads need a slot. Trailer offsets are cumulative.
 fn hsStage(id: u64, data: u8[], action: u64, mut flow: u64[]) -> u64 {
-    if !slotAppend(id, 1, data, 0, flow[11]) { return 503 }
-    if action == 3 || action == 6 { return 0 }
+    partial = action == 3 || action == 6
+    if !partial && (flow[12] == 0 || (action == 8 && flow[12] == flow[13])) {
+        return hsSection(id, data, action, mut flow)
+    }
+    if !slotAppend(id, 1, data, 0, data.len) { return 503 }
+    if partial { return 0 }
     full = slotBlob(id, 1)
     slotPut(id, 1, "")
-    if action == 4 { return hsHead(id, full, mut flow) }
-    if full.len < 2 { return 400 }
-    line = snapshot(full, 0, full.len - 2)
-    if !line.ok { return 400 }
-    if action == 7 { return wireSize(line.value, mut flow) }
-    more = flow[13] != 0
-    status = wireTrailer(line.value, mut flow)
-    if status == 0 && flow[0] != 6 && !hsStoreField(id, 4, line.value, flow, 16, more) { return 503 }
-    return status
+    return hsSection(id, full, action, mut flow)
 }
 
 // Accumulate short reads in two bounded batches. Rebuilding the entire
@@ -78,7 +104,9 @@ fn hsStage(id: u64, data: u8[], action: u64, mut flow: u64[]) -> u64 {
 fn hsBatch(id: u64, from: u64, to: u64, limit: u64, done: bool) -> bool {
     staged = slotBlob(id, from)
     if staged.len == 0 || (!done && staged.len < limit) { return true }
-    if !slotAppend(id, to, staged, 0, staged.len) { return false }
+    old = slotBlob(id, to)
+    if old.len == 0 { slotShare(id, to, staged) }
+    else if !slotAppend(id, to, staged, 0, staged.len) { return false }
     slotPut(id, from, "")
     return true
 }
@@ -92,42 +120,35 @@ fn hsBuffer(id: u64, data: u8[], first: u64, n: u64, done: bool) -> bool {
     return hsBatch(id, 12, 15, 131072, done) && hsBatch(id, 15, 2, 1048576, done)
 }
 
-// Limit snapshots to the current section. A packet containing many short
-// chunks must not copy the entire suffix for every chunk size and CRLF.
+// Scan borrowed spans in place. Snapshot only the bytes that must
+// survive this read, such as a streamed body or a pipelined request.
 fn hsConsume(id: u64, data: u8[], size: u64, mut flow: u64[]) -> u64 {
-    payload = bytes(16384)
+    payload = heap(size)
     length = 0
     at = 0
     while at < size && flow[0] != 6 {
-        n = size - at
-        if flow[0] == 1 || flow[0] == 3 {
-            if n > flow[1] { n = flow[1] }
-        } else if flow[0] == 4 {
-            if n > 2 { n = 2 }
-        } else if flow[0] != 0 && n > 128 { n = 128 }
-        input = snapshot(data, at, n)
-        if !input.ok { return 503 }
-        action = wireInput(input.value, mut flow)
+        first = at
+        action = wireInput(view(data, first, size - first), mut flow)
         if action > 8 { return action }
         used = flow[11]
-        if used == 0 || used > n { return 400 }
+        if used == 0 || used > size - first { return 400 }
         at = at + used
         if action == 1 {
-            if !copyBytes(mut payload, length, input.value, 0, used) { return 503 }
+            if !copyBytes(mut payload, length, data, first, used) { return 503 }
             length = length + used
         } else if action == 2 {
-            piece = snapshot(input.value, 0, used)
+            piece = snapshot(data, first, used)
             if !piece.ok { return 503 }
-            slotSave(id, 2, piece.value)
+            slotShare(id, 2, piece.value)
         } else if action != 5 {
-            status = hsStage(id, input.value, action, mut flow)
+            status = hsStage(id, view(data, first, used), action, mut flow)
             if status != 0 { return status }
         }
         if action == 2 || flow[0] == 6 || (slotGet(id, 2) == 0 && flow[10] != 0) {
-            if flow[9] == 0 && !hsBuffer(id, payload, 0, length, true) { return 503 }
+            if flow[9] == 0 && flow[2] != 0 && !hsBuffer(id, payload, 0, length, true) { return 503 }
             rest = snapshot(data, at, size - at)
             if !rest.ok { return 503 }
-            slotSave(id, 0, rest.value)
+            slotShare(id, 0, rest.value)
             return 1
         }
     }
@@ -171,6 +192,7 @@ fn hsProgress(id: u64) -> u64 {
 fn bodyChunk(key: string) -> Result<Blob> {
     id = hsRequest(key)
     if id == 0 { return failure(hsExpired()) }
+    if slotGet(id, 46) != 0 { return failure("WebSocket data requires wsAccept") }
     if slotGet(id, 21) == 0 { return failure("enable http.streaming before accepting requests") }
     if hhStream(id) { return hhBody(id) }
     if slotText(id, 9) == "HTTP/3" { return hqBody(id) }

@@ -84,7 +84,7 @@ fn hsDone(id: u64, sent: bool) -> Result {
     pending = slotBlob(id, 0)
     if slotGet(s, 27) != 0 {
         if sent && slotGet(id, 8) != 0 {
-            slotSave(s, 14, pending)
+            slotShare(s, 14, pending)
             slotSet(s, 31, 1)
         }
         hsDrop(id, true)
@@ -102,10 +102,10 @@ fn hsDone(id: u64, sent: bool) -> Result {
     if delay != 0 {
         fresh = slotNew(2)
         if fresh != 0 {
-            slotSave(fresh, 0, pending)
+            slotShare(fresh, 0, pending)
             slotPut(fresh, 7, slotText(id, 7))
             cert = slotBlob(id, 8)
-            slotSave(fresh, 8, cert)
+            slotShare(fresh, 8, cert)
             slotPut(fresh, 13, slotText(id, 13))
             slotPut(fresh, 14, slotText(id, 14))
             hsAttach(s, fresh, slotGet(id, 0), state[2], delay, state[0])
@@ -123,6 +123,7 @@ fn hsReply(key: string, status: u64, fields: string, data: u8[], n: u64,
     stream: u64, lengthOnly: u64) -> Result {
     id = hsRequest(key)
     if id == 0 { return failure(hsExpired()) }
+    if slotGet(id, 46) != 0 && status >= 200 && status < 300 { return failure("use wsAccept to accept a WebSocket") }
     s = slotGet(id, 1)
     output = fields
     // Only http.run services the QUIC endpoint. Direct accept loops never do.
@@ -168,6 +169,12 @@ fn hsReply(key: string, status: u64, fields: string, data: u8[], n: u64,
     slotSet(id, 8, words[6])
     if status >= 500 { hsCount(s, 16) }
     hsWriting(id, slotGet(s, 8))
+    // A small fixed body fits in the unused end of the header buffer.
+    // Send it in the same write, preserving HEAD and streaming semantics.
+    if stream == 0 && words[3] == 0 && n > 0 && n <= out.len - size {
+        if !copyBytes(mut out, size, data, 0, n) { return hsDone(id, false) }
+        return hsDone(id, hsSend(id, out, 0, size + n))
+    }
     if !hsSend(id, out, 0, size) { return hsDone(id, false) }
     if stream != 0 {
         slotSet(id, 9, 1)
