@@ -221,6 +221,21 @@ def h2_status(block):
     raise AssertionError(f"unrecognized HTTP/2 status in {block!r}")
 
 
+def build_darwin_pure(source, exe):
+    """The standalone driver supplies the hosted ABI, including system calls."""
+    if (ROOT / "tools/legacy.sh").is_file() and os.environ.get("VELA_DRIVER") != "legacy":
+        subprocess.run([ROOT / "vela", "build", source, "-o", exe],
+                       check=True, stdout=subprocess.DEVNULL, timeout=120)
+        return
+    # Older checkouts and the legacy compiler require the explicit syscall shim.
+    runtime = ROOT / "packages/vela/src"
+    code = exe.with_suffix(".s")
+    subprocess.run([ROOT / "vela", "asm", source, "-o", code],
+                   check=True, stdout=subprocess.DEVNULL, timeout=120)
+    subprocess.run(["clang", "-I", runtime, code, runtime / "hostsys_darwin.s", "-o", exe],
+                   check=True, timeout=120)
+
+
 def certificates(openssl, directory):
     # The only extra trust anchor exists inside this test's temporary directory.
     (directory / "tls.cnf").write_text("""
@@ -234,7 +249,7 @@ keyUsage = critical,keyCertSign,cRLSign
 basicConstraints = critical,CA:FALSE
 keyUsage = critical,digitalSignature
 extendedKeyUsage = serverAuth
-subjectAltName = DNS:localhost,IP:127.0.0.1
+subjectAltName = DNS:localhost,IP:127.0.0.1,IP:::1
 """)
 
     def run(*args):
@@ -431,7 +446,8 @@ fn main() { http.run("", 4, 1, routes.len)? }
                     self.assertEqual(check.returncode, 1, check.stderr)
                     issue = json.loads(check.stdout)
                     self.assertEqual(issue["code"], code, issue)
-                    self.assertEqual(Path(issue["file"]), self.source)
+                    # Darwin may report /private/var for a /var temporary directory.
+                    self.assertEqual(Path(issue["file"]).resolve(), self.source.resolve())
                     self.assertEqual((issue["line"], issue["column"]), (5, len(prefix) + 1))
                     if code == "unknown_function":
                         self.assertIn("undefined function 'missing'", issue["message"])

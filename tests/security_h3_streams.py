@@ -86,14 +86,16 @@ fn handle(req: string) -> Result {
 }
 
 fn main() {
-    if arg(1) == "client" {
-        q = http.request("POST", "https://127.0.0.1:" + arg(2) + "/up")
+    if arg(1) == "client" || arg(1) == "client6" {
+        host = "127.0.0.1"
+        if arg(1) == "client6" { host = "[::1]" }
+        origin = "https://" + host + ":" + arg(2)
+        q = http.request("POST", origin + "/up")
         q.options = http.version(http.options(2000, 6000, 0, 0, 0), "HTTP/3")?
         q.options = http.trust(q.options, arg(3))?
         if arg(4) != "" {
             q.session = http.session()?
             port = scan.integer(arg(5), 0)
-            origin = "https://127.0.0.1:" + arg(2)
             if arg(6) == "other" { origin = "https://localhost:" + arg(2) }
             http.quicPreferredAddress(q.session, origin, arg(4), u64(port.value))?
             if arg(6) == "revoke" { http.quicPreferredAddress(q.session, "", "", 0)? }

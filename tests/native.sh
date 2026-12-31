@@ -37,6 +37,7 @@ run h3_trailers
 run h2_websocket
 run h3_websocket
 run ws_extended
+run quic_recovery
 run quic_migration Migration.test_change_connection_id Migration.test_retry_with_peer_key_update
 go version
 run go_interop

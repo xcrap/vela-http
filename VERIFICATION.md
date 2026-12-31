@@ -35,6 +35,11 @@ library with external modules and cgo disabled. Go is used only for tests.
 The Linux endurance checks need procfs. For the larger suite below use
 curl with HTTP/2 and HTTP/3. Record skips separately from executed cases.
 
+The [preferred address tests](tests/quic_recovery.py) use two loopback
+addresses. When the OS cannot bind `127.0.0.2`, the peer starts on `::1`
+and advertises `127.0.0.1`. This requires IPv6 loopback on a single-address
+IPv4 host. The tests need no interface changes or administrator privileges.
+
 ## Native results for d9d6441
 
 The [HTTP implementation at `d9d6441`](https://github.com/xcrap/vela-http/commit/d9d644172d45c1ff88fda10dbb82578f4ed18229)

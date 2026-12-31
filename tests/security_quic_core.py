@@ -501,11 +501,7 @@ class QuicCore(unittest.TestCase):
                     subprocess.run([ROOT / "vela", "build", source, "--target", "aarch64-linux-freestanding",
                                     "-o", exe], check=True, stdout=subprocess.DEVNULL)
                 else:
-                    # The compiler's own system call shim for hosted programs.
-                    runtime = ROOT / "packages/vela/src"
-                    code = self.work / (name + ".s")
-                    subprocess.run([ROOT / "vela", "asm", source, "-o", code], check=True, stdout=subprocess.DEVNULL)
-                    subprocess.run(["clang", "-I", runtime, code, runtime / "hostsys_darwin.s", "-o", exe], check=True)
+                    modern.build_darwin_pure(source, exe)
                 result = subprocess.run([exe], capture_output=True, timeout=30)
                 self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"", b""))
 

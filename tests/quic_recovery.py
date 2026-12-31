@@ -1,10 +1,13 @@
 """Loopback HTTP/3 recovery with an independent QUIC v1 peer."""
+from contextlib import contextmanager
+import errno
 import os
 import select
 import socket
 import subprocess
 import time
 import unittest
+from unittest.mock import Mock, call
 
 from aioquic.h3.connection import H3Connection
 from aioquic.h3.events import DataReceived
@@ -12,6 +15,55 @@ from aioquic.quic.connection import QuicConnection
 from aioquic.quic.events import HandshakeCompleted
 
 import security_h3_streams as wire
+
+
+def bind_preferred(udp, host):
+    """Bind the advertised endpoint and return the original loopback address."""
+    try:
+        udp.bind((host, 0))
+    except OSError as exc:
+        if host != "127.0.0.2" or exc.errno != errno.EADDRNOTAVAIL:
+            raise
+        # macOS usually has only one IPv4 loopback. Start on IPv6 so
+        # advertising IPv4 still tests a change of IP, not just of port.
+        udp.bind(("127.0.0.1", 0))
+        return "::1"
+    return "127.0.0.1"
+
+
+@contextmanager
+def preferred_path(host):
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    with socket.socket(family, socket.SOCK_DGRAM) as alternate:
+        start = bind_preferred(alternate, host)
+        family = socket.AF_INET6 if start == "::1" else socket.AF_INET
+        with socket.socket(family, socket.SOCK_DGRAM) as original:
+            original.bind((start, 0))
+            yield original, alternate
+
+
+class PreferredPath(unittest.TestCase):
+    def test_alias_available(self):
+        udp = Mock()
+        self.assertEqual(bind_preferred(udp, "127.0.0.2"), "127.0.0.1")
+        udp.bind.assert_called_once_with(("127.0.0.2", 0))
+
+    def test_single_ipv4_loopback(self):
+        udp = Mock()
+        udp.bind.side_effect = [OSError(errno.EADDRNOTAVAIL, "no alias"), None]
+        self.assertEqual(bind_preferred(udp, "127.0.0.2"), "::1")
+        self.assertEqual(udp.bind.call_args_list, [call(("127.0.0.2", 0)), call(("127.0.0.1", 0))])
+
+    def test_other_bind_errors_propagate(self):
+        for host, code in (("127.0.0.2", errno.EACCES), ("::1", errno.EADDRNOTAVAIL),
+                           ("127.0.0.1", errno.EADDRNOTAVAIL)):
+            with self.subTest(host=host):
+                udp = Mock()
+                udp.bind.side_effect = OSError(code, "bind failed")
+                with self.assertRaises(OSError) as exc:
+                    bind_preferred(udp, host)
+                self.assertEqual(exc.exception.errno, code)
+                udp.bind.assert_called_once()
 
 
 class Recovery(unittest.TestCase):
@@ -56,12 +108,14 @@ class Recovery(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.preferred("127.0.0.2", True, False, mode)
 
-    def preferred(self, host, authorize, expect_move, mode=""):
-        family = socket.AF_INET6 if ":" in host else socket.AF_INET
-        with socket.socket(type=socket.SOCK_DGRAM) as original, socket.socket(family, socket.SOCK_DGRAM) as alternate:
-            original.bind(("127.0.0.1", 0))
-            alternate.bind((host, 0))
-            cmd = [self.fixture.binary, "client", str(original.getsockname()[1]), self.fixture.work / "ca.pem"]
+    def preferred(self, requested, authorize, expect_move, mode=""):
+        with preferred_path(requested) as (original, alternate):
+            family = alternate.family
+            start, port = original.getsockname()[:2]
+            host = alternate.getsockname()[0]
+            self.assertEqual(start == host, requested == "127.0.0.1")
+            client_mode = "client6" if start == "::1" else "client"
+            cmd = [self.fixture.binary, client_mode, str(port), self.fixture.work / "ca.pem"]
             if authorize:
                 allowed_port = alternate.getsockname()[1]
                 if mode == "port":

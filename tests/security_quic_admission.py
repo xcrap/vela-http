@@ -388,17 +388,17 @@ class Admission(unittest.TestCase):
 
     def test_pure_admission(self):
         # Token binding, lifetime and the integrity tag. Linux runs this
-        # through pure.py. Here link it with the Darwin system calls.
+        # through pure.py. On Darwin also execute a native build.
         source = ROOT / "packages/vela-http/pure/test_qretry.vel"
+        cross = os.environ.copy()
+        if platform.system() == "Darwin" and (ROOT / "tools/legacy.sh").is_file():
+            # Only the legacy driver can cross-build the freestanding Linux target here.
+            cross["VELA_DRIVER"] = "legacy"
         subprocess.run([ROOT / "vela", "build", source, "--target", "aarch64-linux-freestanding",
-                        "-o", self.work / "linux"], check=True, stdout=subprocess.PIPE, timeout=120)
+                        "-o", self.work / "linux"], env=cross, check=True, stdout=subprocess.PIPE, timeout=120)
         if platform.system() != "Darwin":
             return
-        runtime = ROOT / "packages/vela/src"
-        subprocess.run([ROOT / "vela", "asm", source, "-o", self.work / "retry.s"],
-                       check=True, stdout=subprocess.PIPE, timeout=120)
-        subprocess.run(["clang", "-I", runtime, self.work / "retry.s", runtime / "hostsys_darwin.s",
-                        "-o", self.work / "retry"], check=True, timeout=120)
+        TOOLS["build_darwin_pure"](source, self.work / "retry")
         result = subprocess.run([self.work / "retry"], capture_output=True, timeout=30)
         self.assertEqual((result.returncode, result.stdout), (0, b""), result.stderr)
 
